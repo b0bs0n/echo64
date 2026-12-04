@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * U-Boot FIT source for flashable slot A (boot_a, max 13.04 MiB / 0xD0B000).
+ *
+ * Pairs with system_a SquashFS (Alpine v3.25 aarch64, up to 125.02 MiB).
+ *
+ * Memory layout (verified against U-Boot loadaddr=0x41000000 and fastboot
+ * buffer 0x47000000):
+ *   - FIT staged by U-Boot ubi read at 0x41000000..0x41d0b000 (~11.6 MiB, max 13.04 MiB)
+ *   - kernel-1 uncompressed Image at 0x40200000 (~10.2 MiB file excluding BSS -> ends ~0x40c40000 < 0x41000000)
+ *   - fdt-1 DTB at 0x46000000 (clear of ATF 0x42fc0000..0x43340000 and ramoops 0x44400000)
+ *   - ramdisk-1 (~1.4 MiB switch_root initramfs + early mt7663 fw) at 0x52000000
+ *     (clear of fastboot 0x47000000 and HiFi5 DSP carveout 0x50000000..0x50f00000)
+ *
+ * Includes all 15 stock U-Boot #loadcfg configuration names so every Echo Dot 5
+ * revision (HVT/EVT/DVT/PVT, aluminum/plastic, normal/recovery, conf-1) matches.
+ */
+
+/dts-v1/;
+
+/ {
+	description = "cannoli Linux 6.12.120 arm64 + Alpine 3.25 flash boot_a FIT";
+	#address-cells = <1>;
+
+	images {
+		kernel-1 {
+			description = "Linux 6.12.120 arm64 Image";
+			data = /incbin/("../out/Image-alpine");
+			type = "kernel";
+			arch = "arm64";
+			os = "linux";
+			compression = "none";
+			load = <0x40200000>;
+			entry = <0x40200000>;
+			hash-1 { algo = "sha256"; };
+		};
+
+		fdt-1 {
+			description = "mt8519-amazon-cannoli";
+			data = /incbin/("../out/mt8519-amazon-cannoli-flash.dtb");
+			type = "flat_dt";
+			arch = "arm64";
+			compression = "none";
+			load = <0x46000000>;
+			hash-1 { algo = "sha256"; };
+		};
+
+		ramdisk-1 {
+			description = "Alpine 3.25 UBI SquashFS switch_root initramfs (zstd)";
+			data = /incbin/("../out/initramfs-boot-a.cpio.zst");
+			type = "ramdisk";
+			arch = "arm64";
+			os = "linux";
+			compression = "none";
+			load = <0x52000000>;
+			hash-1 { algo = "sha256"; };
+		};
+	};
+
+	configurations {
+		default = "cannoli-pvt-aluminum";
+
+		conf-1 {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (conf-1)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-hvt {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (hvt)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-hvt-recovery {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (hvt-recovery)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-evt-aluminum {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (evt-aluminum)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-evt-aluminum-recovery {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (evt-aluminum-recovery)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-evt-plastic {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (evt-plastic)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-evt-plastic-recovery {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (evt-plastic-recovery)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-dvt-aluminum {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (dvt-aluminum)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-dvt-aluminum-recovery {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (dvt-aluminum-recovery)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-dvt-plastic {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (dvt-plastic)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-dvt-plastic-recovery {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (dvt-plastic-recovery)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-pvt-aluminum {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (pvt-aluminum)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-pvt-aluminum-recovery {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (pvt-aluminum-recovery)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-pvt-plastic {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (pvt-plastic)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+		cannoli-pvt-plastic-recovery {
+			description = "cannoli Linux 6.12 + Alpine 3.25 (pvt-plastic-recovery)";
+			kernel = "kernel-1"; fdt = "fdt-1"; ramdisk = "ramdisk-1";
+		};
+	};
+};

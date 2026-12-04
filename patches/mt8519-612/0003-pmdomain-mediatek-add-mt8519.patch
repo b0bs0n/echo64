@@ -1,0 +1,113 @@
+pmdomain: mediatek: add MT8519 power controller
+
+Add the MT8519 SCPSYS domains (AUDIO, AUDSRC, ADSP_TOP, ADSP_INFRA,
+ADSP_AO, IP0, IP1, SSUSBX). ADSP_INFRA keeps its SRAM power-down and ack
+bits in a separate register (0xEA4) rather than in its control register
+(0xE2C), so add an optional sram_ctl_offs that defaults to ctl_offs.
+
+Needs drivers/pmdomain/mediatek/mt8519-pm-domains.h (drop-in file next to
+this patch), include/dt-bindings/power/mt8519-power.h, and
+0002-soc-mediatek-infracfg-add-mt8519-bus-prot.patch.
+
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.h
+@@ -93,6 +93,8 @@
+  * @name: The name of the power domain.
+  * @sta_mask: The mask for power on/off status bit.
+  * @ctl_offs: The offset for main power control register.
++ * @sram_ctl_offs: The offset for the sram power control register, when it is
++ *                 not @ctl_offs. Zero means @ctl_offs.
+  * @sram_pdn_bits: The mask for sram power control bits.
+  * @sram_pdn_ack_bits: The mask for sram power control acked bits.
+  * @ext_buck_iso_offs: The offset for external buck isolation
+@@ -104,6 +106,7 @@
+ 	const char *name;
+ 	u32 sta_mask;
+ 	int ctl_offs;
++	int sram_ctl_offs;
+ 	u32 sram_pdn_bits;
+ 	u32 sram_pdn_ack_bits;
+ 	int ext_buck_iso_offs;
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -25,6 +25,7 @@
+ #include "mt8192-pm-domains.h"
+ #include "mt8195-pm-domains.h"
+ #include "mt8365-pm-domains.h"
++#include "mt8519-pm-domains.h"
+ 
+ #define MTK_POLL_DELAY_US		10
+ #define MTK_POLL_TIMEOUT		USEC_PER_SEC
+@@ -76,25 +77,32 @@
+ 	return status && status2;
+ }
+ 
++/* A few domains keep their SRAM power bits outside the main control register. */
++static int scpsys_sram_ctl_offs(struct scpsys_domain *pd)
++{
++	return pd->data->sram_ctl_offs ?: pd->data->ctl_offs;
++}
++
+ static int scpsys_sram_enable(struct scpsys_domain *pd)
+ {
+ 	u32 pdn_ack = pd->data->sram_pdn_ack_bits;
++	int sram_ctl_offs = scpsys_sram_ctl_offs(pd);
+ 	struct scpsys *scpsys = pd->scpsys;
+ 	unsigned int tmp;
+ 	int ret;
+ 
+-	regmap_clear_bits(scpsys->base, pd->data->ctl_offs, pd->data->sram_pdn_bits);
++	regmap_clear_bits(scpsys->base, sram_ctl_offs, pd->data->sram_pdn_bits);
+ 
+ 	/* Either wait until SRAM_PDN_ACK all 1 or 0 */
+-	ret = regmap_read_poll_timeout(scpsys->base, pd->data->ctl_offs, tmp,
++	ret = regmap_read_poll_timeout(scpsys->base, sram_ctl_offs, tmp,
+ 				       (tmp & pdn_ack) == 0, MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_SRAM_ISO)) {
+-		regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_SRAM_ISOINT_B_BIT);
++		regmap_set_bits(scpsys->base, sram_ctl_offs, PWR_SRAM_ISOINT_B_BIT);
+ 		udelay(1);
+-		regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_SRAM_CLKISO_BIT);
++		regmap_clear_bits(scpsys->base, sram_ctl_offs, PWR_SRAM_CLKISO_BIT);
+ 	}
+ 
+ 	return 0;
+@@ -103,19 +111,20 @@
+ static int scpsys_sram_disable(struct scpsys_domain *pd)
+ {
+ 	u32 pdn_ack = pd->data->sram_pdn_ack_bits;
++	int sram_ctl_offs = scpsys_sram_ctl_offs(pd);
+ 	struct scpsys *scpsys = pd->scpsys;
+ 	unsigned int tmp;
+ 
+ 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_SRAM_ISO)) {
+-		regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_SRAM_CLKISO_BIT);
++		regmap_set_bits(scpsys->base, sram_ctl_offs, PWR_SRAM_CLKISO_BIT);
+ 		udelay(1);
+-		regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_SRAM_ISOINT_B_BIT);
++		regmap_clear_bits(scpsys->base, sram_ctl_offs, PWR_SRAM_ISOINT_B_BIT);
+ 	}
+ 
+-	regmap_set_bits(scpsys->base, pd->data->ctl_offs, pd->data->sram_pdn_bits);
++	regmap_set_bits(scpsys->base, sram_ctl_offs, pd->data->sram_pdn_bits);
+ 
+ 	/* Either wait until SRAM_PDN_ACK all 1 or 0 */
+-	return regmap_read_poll_timeout(scpsys->base, pd->data->ctl_offs, tmp,
++	return regmap_read_poll_timeout(scpsys->base, sram_ctl_offs, tmp,
+ 					(tmp & pdn_ack) == pdn_ack, MTK_POLL_DELAY_US,
+ 					MTK_POLL_TIMEOUT);
+ }
+@@ -653,6 +662,10 @@
+ 	{
+ 		.compatible = "mediatek,mt8365-power-controller",
+ 		.data = &mt8365_scpsys_data,
++	},
++	{
++		.compatible = "mediatek,mt8519-power-controller",
++		.data = &mt8519_scpsys_data,
+ 	},
+ 	{ }
+ };

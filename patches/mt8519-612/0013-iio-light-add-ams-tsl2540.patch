@@ -1,0 +1,424 @@
+--- a/drivers/iio/light/Kconfig
++++ b/drivers/iio/light/Kconfig
+@@ -640,6 +640,16 @@
+ 	  This driver can also be built as a module.  If so, the module
+ 	  will be called tsl2563.
+
++config TSL2540
++	tristate "ams TSL2540 ambient light sensor"
++	depends on I2C
++	help
++	  Say Y here to build support for the ams TSL2540 ambient light
++	  sensor, with visible and infrared intensity channels.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called tsl2540.
++
+ config TSL2583
+ 	tristate "TAOS TSL2580, TSL2581 and TSL2583 light-to-digital converters"
+ 	depends on I2C
+--- a/drivers/iio/light/Makefile
++++ b/drivers/iio/light/Makefile
+@@ -54,6 +54,7 @@
+ obj-$(CONFIG_ST_UVIS25_SPI)	+= st_uvis25_spi.o
+ obj-$(CONFIG_TCS3414)		+= tcs3414.o
+ obj-$(CONFIG_TCS3472)		+= tcs3472.o
++obj-$(CONFIG_TSL2540)		+= tsl2540.o
+ obj-$(CONFIG_SENSORS_TSL2563)	+= tsl2563.o
+ obj-$(CONFIG_TSL2583)		+= tsl2583.o
+ obj-$(CONFIG_TSL2591)		+= tsl2591.o
+--- /dev/null
++++ b/drivers/iio/light/tsl2540.c
+@@ -0,0 +1,392 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * ams TSL2540 ambient light sensor
++ *
++ * Two photodiode channels, CH0 (visible) and CH1 (infrared), each read as a
++ * 16-bit count from the last completed integration cycle. The ADC runs
++ * continuously once enabled and is polled; the interrupt pin is not used.
++ *
++ * Derived from the TAOS TSL2540 driver, Copyright (c) 2012 TAOS Corporation.
++ */
++
++#include <linux/array_size.h>
++#include <linux/bits.h>
++#include <linux/cleanup.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/jiffies.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm.h>
++#include <linux/regulator/consumer.h>
++#include <linux/types.h>
++
++#include <linux/iio/iio.h>
++
++#define TSL2540_REG_ENABLE		0x80
++#define TSL2540_REG_ATIME		0x81
++#define TSL2540_REG_CFG0		0x8D
++#define TSL2540_REG_CFG1		0x90
++#define TSL2540_REG_REVID		0x91
++#define TSL2540_REG_ID			0x92
++#define TSL2540_REG_CH0DATA		0x94
++#define TSL2540_REG_REVID2		0x9E
++#define TSL2540_REG_CFG2		0x9F
++#define TSL2540_REG_INTENAB		0xDD
++
++#define TSL2540_ENABLE_PON		BIT(0)
++#define TSL2540_ENABLE_AEN		BIT(1)
++
++#define TSL2540_CFG0_DEFAULT		0x80
++
++#define TSL2540_CFG2_AGAINL		BIT(2)
++#define TSL2540_CFG2_AGAINMAX		BIT(4)
++
++/* The two low ID bits report the I/O voltage */
++#define TSL2540_ID_MASK			0xFC
++#define TSL2540_ID			0xE4
++#define TSL2540_REVID_MASK		0xE7
++#define TSL2540_REVID			0x61
++#define TSL2540_REVID2			0x01
++
++/* One integration step is 2.816 ms; ATIME holds the step count minus one */
++#define TSL2540_ATIME_STEP_US		2816
++#define TSL2540_ITIME_MIN_MS		3
++#define TSL2540_ITIME_MAX_MS		721
++
++#define TSL2540_GAIN_DEFAULT		5	/* 128x */
++#define TSL2540_PON_DELAY_US		3000
++
++/*
++ * Gain as calibscale is twice the analog gain: 0.5x, 1x, 4x, 16x, 64x and
++ * 128x read 1, 2, 8, 32, 128 and 256. AGAIN in CFG1 selects 1x to 64x with
++ * AGAINL set; AGAINL clear gives 0.5x and AGAINMAX turns 64x into 128x.
++ */
++static const int tsl2540_calibscales[] = { 1, 2, 8, 32, 128, 256 };
++static const u8 tsl2540_gain_cfg1[] = { 0, 0, 1, 2, 3, 3 };
++static const u8 tsl2540_gain_cfg2[] = {
++	0,
++	TSL2540_CFG2_AGAINL,
++	TSL2540_CFG2_AGAINL,
++	TSL2540_CFG2_AGAINL,
++	TSL2540_CFG2_AGAINL,
++	TSL2540_CFG2_AGAINL | TSL2540_CFG2_AGAINMAX,
++};
++
++/* Minimum, step and maximum in seconds */
++static const int tsl2540_itime_range[] = {
++	0, TSL2540_ITIME_MIN_MS * 1000,
++	0, 1000,
++	0, TSL2540_ITIME_MAX_MS * 1000,
++};
++
++struct tsl2540_data {
++	struct i2c_client *client;
++	/* Serializes setting changes, the enable sequence and data reads */
++	struct mutex lock;
++	unsigned long ready;	/* jiffies when the first cycle completes */
++	unsigned int itime_ms;
++	unsigned int gain;	/* index into tsl2540_calibscales */
++};
++
++/*
++ * Program gain and integration time, then restart the ADC. The integration
++ * time is kept in whole milliseconds and reported as set, which existing
++ * userspace calibrations rely on; the ADC runs whole 2.816 ms steps of it.
++ */
++static int tsl2540_enable(struct tsl2540_data *data)
++{
++	unsigned int steps = data->itime_ms * 1000 / TSL2540_ATIME_STEP_US;
++	const u8 seq[][2] = {
++		{ TSL2540_REG_ENABLE, 0 },
++		{ TSL2540_REG_INTENAB, 0 },
++		{ TSL2540_REG_ATIME, steps - 1 },
++		{ TSL2540_REG_CFG0, TSL2540_CFG0_DEFAULT },
++		{ TSL2540_REG_CFG1, tsl2540_gain_cfg1[data->gain] },
++		{ TSL2540_REG_CFG2, tsl2540_gain_cfg2[data->gain] },
++		{ TSL2540_REG_ENABLE, TSL2540_ENABLE_PON },
++	};
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(seq); i++) {
++		ret = i2c_smbus_write_byte_data(data->client, seq[i][0],
++						seq[i][1]);
++		if (ret)
++			return ret;
++	}
++
++	fsleep(TSL2540_PON_DELAY_US);
++
++	ret = i2c_smbus_write_byte_data(data->client, TSL2540_REG_ENABLE,
++					TSL2540_ENABLE_PON | TSL2540_ENABLE_AEN);
++	if (ret)
++		return ret;
++
++	/* One full cycle plus margin before the data registers are valid */
++	data->ready = jiffies +
++		      msecs_to_jiffies(data->itime_ms + data->itime_ms / 8 + 1);
++
++	return 0;
++}
++
++static int tsl2540_disable(struct tsl2540_data *data)
++{
++	return i2c_smbus_write_byte_data(data->client, TSL2540_REG_ENABLE, 0);
++}
++
++static void tsl2540_disable_action(void *data)
++{
++	tsl2540_disable(data);
++}
++
++static int tsl2540_read_channel(struct tsl2540_data *data, int channel,
++				int *val)
++{
++	unsigned long now;
++	int ret;
++
++	guard(mutex)(&data->lock);
++
++	now = jiffies;
++	if (time_before(now, data->ready))
++		msleep(jiffies_to_msecs(data->ready - now));
++
++	/* A word read latches the high byte with the low one */
++	ret = i2c_smbus_read_word_data(data->client,
++				       TSL2540_REG_CH0DATA + 2 * channel);
++	if (ret < 0)
++		return ret;
++
++	*val = ret;
++	return IIO_VAL_INT;
++}
++
++static int tsl2540_set_gain(struct tsl2540_data *data, int calibscale)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(tsl2540_calibscales); i++)
++		if (tsl2540_calibscales[i] == calibscale)
++			break;
++	if (i == ARRAY_SIZE(tsl2540_calibscales))
++		return -EINVAL;
++
++	guard(mutex)(&data->lock);
++	data->gain = i;
++	return tsl2540_enable(data);
++}
++
++static int tsl2540_set_itime(struct tsl2540_data *data, int val, int val2)
++{
++	if (val || val2 < TSL2540_ITIME_MIN_MS * 1000 ||
++	    val2 > TSL2540_ITIME_MAX_MS * 1000)
++		return -EINVAL;
++
++	guard(mutex)(&data->lock);
++	data->itime_ms = val2 / 1000;
++	return tsl2540_enable(data);
++}
++
++static int tsl2540_read_raw(struct iio_dev *indio_dev,
++			    struct iio_chan_spec const *chan,
++			    int *val, int *val2, long mask)
++{
++	struct tsl2540_data *data = iio_priv(indio_dev);
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		return tsl2540_read_channel(data, chan->channel, val);
++	case IIO_CHAN_INFO_CALIBSCALE:
++		*val = tsl2540_calibscales[data->gain];
++		return IIO_VAL_INT;
++	case IIO_CHAN_INFO_INT_TIME:
++		*val = 0;
++		*val2 = data->itime_ms * 1000;
++		return IIO_VAL_INT_PLUS_MICRO;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int tsl2540_write_raw(struct iio_dev *indio_dev,
++			     struct iio_chan_spec const *chan,
++			     int val, int val2, long mask)
++{
++	struct tsl2540_data *data = iio_priv(indio_dev);
++
++	switch (mask) {
++	case IIO_CHAN_INFO_CALIBSCALE:
++		return tsl2540_set_gain(data, val);
++	case IIO_CHAN_INFO_INT_TIME:
++		return tsl2540_set_itime(data, val, val2);
++	default:
++		return -EINVAL;
++	}
++}
++
++static int tsl2540_write_raw_get_fmt(struct iio_dev *indio_dev,
++				     struct iio_chan_spec const *chan,
++				     long mask)
++{
++	switch (mask) {
++	case IIO_CHAN_INFO_CALIBSCALE:
++		return IIO_VAL_INT;
++	case IIO_CHAN_INFO_INT_TIME:
++		return IIO_VAL_INT_PLUS_MICRO;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int tsl2540_read_avail(struct iio_dev *indio_dev,
++			      struct iio_chan_spec const *chan,
++			      const int **vals, int *type, int *length,
++			      long mask)
++{
++	switch (mask) {
++	case IIO_CHAN_INFO_CALIBSCALE:
++		*vals = tsl2540_calibscales;
++		*type = IIO_VAL_INT;
++		*length = ARRAY_SIZE(tsl2540_calibscales);
++		return IIO_AVAIL_LIST;
++	case IIO_CHAN_INFO_INT_TIME:
++		*vals = tsl2540_itime_range;
++		*type = IIO_VAL_INT_PLUS_MICRO;
++		*length = ARRAY_SIZE(tsl2540_itime_range);
++		return IIO_AVAIL_RANGE;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_info tsl2540_info = {
++	.read_raw = tsl2540_read_raw,
++	.write_raw = tsl2540_write_raw,
++	.write_raw_get_fmt = tsl2540_write_raw_get_fmt,
++	.read_avail = tsl2540_read_avail,
++};
++
++#define TSL2540_CHANNEL(_ch) {						\
++	.type = IIO_INTENSITY,						\
++	.indexed = 1,							\
++	.channel = (_ch),						\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_CALIBSCALE) |	\
++				    BIT(IIO_CHAN_INFO_INT_TIME),	\
++	.info_mask_shared_by_type_available =				\
++				    BIT(IIO_CHAN_INFO_CALIBSCALE) |	\
++				    BIT(IIO_CHAN_INFO_INT_TIME),	\
++}
++
++static const struct iio_chan_spec tsl2540_channels[] = {
++	TSL2540_CHANNEL(0),	/* visible */
++	TSL2540_CHANNEL(1),	/* infrared */
++};
++
++static int tsl2540_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct tsl2540_data *data;
++	struct iio_dev *indio_dev;
++	int id, rev, rev2, ret;
++
++	if (!i2c_check_functionality(client->adapter,
++				     I2C_FUNC_SMBUS_BYTE_DATA |
++				     I2C_FUNC_SMBUS_WORD_DATA))
++		return -EOPNOTSUPP;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*data));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	data = iio_priv(indio_dev);
++	data->client = client;
++	data->itime_ms = TSL2540_ITIME_MAX_MS;
++	data->gain = TSL2540_GAIN_DEFAULT;
++	i2c_set_clientdata(client, indio_dev);
++
++	ret = devm_mutex_init(dev, &data->lock);
++	if (ret)
++		return ret;
++
++	ret = devm_regulator_get_enable(dev, "vdd");
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable vdd\n");
++
++	id = i2c_smbus_read_byte_data(client, TSL2540_REG_ID);
++	rev = i2c_smbus_read_byte_data(client, TSL2540_REG_REVID);
++	rev2 = i2c_smbus_read_byte_data(client, TSL2540_REG_REVID2);
++	if (id < 0 || rev < 0 || rev2 < 0)
++		return dev_err_probe(dev, -ENODEV, "no response (%d)\n",
++				     id < 0 ? id : rev < 0 ? rev : rev2);
++
++	if ((id & TSL2540_ID_MASK) != TSL2540_ID ||
++	    (rev & TSL2540_REVID_MASK) != TSL2540_REVID ||
++	    rev2 != TSL2540_REVID2)
++		return dev_err_probe(dev, -ENODEV,
++				     "unknown ID %#04x, REVID %#04x, REVID2 %#04x\n",
++				     id, rev, rev2);
++
++	ret = devm_add_action_or_reset(dev, tsl2540_disable_action, data);
++	if (ret)
++		return ret;
++
++	ret = tsl2540_enable(data);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable\n");
++
++	indio_dev->name = "tsl2540";
++	indio_dev->info = &tsl2540_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = tsl2540_channels;
++	indio_dev->num_channels = ARRAY_SIZE(tsl2540_channels);
++
++	return devm_iio_device_register(dev, indio_dev);
++}
++
++static int tsl2540_suspend(struct device *dev)
++{
++	struct tsl2540_data *data = iio_priv(dev_get_drvdata(dev));
++
++	guard(mutex)(&data->lock);
++	return tsl2540_disable(data);
++}
++
++static int tsl2540_resume(struct device *dev)
++{
++	struct tsl2540_data *data = iio_priv(dev_get_drvdata(dev));
++
++	guard(mutex)(&data->lock);
++	return tsl2540_enable(data);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(tsl2540_pm_ops, tsl2540_suspend,
++				tsl2540_resume);
++
++static const struct of_device_id tsl2540_of_match[] = {
++	{ .compatible = "ams,tsl2540" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, tsl2540_of_match);
++
++static const struct i2c_device_id tsl2540_id[] = {
++	{ "tsl2540" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, tsl2540_id);
++
++static struct i2c_driver tsl2540_driver = {
++	.driver = {
++		.name = "tsl2540",
++		.of_match_table = tsl2540_of_match,
++		.pm = pm_sleep_ptr(&tsl2540_pm_ops),
++	},
++	.probe = tsl2540_probe,
++	.id_table = tsl2540_id,
++};
++module_i2c_driver(tsl2540_driver);
++
++MODULE_DESCRIPTION("ams TSL2540 ambient light sensor driver");
++MODULE_LICENSE("GPL");

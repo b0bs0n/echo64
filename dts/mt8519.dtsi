@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MediaTek MT8519 SoC (4x Cortex-A55) device tree description.
+ *
+ * Standalone-dtc friendly: interrupt specifiers are written as literals using
+ * the GIC binding constants:
+ *   cell 0: GIC_SPI = 0, GIC_PPI = 1
+ *   cell 1: SPI/PPI number
+ *   cell 2: IRQ_TYPE_LEVEL_HIGH = 4 (IRQ_TYPE_EDGE_RISING = 1)
+ *
+ * SPIs are level-high straight into the GIC (no mt6577-sysirq polarity inverter).
+ */
+
+/ {
+	compatible = "mediatek,mt8519";
+	interrupt-parent = <&gic>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * MPIDR Aff1 = core number (0x000/0x100/0x200/0x300), matching
+		 * hardware topology; unit addresses follow reg.
+		 *
+		 * cpu-idle-states and cpu-release-addr (unused with PSCI) are
+		 * omitted here; DVFS is provided by cpufreq-hw in the board DTS.
+		 */
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x000>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
+		};
+
+		cpu1: cpu@100 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x100>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
+		};
+
+		cpu2: cpu@200 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x200>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
+		};
+
+		cpu3: cpu@300 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x300>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
+		};
+
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+
+				core1 {
+					cpu = <&cpu1>;
+				};
+
+				core2 {
+					cpu = <&cpu2>;
+				};
+
+				core3 {
+					cpu = <&cpu3>;
+				};
+			};
+		};
+	};
+
+	/*
+	 * Stock: compatible = "arm,psci-1.0" only. The 0.2 fallback is valid per
+	 * the binding. An arm64 kernel issues SMC64 function IDs (CPU_ON is
+	 * 0xc4000003); whether BL31 accepts them is still a hardware question.
+	 */
+	psci {
+		compatible = "arm,psci-1.0", "arm,psci-0.2";
+		method = "smc";
+	};
+
+	/* Fixed clocks. Only clk26m is wired up in Phase 2 (UART baud + bus). */
+	clk26m: oscillator-26m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+		clock-output-names = "clk26m";
+	};
+
+	/* Stock: clk13m (sys_timer source) and clk32k, kept for Phase 3. */
+	clk13m: oscillator-13m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <13000000>;
+		clock-output-names = "clk13m";
+	};
+
+	clk32k: oscillator-32k {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <32768>;
+		clock-output-names = "clk32k";
+	};
+
+	/* Stock: arm,armv8-pmuv3 + arm,cortex-a7-pmu on PPI 7, level-high. */
+	pmu {
+		compatible = "arm,cortex-a55-pmu";
+		interrupts = <1 7 4>;		/* GIC_PPI 7 IRQ_TYPE_LEVEL_HIGH */
+	};
+
+	/*
+	 * PPI order: secure phys (13), non-secure phys (14), virtual (11),
+	 * hyp (10), all level-high, matching stock. The stock tree carries
+	 * clock-frequency = 13 MHz and no arm,no-tick-in-suspend. The binding
+	 * prefers firmware to program CNTFRQ_EL0; keep the stock value until
+	 * CNTFRQ is read back on hardware, then drop it.
+	 */
+	timer: timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <1 13 4>,		/* GIC_PPI 13: secure phys */
+			     <1 14 4>,		/* GIC_PPI 14: non-secure phys */
+			     <1 11 4>,		/* GIC_PPI 11: virtual */
+			     <1 10 4>;		/* GIC_PPI 10: hyp */
+		clock-frequency = <13000000>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* Stock: GICD 0x0c000000+0x40000, GICR 0x0c040000+0x200000, no ITS. */
+		gic: interrupt-controller@c000000 {
+			compatible = "arm,gic-v3";
+			#interrupt-cells = <3>;
+			#address-cells = <0>;
+			interrupt-controller;
+			#redistributor-regions = <1>;
+			reg = <0 0x0c000000 0 0x40000>,	/* GICD */
+			      <0 0x0c040000 0 0x200000>;	/* GICR */
+			interrupts = <1 9 4>;		/* GIC_PPI 9: maintenance */
+		};
+
+		/*
+		 * Phase 3 blocks (stock base addresses, not yet described):
+		 *
+		 * Clocks / system controllers (clk-mt8519 not ported yet):
+		 *   topckgen     syscon@10000000   size 0x1000  mediatek,mt8519-topckgen
+		 *   infracfg_ao  syscon@10001000   size 0x1000  mediatek,mt8519-infracfg_ao
+		 *                                  (+ ti,syscon-reset child)
+		 *   pericfg      syscon@10003000   size 0x1000  mediatek,mt8519-pericfg
+		 *   scpsys/spm   syscon@10006000   size 0x1000  mediatek,mt8519-power-controller
+		 *   toprgu       @10007000         size 0x1000  mediatek,mt8519-rgu, SPI 0x41
+		 *   apmixedsys   syscon@1000c000   size 0x1000  mediatek,mt8519-apmixedsys
+		 *   imp_iic_wrap_ao   @1000d000, imp_iic_wrap_peri @11009000 (I2C clocks)
+		 *   sys_timer    @10017000         size 0x1000  mediatek,mt6765-timer,
+		 *                                  SPI 0xb6, clk13m
+		 *
+		 * Pinctrl (pinctrl-mt8519 not ported yet):
+		 *   pio          pinctrl@10005000  mediatek,mt8519-pinctrl, 108 GPIOs,
+		 *                                  SPI 0xa3; reg blocks (each 0x1000):
+		 *                gpio 0x10005000, iocfg_tr 0x11f30000, iocfg_tm 0x11f20000,
+		 *                iocfg_tl 0x11f10000, iocfg_rt 0x11d40000,
+		 *                iocfg_rb 0x11d50000, iocfg_lt 0x11e20000,
+		 *                iocfg_lb 0x11e30000, eint 0x1000b000
+		 *
+		 * Other UARTs:
+		 *   uart1        serial@1000e000   size 0x1000  SPI 0x68 (stock: disabled)
+		 *   uart2        serial@1000f000   size 0x1000  SPI 0x69 (stock: DSP console)
+		 *
+		 * SPI-NAND (SNFI):
+		 *   nandc        nfi@11018000      NFI 0x11018000+0x1000, ECC 0x11019000+0x1000,
+		 *                                  SPI 0x7d / 0x7e, mediatek,mt8519-nfc
+		 *
+		 * I2C (mediatek,mt8519-i2c; main + AP-DMA window):
+		 *   i2c0         i2c@10019100      0x10019100+0x100, DMA 0x11000080+0x80, SPI 0xc8
+		 *   i2c1         i2c@1001c100      0x1001c100+0x100, DMA 0x11000180+0x80, SPI 0xc0
+		 *   i2c2         i2c@10013100      0x10013100+0x100, DMA 0x11000280+0x80, SPI 0x116
+		 *   i2c3         i2c@11007000      0x11007000+0x1000, DMA 0x11000380+0x80, SPI 0x66
+		 *   i2c4         i2c@11008000      0x11008000+0x1000, DMA 0x11000480+0x80, SPI 0x115
+		 *
+		 * MMC / SDIO:
+		 *   mmc0         mmc@11230000      0x11230000+0x1000, top 0x11d00000+0x1000,
+		 *                                  SPI 0x63 (stock: disabled, no eMMC)
+		 *   mmc1         sdio@11240000     0x11240000+0x1000, top 0x11f00000+0x1000,
+		 *                                  SPI 0x64 (MT7663 Wi-Fi/BT)
+		 *
+		 * USB (mtu3, high-speed only):
+		 *   ssusb        usb@11211000      mac 0x11211000+0x2dff, ippc 0x11213e00+0x100,
+		 *                                  SPI 0x60
+		 *   xhci         xhci@11210000     0x11210000+0x1000, SPI 0x83
+		 *   u2 T-PHY     usb-phy@11e00000 / @11e10000 (mediatek,generic-tphy-v2)
+		 *
+		 * Audio:
+		 *   afe          audio-controller@10610000
+		 *                                  0x10610000+0x4000, 0x10620000+0x10000,
+		 *                                  SPI 0x92, power domain audio (0)
+		 */
+
+		/*
+		 * UART0: stock bus clock is infracfg_ao gate 0x0b; until clk-mt8519
+		 * is ported, both clocks point at clk26m and the gate stays as the
+		 * bootloader left it. No reg-shift/reg-io-width: 8250_mtk sets
+		 * regshift = 2 and UPIO_MEM32 itself (the stock node has neither).
+		 * No pinctrl in the stock tree either; pinmux is inherited.
+		 */
+		uart0: serial@11002000 {
+			compatible = "mediatek,mt8519-uart", "mediatek,mt6577-uart";
+			reg = <0 0x11002000 0 0x1000>;
+			interrupts = <0 103 4>;		/* GIC_SPI 103 (0x67) IRQ_TYPE_LEVEL_HIGH */
+			clocks = <&clk26m>, <&clk26m>;
+			clock-names = "baud", "bus";
+			status = "disabled";
+		};
+	};
+};

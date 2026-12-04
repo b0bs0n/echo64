@@ -1,0 +1,54 @@
+Third-Party Notices and Licensing
+=================================
+
+Unless noted otherwise in an individual file's SPDX header, this repository is
+licensed under the GNU General Public License, version 2.0 (see LICENSE).
+
+No proprietary firmware blobs, stock bootloader images, vendor audio tuning
+files, or per-device secrets are committed in this repository. MT7663 Wi-Fi/BT
+firmware (`mt7663pr2h.bin`, `mt7663_n9_v3.bin`) is fetched at build time from
+upstream `linux-firmware` (https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git,
+`LicenseRef-LICENCE.mediatek`) with SHA-256 verification. Anyone redistributing
+built SquashFS or FIT images must comply with the applicable firmware and
+open-source (GPL/LGPL) licenses.
+
+1. Linux Kernel Patches, Drivers, and Device Trees (`patches/mt8519-612/`, `dts/`)
+   - License: GPL-2.0-only (or GPL-2.0-or-later / dual GPL-2.0 OR MIT where
+     indicated by an individual file's SPDX header).
+   - Several MediaTek MT8519 drivers (`clk-mt8519*`, `pinctrl-mt8519*`,
+     `mt8519-pm-domains.h`, `mt6395-regulator.c`, `gpio-amzncpld.c`,
+     `leds-is31fl3246.c`, `ak5704.{c,h}`, `sound/soc/mediatek/mt8519/*`, and
+     the `tsl2540` IIO driver in `0013-iio-light-add-ams-tsl2540.patch`) are
+     forward-ported from the publicly released GPLv2 Linux 5.4 kernel source for
+     the Echo Dot 5th Generation (MT8519) to Linux 6.12 LTS, preserving all
+     original copyright notices and SPDX license identifiers.
+   - `patches/mt8519-612/0001..0016` are patches against mainline Linux 6.12 LTS
+     (https://www.kernel.org/, GPL-2.0-only).
+
+2. AirPlay 2 Build Patches (`patches/airplay2/`)
+   - `nqptp-run-as-user.patch`, `shairport-sync-ma-format.patch`,
+     `shairport-sync-ssrc0-fallback.patch`, and
+     `shairport-sync-stdout-delay.patch` are derived from the TECHO5 project
+     (https://github.com/HuskerMinion/techo5), licensed under the MIT License
+     (full license text in LICENSES/MIT).
+   - `scripts/build-airplay2.sh` downloads and cross-compiles upstream
+     `shairport-sync` (https://github.com/mikebrady/shairport-sync, MIT/GPL),
+     `nqptp` (https://github.com/mikebrady/nqptp, GPL-2.0-only), and `FFmpeg`
+     (https://ffmpeg.org/, LGPL-2.1+ / GPL-2.0+) from their respective upstream
+     release archives at build time.
+
+3. Userspace Rootfs (`scripts/build-alpine-rootfs.sh`, `scripts/build-alpine-flash.sh`)
+   - Packages are fetched directly from official Alpine Linux v3.25 `aarch64`
+     mirrors (https://dl-cdn.alpinelinux.org/alpine/v3.25/) and verified
+     against Alpine's official signing keys during rootfs assembly.
+   - Companion voice-satellite daemon `echod` is part of TECHO5
+     (https://github.com/HuskerMinion/techo5, MIT License; see LICENSES/MIT).
+   - BL2 USB upload support in `scripts/patch-uboot-unlocked.py` and
+     `scripts/usb-ramboot.py` optionally invokes an external checkout of
+     `firebreak` supplied by the user via `--firebreak`.
+
+4. Trademarks
+   - Amazon and Echo are trademarks of Amazon.com, Inc. or its affiliates.
+   - AirPlay is a trademark of Apple Inc.
+   - This project is independent and not affiliated with or endorsed by Amazon,
+     MediaTek, or Apple.

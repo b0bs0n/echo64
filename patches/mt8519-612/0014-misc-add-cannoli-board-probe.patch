@@ -1,0 +1,44 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH] misc: add MT8519 Echo Dot 5 multi-SKU I2C board probe
+
+Wire drivers/misc/cannoli-board-probe.c into Kconfig and Makefile.
+Uses mainline CONFIG_OF_DYNAMIC of_changeset to probe and enable the
+fitted LED ring (IS31FL3246 vs LP5036), speaker amp (MAX98396 vs
+TAS2764), and mic ADC (AK5704 vs TLV320ADC5140) before enabling /sound.
+
+---
+ drivers/misc/Kconfig  | 11 +++++++++++
+ drivers/misc/Makefile |  1 +
+ 2 files changed, 12 insertions(+)
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 6a56b9c8d..4a1d88c1e 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -608,6 +608,16 @@ config MARVELL_CN10K_DPI
+ 	  To compile this driver as a module, choose M here: the module will
+ 	  be called mrvl_cn10k_dpi.
+ 
++config MT8519_CANNOLI_BOARD_PROBE
++	bool "MT8519 Echo Dot 5th Gen multi-SKU I2C board probe"
++	depends on OF && I2C && GPIOLIB && REGULATOR
++	select OF_DYNAMIC
++	help
++	  Probes interchangeable I2C hardware variants on Echo Dot 5th Gen
++	  (cannoli) boards (IS31FL3246 vs LP5036 LED ring, MAX98396 vs TAS2764
++	  speaker amp, AK5704 vs TLV320ADC5140 mic ADC) and enables the fitted
++	  device tree nodes via of_changeset before bringing up the sound card.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index f7a487f64..3a5d1c0c9 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -69,4 +69,5 @@ obj-$(CONFIG_TPS6594_ESM)	+= tps6594-esm.o
+ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+ obj-$(CONFIG_NSM)		+= nsm.o
+ obj-$(CONFIG_MARVELL_CN10K_DPI)	+= mrvl_cn10k_dpi.o
++obj-$(CONFIG_MT8519_CANNOLI_BOARD_PROBE) += cannoli-board-probe.o
+ obj-y				+= keba/

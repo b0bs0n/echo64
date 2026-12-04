@@ -1,0 +1,209 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH 16/16] mt8519: wire MT8519 clk, pinctrl, gpio, leds, regulator, and ASoC into Kconfig/Makefile
+
+Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
+---
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -1029,4 +1029,29 @@
+ 	help
+ 	  This driver supports MediaTek MT8516 audsys clocks.
+ 
++
++config COMMON_CLK_MT8519
++	tristate "Clock driver for MediaTek MT8519"
++	depends on ARM64 || COMPILE_TEST
++	select COMMON_CLK_MEDIATEK
++	default ARCH_MEDIATEK
++	help
++	  This driver supports MediaTek MT8519 apmixedsys, topckgen and
++	  infracfg_ao clocks.
++
++config COMMON_CLK_MT8519_PERICFG
++	tristate "Clock driver for MediaTek MT8519 pericfg"
++	depends on COMMON_CLK_MT8519
++	default COMMON_CLK_MT8519
++	help
++	  This driver supports MediaTek MT8519 pericfg clocks.
++
++config COMMON_CLK_MT8519_IMP_IIC_WRAP
++	tristate "Clock driver for MediaTek MT8519 imp_iic_wrap"
++	depends on COMMON_CLK_MT8519
++	default COMMON_CLK_MT8519
++	help
++	  This driver supports MediaTek MT8519 imp_iic_wrap_ao and
++	  imp_iic_wrap_peri clocks, needed by the I2C controllers.
++
+ endmenu
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -154,3 +154,8 @@
+ obj-$(CONFIG_COMMON_CLK_MT8365_VENC) += clk-mt8365-venc.o
+ obj-$(CONFIG_COMMON_CLK_MT8516) += clk-mt8516-apmixedsys.o clk-mt8516.o
+ obj-$(CONFIG_COMMON_CLK_MT8516_AUDSYS) += clk-mt8516-aud.o
++
++obj-$(CONFIG_COMMON_CLK_MT8519) += clk-mt8519.o
++obj-$(CONFIG_COMMON_CLK_MT8519_PERICFG) += clk-mt8519-pericfg.o
++obj-$(CONFIG_COMMON_CLK_MT8519_IMP_IIC_WRAP) += clk-mt8519-imp_iic_wrap_ao.o \
++					      clk-mt8519-imp_iic_wrap_peri.o
+--- a/drivers/pinctrl/mediatek/Kconfig
++++ b/drivers/pinctrl/mediatek/Kconfig
+@@ -263,4 +263,17 @@
+ 	default MFD_MT6397
+ 	select PINCTRL_MTK
+ 
++
++config PINCTRL_MT8519
++	bool "MediaTek MT8519 pin control"
++	depends on OF
++	depends on ARM64 || COMPILE_TEST
++	default ARM64 && ARCH_MEDIATEK
++	select PINCTRL_MTK_PARIS
++	help
++	  Say yes here to support pin controller and gpio driver
++	  on MediaTek MT8519 SoC.
++	  In MTK platform, we support virtual gpio and use it to
++	  map specific eint which doesn't have real gpio pin.
++
+ endmenu
+--- a/drivers/pinctrl/mediatek/Makefile
++++ b/drivers/pinctrl/mediatek/Makefile
+@@ -37,3 +37,5 @@
+ obj-$(CONFIG_PINCTRL_MT8365)		+= pinctrl-mt8365.o
+ obj-$(CONFIG_PINCTRL_MT8516)		+= pinctrl-mt8516.o
+ obj-$(CONFIG_PINCTRL_MT6397)		+= pinctrl-mt6397.o
++
++obj-$(CONFIG_PINCTRL_MT8519)		+= pinctrl-mt8519.o
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -1930,3 +1930,10 @@
+ endmenu
+ 
+ endif
++
++config GPIO_AMZNCPLD
++	tristate "Amazon CPLD45575 I2C GPIO/IRQ expander"
++	depends on I2C
++	select GPIOLIB_IRQCHIP
++	help
++	  GPIO and IRQ expander driver for Amazon Echo Dot 5th Gen CPLD.
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -204,3 +204,5 @@
+ obj-$(CONFIG_GPIO_ZEVIO)		+= gpio-zevio.o
+ obj-$(CONFIG_GPIO_ZYNQ)			+= gpio-zynq.o
+ obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
++
++obj-$(CONFIG_GPIO_AMZNCPLD) += gpio-amzncpld.o
+--- a/drivers/leds/Kconfig
++++ b/drivers/leds/Kconfig
+@@ -974,3 +974,10 @@
+ source "drivers/leds/simple/Kconfig"
+ 
+ endif # NEW_LEDS
++
++config LEDS_IS31FL3246
++	tristate "LED support for Lumissil IS31FL3246"
++	depends on LEDS_CLASS_MULTICOLOR && I2C
++	select REGMAP_I2C
++	help
++	  Driver for Lumissil IS31FL3246 36-channel LED controller.
+--- a/drivers/leds/Makefile
++++ b/drivers/leds/Makefile
+@@ -119,3 +119,5 @@
+ 
+ # Simple LED drivers
+ obj-y					+= simple/
++
++obj-$(CONFIG_LEDS_IS31FL3246) += leds-is31fl3246.o
+--- a/drivers/regulator/Kconfig
++++ b/drivers/regulator/Kconfig
+@@ -1722,3 +1722,10 @@
+ 	  for LCD display panel.
+ 
+ endif
++
++config REGULATOR_MT6395
++	tristate "MediaTek MT6395 PMIC regulator"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Regulator driver for MediaTek MT6395 PMIC.
+--- a/drivers/regulator/Makefile
++++ b/drivers/regulator/Makefile
+@@ -203,3 +203,5 @@
+ obj-$(CONFIG_REGULATOR_WM8994) += wm8994-regulator.o
+ 
+ ccflags-$(CONFIG_REGULATOR_DEBUG) += -DDEBUG
++
++obj-$(CONFIG_REGULATOR_MT6395) += mt6395-regulator.o
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -2602,3 +2602,13 @@
+ 	tristate "Qualcomm TX Macro in LPASS(Low Power Audio SubSystem)"
+ 
+ endmenu
++# Insert into sound/soc/codecs/Kconfig after the SND_SOC_AK5558 block,
++# and add "imply SND_SOC_AK5704" to the SND_SOC_ALL_CODECS list.
++
++config SND_SOC_AK5704
++	tristate "AKM AK5704 4-channel microphone ADC"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Enable support for the Asahi Kasei Microdevices AK5704
++	  4-channel microphone ADC with TDM output.
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -822,3 +822,7 @@
+ 
+ # Mux
+ obj-$(CONFIG_SND_SOC_SIMPLE_MUX)	+= snd-soc-simple-mux.o
++# Insert into sound/soc/codecs/Makefile: the first line next to
++# snd-soc-ak5558-y, the second next to the SND_SOC_AK5558 obj- line.
++snd-soc-ak5704-y := ak5704.o
++obj-$(CONFIG_SND_SOC_AK5704)	+= snd-soc-ak5704.o
+--- a/sound/soc/mediatek/Kconfig
++++ b/sound/soc/mediatek/Kconfig
+@@ -318,3 +318,34 @@
+ 	  boards with the MT6357 PMIC codec.
+ 	  Select Y if you have such device.
+ 	  If unsure select "N".
++# Insert into sound/soc/mediatek/Kconfig before the SND_SOC_MT8183 block.
++# Also add to sound/soc/mediatek/Makefile:
++#   obj-$(CONFIG_SND_SOC_MT8519) += mt8519/
++
++config SND_SOC_MT8519
++	tristate "ASoC support for Mediatek MT8519 chip"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on COMMON_CLK
++	select SND_SOC_MEDIATEK
++	select REGMAP_MMIO
++	help
++	  This adds ASoC platform driver support for the MT8519 audio
++	  front end: memory interfaces, ETDM, PCM, DMIC, GASRC, SPDIF-in
++	  and multi-in.
++	  Select Y if you have such device.
++	  If unsure select "N".
++
++config SND_SOC_MT8519_MENDOCINO
++	tristate "ASoC Audio driver for MT8519 mendocino board"
++	depends on SND_SOC_MT8519
++	depends on I2C
++	select SND_SOC_AK5704
++	select SND_SOC_MAX98396
++	select SND_SOC_TAS2764
++	select SND_SOC_TLV320ADCX140
++	help
++	  This adds the ASoC machine driver for MT8519 boards with an
++	  ETDM speaker amplifier (MAX98396 or TAS2764) and an ETDM
++	  microphone ADC (AK5704 or TLV320ADCx140).
++	  Select Y if you have such device.
++	  If unsure select "N".
+--- a/sound/soc/mediatek/Makefile
++++ b/sound/soc/mediatek/Makefile
+@@ -10,3 +10,4 @@
+ obj-$(CONFIG_SND_SOC_MT8192) += mt8192/
+ obj-$(CONFIG_SND_SOC_MT8195) += mt8195/
+ obj-$(CONFIG_SND_SOC_MT8365) += mt8365/
++obj-$(CONFIG_SND_SOC_MT8519) += mt8519/

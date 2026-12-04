@@ -1,0 +1,15 @@
+# Build outputs, downloaded kernel/firmware trees, and local scratch files
+out/
+src/
+work/
+build/
+*.itb
+*.sqfs
+*.img
+*.bin
+*.dtb
+*.cpio*
+*.tar.*
+__pycache__/
+*.pyc
+.DS_Store
