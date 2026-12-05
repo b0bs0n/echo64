@@ -495,10 +495,12 @@ flash_vol_verified() {
   fi
   vol="$(find_vol "$vname" || true)"
   [ -n "$vol" ] || { echo "ERROR: UBI volume '$vname' not found" >&2; exit 1; }
-  maxb="$(cat "/sys/class/ubi/ubi0/$vol/data_bytes")"
+  rebs="$(cat "/sys/class/ubi/ubi0/$vol/reserved_ebs")"
+  ueb="$(cat "/sys/class/ubi/ubi0/$vol/usable_eb_size")"
+  maxb=$((rebs * ueb))
   sz="$(stat -c '%s' "$img")"
   if [ "$sz" -le 0 ] || [ "$sz" -gt "$maxb" ]; then
-    echo "ERROR: $img ($sz B) exceeds $vname volume size ($maxb B)" >&2
+    echo "ERROR: $img ($sz B) exceeds $vname volume capacity ($maxb B)" >&2
     exit 1
   fi
   ro="$(cat /sys/class/ubi/ubi0/ro_mode 2>/dev/null || echo 1)"

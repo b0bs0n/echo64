@@ -13,6 +13,7 @@
 	chosen {
 		stdout-path = "serial0:921600n8";
 		bootargs = "earlycon=ramoops,mmio32,0x4449f000 console=ttyS0,921600n8 loglevel=8 ignore_loglevel clk_ignore_unused panic=5 rdinit=/init";
+		echo64,install-mode = <0>;
 	};
 
 	memory@40000000 {

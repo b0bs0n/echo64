@@ -126,7 +126,12 @@ python3 scripts/patch-uboot-unlocked.py \
   --out out/uboot_a-unlocked.img
 ```
 
-Flash `out/${TARGET_DEVICE}-612-boot-a.itb` and `out/system-alpine-3.25.sqfs` over Wi-Fi via `cannoli-ota` (or `fastboot` on PID `0x0660` for `cannoli` / `0x0690` for `churro`). See [docs/DEV-WORKFLOW.md](docs/DEV-WORKFLOW.md) for the complete initial install, backup, and rollback steps.
+Flash `out/${TARGET_DEVICE}-612-boot-a.itb` and `out/system-alpine-3.25.sqfs` via:
+- **Existing 32-bit TECHO5 Dot 5 (Wi-Fi SSH OTA, zero USB):** `scripts/echo64-migrate-ssh.py`
+- **USB RAM-boot installer (`cannoli` / `churro`, zero TWRP, bypasses 30 MiB fastboot cap):** `scripts/echo64-install.py`
+- **Subsequent updates (wireless A/B OTA):** `cannoli-ota` / `churro-ota`
+
+See [docs/INSTALL.md](docs/INSTALL.md) for both install paths and [docs/DEV-WORKFLOW.md](docs/DEV-WORKFLOW.md) for kernel/rootfs development details.
 
 ---
 

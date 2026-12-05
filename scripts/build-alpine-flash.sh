@@ -300,7 +300,8 @@ fi
 
 echo "[flash] Assembling minimal boot_a switch_root initramfs..."
 rm -rf "${INITRD_DIR}"
-mkdir -p "${INITRD_DIR}"/{bin,sbin,lib,usr/sbin,proc,sys,dev,run,mnt/lower,mnt/overlay,newroot}
+mkdir -p "${INITRD_DIR}"/{bin,sbin,lib,usr/sbin,proc,sys,dev,run,tmp,mnt/lower,mnt/overlay,mnt/data,newroot}
+chmod 1777 "${INITRD_DIR}/tmp"
 
 # Copy musl dynamic linker + libc + busybox + ubiattach/ubiblock from Alpine rootfs
 cp -a "${ROOTFS_DIR}"/lib/ld-musl-aarch64.so.1 "${INITRD_DIR}/lib/"
@@ -308,6 +309,7 @@ cp -a "${ROOTFS_DIR}"/lib/libc.musl-aarch64.so.1 "${INITRD_DIR}/lib/" 2>/dev/nul
 cp -a "${ROOTFS_DIR}"/bin/busybox "${INITRD_DIR}/bin/busybox"
 cp -a "${ROOTFS_DIR}"/usr/sbin/ubiattach "${INITRD_DIR}/usr/sbin/ubiattach"
 cp -a "${ROOTFS_DIR}"/usr/sbin/ubiblock "${INITRD_DIR}/usr/sbin/ubiblock"
+cp -a "${ROOTFS_DIR}"/usr/sbin/ubiupdatevol "${INITRD_DIR}/usr/sbin/ubiupdatevol"
 REBOOT_BL_SRC="${REBOOT_BL_SRC:-${SCRIPT_DIR}/reboot-bootloader-arm64.S}"
 if [ ! -f "${REBOOT_BL_BIN}" ] && [ -f "${REBOOT_BL_SRC}" ]; then
   echo "[flash] Compiling ${REBOOT_BL_BIN} from ${REBOOT_BL_SRC}..."
@@ -338,7 +340,7 @@ done
 
 # Verify stage-1 ELF binaries have no missing shared library dependencies outside musl
 command -v readelf >/dev/null 2>&1 || { echo "ERROR: readelf not found!" >&2; exit 1; }
-for bin in "${INITRD_DIR}/bin/busybox" "${INITRD_DIR}/usr/sbin/ubiattach" "${INITRD_DIR}/usr/sbin/ubiblock"; do
+for bin in "${INITRD_DIR}/bin/busybox" "${INITRD_DIR}/usr/sbin/ubiattach" "${INITRD_DIR}/usr/sbin/ubiblock" "${INITRD_DIR}/usr/sbin/ubiupdatevol"; do
   BAD_LIBS="$(readelf -d "$bin" | awk '/NEEDED/{print $5}' | grep -v 'libc\.musl-aarch64\.so\.1' || true)"
   if [ -n "$BAD_LIBS" ]; then
     echo "ERROR: $bin requires extra shared libraries not in initramfs: $BAD_LIBS" >&2
@@ -347,7 +349,7 @@ for bin in "${INITRD_DIR}/bin/busybox" "${INITRD_DIR}/usr/sbin/ubiattach" "${INI
 done
 echo "[flash] Stage-1 ELF NEEDED check passed (musl only)."
 
-for app in sh ash mount umount mkdir cp cat grep awk sed tr cut head ls sleep usleep chmod chown rm mv ln echo; do
+for app in sh ash mount umount mkdir cp cat grep awk sed tr cut head ls sleep usleep chmod chown rm mv ln echo dd base64 sha256sum stat sync stty wc mktemp printf; do
   ln -s /bin/busybox "${INITRD_DIR}/bin/${app}"
 done
 for app in switch_root watchdog reboot; do
@@ -367,7 +369,15 @@ if [ -c /dev/watchdog ]; then
 fi
 
 rescue_shell() {
-  echo "[boot_a] ERROR: $1 -- dropping to rescue shell on /dev/ttyGS0 (use 'reboot -f' or '/sbin/reboot-bootloader')" > /dev/kmsg
+  # Release any partial root mounts/ubiblock so USB installer can update system_a/system_b cleanly
+  umount /newroot/data 2>/dev/null || true
+  umount /newroot 2>/dev/null || true
+  umount /mnt/overlay 2>/dev/null || true
+  umount /mnt/lower 2>/dev/null || true
+  if [ -n "${ROOT_VOL:-}" ] && [ -e "/dev/ubiblock${ROOT_VOL#ubi}" ]; then
+    ubiblock --remove "/dev/${ROOT_VOL}" >/dev/kmsg 2>&1 || true
+  fi
+  echo "[boot_a] $1 -- dropping to rescue shell on /dev/ttyGS0 (use 'reboot -f' or '/sbin/reboot-bootloader')" > /dev/kmsg
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     [ -c /dev/ttyGS0 ] && break
     usleep 200000
@@ -384,11 +394,19 @@ rescue_shell() {
 
 # Find MTD index for "ubi0" by name
 UBI_MTD="$(awk -F: '/"ubi0"/{gsub(/^mtd/,"",$1); print $1; exit}' /proc/mtd)"
-[ -n "$UBI_MTD" ] || rescue_shell "mtd partition 'ubi0' not found"
+[ -n "$UBI_MTD" ] || rescue_shell "ERROR: mtd partition 'ubi0' not found"
 
 # Attach ubi0 (subpage_sft=1 automatically uses vid_hdr_offs=2048)
 if [ ! -d /sys/class/ubi/ubi0 ]; then
-  ubiattach -d 0 -m "$UBI_MTD" >/dev/kmsg 2>&1 || rescue_shell "ubiattach -d 0 -m $UBI_MTD failed"
+  ubiattach -d 0 -m "$UBI_MTD" >/dev/kmsg 2>&1 || rescue_shell "ERROR: ubiattach -d 0 -m $UBI_MTD failed"
+fi
+
+# Explicit USB installer / rescue request via DTB /chosen/echo64,install-mode (untouched by U-Boot fdt_chosen and CONFIG_CMDLINE_FORCE)
+if [ -r /sys/firmware/devicetree/base/chosen/echo64,install-mode ]; then
+  _im="$(tr -d '\0' < /sys/firmware/devicetree/base/chosen/echo64,install-mode 2>/dev/null || true)"
+  if [ -n "$_im" ]; then
+    rescue_shell "echo64 USB installer mode"
+  fi
 fi
 
 # Determine active slot suffix (_a or _b) from U-Boot's chosen/bootargs (default _a)
