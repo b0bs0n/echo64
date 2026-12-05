@@ -121,11 +121,6 @@ static const char *mendocino_map_dai_name(const char *name)
 	return name;
 }
 
-static bool mendocino_codec_is_ti_adc(struct snd_soc_dai *codec_dai)
-{
-	return !strncmp(codec_dai->name, "tlv320adc", 9);
-}
-
 static int mendocino_etdm_hw_params(struct snd_pcm_substream *substream,
 				    struct snd_pcm_hw_params *params)
 {
@@ -134,7 +129,7 @@ static int mendocino_etdm_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct mendocino_etdm_data *etdm;
 	struct snd_soc_dai *codec_dai;
-	unsigned int mclk_multiplier, lrck_width, mclk, fmt;
+	unsigned int mclk_multiplier, lrck_width, mclk;
 	int id = rtd->dai_link->id;
 	int ret, i;
 
@@ -189,32 +184,10 @@ static int mendocino_etdm_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	/*
-	 * The TI ADC latches on the opposite BCLK edge from the AFE and the
-	 * AKM ADC, so flip its BCLK inversion relative to the link format.
+	 * Mainline tlv320adcx140 inverts BCLK once internally for DSP_A/DSP_B
+	 * formats and again for IB_NF (cancelling to BCLKINV=0), matching the
+	 * stock hardware edge, so ASoC's link dai_fmt is used directly.
 	 */
-	for_each_rtd_codec_dais(rtd, i, codec_dai) {
-		if (!mendocino_codec_is_ti_adc(codec_dai))
-			continue;
-
-		fmt = rtd->dai_link->dai_fmt;
-		switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
-		case SND_SOC_DAIFMT_NB_NF:
-			fmt = (fmt & ~SND_SOC_DAIFMT_INV_MASK) |
-			      SND_SOC_DAIFMT_IB_NF;
-			break;
-		case SND_SOC_DAIFMT_IB_NF:
-			fmt = (fmt & ~SND_SOC_DAIFMT_INV_MASK) |
-			      SND_SOC_DAIFMT_NB_NF;
-			break;
-		default:
-			return -EINVAL;
-		}
-
-		ret = snd_soc_dai_set_fmt(codec_dai, fmt);
-		if (ret && ret != -ENOTSUPP)
-			return ret;
-	}
-
 	return 0;
 }
 

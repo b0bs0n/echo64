@@ -35,7 +35,7 @@ Keep parallel jobs moderate (`-j4`) when sharing the build host with other servi
 On a fresh upstream Linux `6.12.120` tree at `/work/src/linux-6.12`:
 
 1. Copy drop-in sources from `patches/mt8519-612/{drivers,include,sound}/` into `src/linux-6.12/`.
-2. Apply `patches/mt8519-612/0001-*.patch` through `0016-*.patch` with `patch -p1` (`0016` wires all drop-in Kconfig and Makefile entries).
+2. Apply `patches/mt8519-612/0001-*.patch` through `0017-*.patch` with `patch -p1` (`0016` wires all drop-in Kconfig and Makefile entries).
 
 ### 3.2 Incremental Kernel + DTB Build
 

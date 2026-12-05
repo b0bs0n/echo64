@@ -42,5 +42,6 @@ directory, after copying the drop-in files):
 | `0014-misc-add-cannoli-board-probe.patch` | Wire `cannoli-board-probe.c` into `drivers/misc/{Kconfig,Makefile}` (`CONFIG_MT8519_CANNOLI_BOARD_PROBE`, selects `OF_DYNAMIC`) |
 | `0015-mmc-pwrseq-simple-hold-reset-pre-power-on.patch` | Honor `power-off-delay-us` in `mmc_pwrseq_simple_pre_power_on()` so MT7663S receives a full 100 ms hardware reset pulse on warm & fastboot reboots |
 | `0016-mt8519-wire-kconfig-and-makefiles.patch` | Wire all MT8519 drop-in drivers (`clk`, `pinctrl`, `gpio-amzncpld`, `leds-is31fl3246`, `mt6395-regulator`, `sound/soc/mediatek/mt8519`, `ak5704`) into Linux 6.12 Kconfig and Makefile files |
+| `0017-asoc-tlv320adcx140-clock-provider-mclk-and-rate.patch` | Implement `set_sysclk()` (`MST_CFG0` MCLK select) and clock-provider `MST_CFG0`/`MST_CFG1` rate/BCLK-ratio setup in mainline `tlv320adcx140` for TI-ADC Echo Dot 5 boards |
 
 All drivers compile with 0 warnings under `W=1`. MAX98396, AK5704, IS31FL3246, TSL2540, and `cannoli-board-probe` are hardware-verified on Echo Dot 5th Gen (MT8519) running 64-bit Linux `6.12.120`; TAS2764, TLV320ADC5140, and LP5036 multi-SKU paths are built in and ready for testing on those board revisions.

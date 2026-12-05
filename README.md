@@ -234,7 +234,7 @@ ssh root@<ECHO_IP> '
 
 ## Layout & License
 
-- `Containerfile`, `configs/`, `dts/`, `patches/mt8519-612/` (0001–0016 + drivers), `patches/airplay2/`, `scripts/`, `docs/DEV-WORKFLOW.md`.
+- `Containerfile`, `configs/`, `dts/`, `patches/mt8519-612/` (0001–0017 + drivers), `patches/airplay2/`, `scripts/`, `docs/DEV-WORKFLOW.md`.
 - Licensed under **GPL-2.0-only** ([LICENSE](LICENSE)); third-party notices in [NOTICE](NOTICE) and [LICENSES/MIT](LICENSES/MIT).
 
 *Amazon, Echo, Echo Dot, and Alexa are trademarks of Amazon.com, Inc. or its affiliates. MediaTek is a trademark of MediaTek Inc. Independent community project, not affiliated with or endorsed by Amazon or MediaTek.*

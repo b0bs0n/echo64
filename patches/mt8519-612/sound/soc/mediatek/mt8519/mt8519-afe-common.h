@@ -272,6 +272,8 @@ struct mt8519_fe_dai_data {
 
 struct mt8519_be_dai_data {
 	bool prepared[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int prepared_rate[SNDRV_PCM_STREAM_LAST + 1];
+	int apll_enabled[SNDRV_PCM_STREAM_LAST + 1];
 	unsigned int fmt_mode;
 };
 

@@ -996,7 +996,7 @@ static void mt8519_afe_etdm1_shutdown(struct snd_pcm_substream *substream,
 	unsigned int stream = substream->stream;
 	bool reset_in_change = (stream == SNDRV_PCM_STREAM_CAPTURE) ||
 		(clk_mode == MT8519_ETDM_SHARED_CLOCK);
-	unsigned int rate = substream->runtime->rate;
+	unsigned int rate = be->prepared_rate[stream] ?: substream->runtime->rate;
 	bool need_tuner = false;
 	bool slave_mode = etdm_data->slave_mode[stream];
 
@@ -1046,6 +1046,7 @@ static void mt8519_afe_etdm1_shutdown(struct snd_pcm_substream *substream,
 
 	if (be->prepared[stream]) {
 		be->prepared[stream] = false;
+		be->prepared_rate[stream] = 0;
 		if (rate % 8000)
 			mt8519_afe_disable_clk(afe,
 					afe_priv->clocks[MT8519_CLK_FA2SYS]);
@@ -1139,6 +1140,7 @@ static int mt8519_afe_etdm1_prepare(struct snd_pcm_substream *substream,
 	}
 
 	be->prepared[stream] = true;
+	be->prepared_rate[stream] = rate;
 
 	return 0;
 }
@@ -1222,7 +1224,7 @@ static void mt8519_afe_etdm2_shutdown(struct snd_pcm_substream *substream,
 		(clk_mode == MT8519_ETDM_SHARED_CLOCK);
 	bool need_tuner = false;
 	bool slave_mode = etdm_data->slave_mode[stream];
-	unsigned int rate = substream->runtime->rate;
+	unsigned int rate = be->prepared_rate[stream] ?: substream->runtime->rate;
 
 	dev_info(dai->dev, "%s stream %u clk_mode %u occupied %d\n",
 		__func__, stream, clk_mode, etdm_data->occupied[stream]);
@@ -1304,6 +1306,7 @@ static void mt8519_afe_etdm2_shutdown(struct snd_pcm_substream *substream,
 	}
 	if (be->prepared[stream]) {
 		be->prepared[stream] = false;
+		be->prepared_rate[stream] = 0;
 		if (rate % 8000)
 			mt8519_afe_disable_clk(afe,
 					afe_priv->clocks[MT8519_CLK_FA2SYS]);
@@ -1444,6 +1447,7 @@ static int mt8519_afe_etdm2_prepare(struct snd_pcm_substream *substream,
 			SNDRV_PCM_STREAM_CAPTURE);
 	}
 	be->prepared[stream] = true;
+	be->prepared_rate[stream] = rate;
 
 	return 0;
 }
@@ -2045,13 +2049,13 @@ static void mt8519_afe_disable_pcm1(struct mtk_base_afe *afe)
 static int mt8519_afe_configure_pcm1(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *dai)
 {
-	struct snd_pcm_runtime * const runtime = substream->runtime;
 	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
 	struct mt8519_afe_private *afe_priv = afe->platform_priv;
 	bool slave_mode = afe_priv->pcm_intf_data.slave_mode;
 	bool lrck_inv = afe_priv->pcm_intf_data.lrck_inv;
 	bool bck_inv = afe_priv->pcm_intf_data.bck_inv;
 	unsigned int fmt = afe_priv->pcm_intf_data.format;
+	unsigned int rate = dai->symmetric_rate;
 	unsigned int bit_width = dai->symmetric_sample_bits;
 	unsigned int val = 0;
 	int fs;
@@ -2068,7 +2072,7 @@ static int mt8519_afe_configure_pcm1(struct snd_pcm_substream *substream,
 		if (bck_inv)
 			val |= PCM_INTF_CON1_BCLK_OUT_INV;
 
-		fs = mt8519_afe_fs_timing(runtime->rate);
+		fs = mt8519_afe_fs_timing(rate);
 		regmap_update_bits(afe->regmap, AFE_PCM_SRC_FS_CON0,
 			PCM_TX_RX_SYNC_SAMPLE_RATE_MASK, PCM_TX_RX_SYNC_FS(fs));
 	} else {
@@ -2093,7 +2097,7 @@ static int mt8519_afe_configure_pcm1(struct snd_pcm_substream *substream,
 	else
 		val |= PCM_INTF_CON1_SYNC_LEN(bit_width);
 
-	switch (runtime->rate) {
+	switch (rate) {
 	case 48000:
 		val |= PCM_INTF_CON1_FS_48K;
 		break;
@@ -2495,10 +2499,11 @@ static void mt8519_afe_int_adda_shutdown(struct snd_pcm_substream *substream,
 {
 	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
 	struct mt8519_afe_private *afe_priv = afe->platform_priv;
+	struct mt8519_be_dai_data *be =
+		&afe_priv->be_data[dai->id - MT8519_AFE_BACKEND_BASE];
 	unsigned int stream = substream->stream;
-	unsigned int rate = substream->runtime->rate;
 
-	dev_dbg(dai->dev, "%s, rate:%u\n", __func__, rate);
+	dev_dbg(dai->dev, "%s, rate:%u\n", __func__, be->prepared_rate[stream]);
 
 	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DL_ASRC);
@@ -2508,14 +2513,13 @@ static void mt8519_afe_int_adda_shutdown(struct snd_pcm_substream *substream,
 		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_ADC);
 	}
 
-	if (!mt8519_afe_is_int_1x_en_low_power(afe)) {
-		if (rate % 8000)
-			mt8519_afe_disable_apll_associated_cfg(afe,
-				MT8519_AFE_APLL1);
-		else
-			mt8519_afe_disable_apll_associated_cfg(afe,
-				MT8519_AFE_APLL2);
+	if (be->apll_enabled[stream]) {
+		mt8519_afe_disable_apll_associated_cfg(afe,
+			be->apll_enabled[stream] - 1);
+		be->apll_enabled[stream] = 0;
 	}
+	be->prepared[stream] = false;
+	be->prepared_rate[stream] = 0;
 
 	mt8519_afe_disable_clk(afe, afe_priv->clocks[MT8519_CLK_TOP_AUD_26M]);
 	mt8519_afe_disable_main_clk(afe);
@@ -2525,19 +2529,31 @@ static int mt8519_afe_int_adda_prepare(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *dai)
 {
 	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	struct mt8519_afe_private *afe_priv = afe->platform_priv;
+	struct mt8519_be_dai_data *be =
+		&afe_priv->be_data[dai->id - MT8519_AFE_BACKEND_BASE];
 	unsigned int stream = substream->stream;
 	unsigned int rate = dai->symmetric_rate;
+	int target_apll = 0;
 
 	dev_info(dai->dev, "%s stream %d, rate = %d\n", __func__, stream, rate);
 
-	if (!mt8519_afe_is_int_1x_en_low_power(afe)) {
-		if (rate % 8000)
+	if (!mt8519_afe_is_int_1x_en_low_power(afe))
+		target_apll = ((rate % 8000) ? MT8519_AFE_APLL1 :
+			       MT8519_AFE_APLL2) + 1;
+
+	if (be->apll_enabled[stream] != target_apll) {
+		if (be->apll_enabled[stream])
+			mt8519_afe_disable_apll_associated_cfg(afe,
+				be->apll_enabled[stream] - 1);
+		if (target_apll)
 			mt8519_afe_enable_apll_associated_cfg(afe,
-				MT8519_AFE_APLL1);
-		else
-			mt8519_afe_enable_apll_associated_cfg(afe,
-				MT8519_AFE_APLL2);
+				target_apll - 1);
+		be->apll_enabled[stream] = target_apll;
 	}
+
+	be->prepared[stream] = true;
+	be->prepared_rate[stream] = rate;
 
 	if (stream == SNDRV_PCM_STREAM_CAPTURE)
 		return 0;
