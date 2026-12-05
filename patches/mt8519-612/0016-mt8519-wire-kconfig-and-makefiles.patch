@@ -155,7 +155,7 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
  	imply SND_SOC_ES7241
  	imply SND_SOC_FRAMER
  	imply SND_SOC_GTM601
-@@ -1129,5 +1130,12 @@
+@@ -1129,6 +1130,13 @@
  config SND_SOC_ES7241
  	tristate "Everest Semi ES7241 CODEC"
  
