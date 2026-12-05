@@ -193,7 +193,7 @@ bluetoothctl show | grep -E 'Controller|Class|Powered|Roles'
 /usr/local/bin/techo5-shairport-sync -V
 /usr/local/bin/techo5-nqptp -V
 date
-ls -la /etc/localtime /vendor/etc/audio-algorithms /var/lib/bluetooth
+ls -la /etc/localtime /store /vendor/etc/audio-algorithms /var/lib/bluetooth
 ```
 
 Always test a plain `reboot` after kernel changes to confirm MT7663S Wi-Fi + Bluetooth come back cleanly across warm reboots.

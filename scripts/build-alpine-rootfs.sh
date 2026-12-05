@@ -133,7 +133,8 @@ mkdir -p "${OUT_DIR}"/{dev,proc,sys,run,tmp,root/.ssh,var/log,var/empty,var/lib,
 chmod 1777 "${OUT_DIR}/tmp"
 chmod 700 "${OUT_DIR}/root/.ssh"
 
-# Share speaker tuning, BlueZ pairings, and bluez-alsa state from userdata when present
+# Share speaker tuning, volume curves, BlueZ pairings, and bluez-alsa state from userdata when present
+ln -sfn /data/techo5-store "${OUT_DIR}/store"
 ln -sfn /data/techo5-store/techo5/audio-algorithms "${OUT_DIR}/vendor/etc/audio-algorithms"
 rm -rf "${OUT_DIR}/var/lib/bluetooth" "${OUT_DIR}/var/lib/bluealsa" "${OUT_DIR}/usr/var/lib/bluealsa"
 mkdir -p "${OUT_DIR}/usr/var/lib"
