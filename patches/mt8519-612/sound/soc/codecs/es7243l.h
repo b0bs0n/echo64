@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * ALSA SoC ES7243L microphone ADC register definitions
+ */
+
+#ifndef _ES7243L_H
+#define _ES7243L_H
+
+#define ES7243L_RESET		0x00
+#define ES7243L_CLK1		0x01
+#define ES7243L_CLK2		0x02
+#define ES7243L_ADC_OSR		0x03
+#define ES7243L_PREDIV		0x04
+#define ES7243L_CLK_DIV		0x05
+#define ES7243L_BCLK_DIV	0x06
+#define ES7243L_CLK_TRI		0x07
+#define ES7243L_LRCK_DIV	0x08
+#define ES7243L_S1_SEL		0x09
+#define ES7243L_S3_SEL		0x0a
+#define ES7243L_SDP_FORMAT	0x0b
+#define ES7243L_TDM		0x0c
+#define ES7243L_ADCCTL1		0x0d
+#define ES7243L_ADC_VOL		0x0e
+#define ES7243L_ADCCTL2		0x0f
+#define ES7243L_ADCCTL3		0x10
+#define ES7243L_ADCCTL4		0x11
+#define ES7243L_ADCCTL5		0x12
+#define ES7243L_ADCCTL6		0x13
+#define ES7243L_ADC_HPF1	0x14
+#define ES7243L_ADC_HPF2	0x15
+#define ES7243L_ANALOG_PDN	0x16
+#define ES7243L_VMIDSEL		0x17
+#define ES7243L_ADC_BIAS	0x18
+#define ES7243L_PGA_BIAS	0x19
+#define ES7243L_ADC_IBIAS	0x1a
+#define ES7243L_ADC_MICBIAS	0x1b
+#define ES7243L_ADC_VRPBIAS	0x1c
+#define ES7243L_ADC_LP		0x1d
+#define ES7243L_ADC_PGA_LP	0x1e
+#define ES7243L_ADC_VMID	0x1f
+#define ES7243L_PGA1		0x20
+#define ES7243L_PGA2		0x21
+#define ES7243L_TESTMOD_F7	0xf7
+#define ES7243L_DLL_PDN		0xf9
+#define ES7243L_CHIPID1		0xfd
+
+#endif

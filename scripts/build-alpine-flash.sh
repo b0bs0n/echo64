@@ -18,21 +18,22 @@
 
 set -euo pipefail
 
+TARGET_DEVICE="${TARGET_DEVICE:-cannoli}"
 ROOTFS_DIR="${ROOTFS_DIR:-/work/out/alpine-rootfs-flash}"
 SQFS_OUT="${SQFS_OUT:-/work/out/system-alpine-3.25.sqfs}"
 INITRD_DIR="${INITRD_DIR:-/work/out/initramfs-boot-a}"
 INITRD_OUT="${INITRD_OUT:-/work/out/initramfs-boot-a.cpio.zst}"
 REBOOT_BL_BIN="${REBOOT_BL_BIN:-/work/out/reboot-bootloader-arm64}"
 KERNEL_IMG="${KERNEL_IMG:-/work/out/Image-alpine}"
-DTB_IMG="${DTB_IMG:-/work/out/mt8519-amazon-cannoli-flash.dtb}"
-ITS_FILE="${ITS_FILE:-/work/configs/cannoli-612-boot-a.its}"
-FIT_OUT="${FIT_OUT:-/work/out/cannoli-612-boot-a.itb}"
+DTB_IMG="${DTB_IMG:-/work/out/mt8519-amazon-${TARGET_DEVICE}-flash.dtb}"
+ITS_FILE="${ITS_FILE:-/work/configs/${TARGET_DEVICE}-612-boot-a.its}"
+FIT_OUT="${FIT_OUT:-/work/out/${TARGET_DEVICE}-612-boot-a.itb}"
 KCONFIG_FILE="${KCONFIG_FILE:-/work/out/kbuild-p3/.config}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if [ ! -d "${ROOTFS_DIR}/etc" ]; then
   echo "[flash] Building clean secret-free Alpine v3.25 rootfs first..."
-  SSH_PUBKEY_FILE="" WPA_CONF_FILE="" bash "${SCRIPT_DIR}/build-alpine-rootfs.sh"
+  TARGET_DEVICE="${TARGET_DEVICE}" OUT_DIR="${ROOTFS_DIR}" SSH_PUBKEY_FILE="" WPA_CONF_FILE="" bash "${SCRIPT_DIR}/build-alpine-rootfs.sh"
 fi
 
 # Strip any build-time credentials before packing flashable system_a SquashFS
@@ -81,7 +82,8 @@ mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts
 mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm
 mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
 
-[ -e /run/hosts ] || printf '127.0.0.1\tlocalhost localhost.localdomain cannoli\n::1\t\tlocalhost localhost.localdomain cannoli\n' > /run/hosts
+_hn="$(cat /etc/hostname 2>/dev/null || echo cannoli)"
+[ -e /run/hosts ] || printf '127.0.0.1\tlocalhost localhost.localdomain %s\n::1\t\tlocalhost localhost.localdomain %s\n' "$_hn" "$_hn" > /run/hosts
 
 hostname -F /etc/hostname
 ip link set lo up

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
 """Boot a raw U-Boot FIT (.itb) over USB fastboot without Android header wrapping.
 
 Google's `fastboot boot <file>` wraps non-ANDROID! files inside an Android boot.img
@@ -15,7 +14,7 @@ Backends:
     Raspberry Pi / Linux hosts if `pyusb` is not installed.
 
 Example:
-  python3 scripts/fastboot-boot-fit.py out/cannoli-612-boot-a.itb --wait 20
+  python3 scripts/fastboot-boot-fit.py out/cannoli-612-arm64.itb --wait 20
 """
 from __future__ import annotations
 
@@ -29,7 +28,7 @@ import time
 from pathlib import Path
 
 DEFAULT_VID = 0x1949
-DEFAULT_PID = 0x0660
+DEFAULT_PIDS = (0x0660, 0x0690)
 FB_CLASS = 0xFF
 FB_SUBCLASS = 0x42
 FB_PROTOCOL = 0x03
@@ -197,7 +196,7 @@ class LinuxUSBFSTransport:
             self.fd = -1
 
 
-def open_fastboot(vid: int, pid: int, wait_s: float):
+def open_fastboot(vid: int, pids: tuple[int, ...], wait_s: float):
     deadline = time.monotonic() + wait_s
     has_pyusb = False
     try:
@@ -207,20 +206,23 @@ def open_fastboot(vid: int, pid: int, wait_s: float):
         pass
 
     printed = False
+    pid_desc = "/".join(f"{p:04x}" for p in pids)
     while True:
-        try:
-            if has_pyusb:
-                return PyUSBTransport(vid, pid)
-            if sys.platform.startswith("linux"):
-                return LinuxUSBFSTransport(vid, pid)
-            raise SystemExit("error: install pyusb (`pip install pyusb`) on non-Linux hosts")
-        except LookupError:
-            if time.monotonic() >= deadline:
-                raise SystemExit(f"error: timed out waiting for fastboot device {vid:04x}:{pid:04x}")
-            if not printed:
-                print(f"Waiting for fastboot USB device {vid:04x}:{pid:04x}...", flush=True)
-                printed = True
-            time.sleep(0.25)
+        for pid in pids:
+            try:
+                if has_pyusb:
+                    return PyUSBTransport(vid, pid), pid
+                if sys.platform.startswith("linux"):
+                    return LinuxUSBFSTransport(vid, pid), pid
+                raise SystemExit("error: install pyusb (`pip install pyusb`) on non-Linux hosts")
+            except LookupError:
+                continue
+        if time.monotonic() >= deadline:
+            raise SystemExit(f"error: timed out waiting for fastboot device {vid:04x}:{pid_desc}")
+        if not printed:
+            print(f"Waiting for fastboot USB device {vid:04x}:{pid_desc}...", flush=True)
+            printed = True
+        time.sleep(0.25)
 
 
 def fb_read_status(tr) -> tuple[str, str]:
@@ -242,7 +244,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Upload and boot a raw FIT (.itb) over USB fastboot.")
     ap.add_argument("fit", help="Path to raw FIT image (.itb)")
     ap.add_argument("--vid", type=lambda x: int(x, 16), default=DEFAULT_VID, help="USB VID hex (default: 1949)")
-    ap.add_argument("--pid", type=lambda x: int(x, 16), default=DEFAULT_PID, help="USB PID hex (default: 0660)")
+    ap.add_argument("--pid", type=lambda x: int(x, 16), default=None, help="USB PID hex (default: auto-probe 0660/0690)")
     ap.add_argument("--wait", type=float, default=20.0, help="Seconds to wait for fastboot device (default: 20)")
     ap.add_argument("--stage-only", action="store_true", help="Upload FIT to RAM (0x47000000) without sending boot")
     args = ap.parse_args()
@@ -251,10 +253,11 @@ def main() -> int:
     if fit_bytes[:4] != b"\xd0\x0d\xfe\xed":
         raise SystemExit(f"error: {args.fit} does not start with FDT/FIT magic 0xd00dfeed")
 
-    tr = open_fastboot(args.vid, args.pid, args.wait)
+    pids = (args.pid,) if args.pid is not None else DEFAULT_PIDS
+    tr, found_pid = open_fastboot(args.vid, pids, args.wait)
     try:
         code, prod = fb_cmd(tr, "getvar:product")
-        print(f"Connected to fastboot ({args.vid:04x}:{args.pid:04x}) product={prod!r} [{code}]")
+        print(f"Connected to fastboot ({args.vid:04x}:{found_pid:04x}) product={prod!r} [{code}]")
         code, maxsz = fb_cmd(tr, "getvar:max-download-size")
         print(f"max-download-size={maxsz!r} [{code}]")
         if code == "OKAY" and maxsz:

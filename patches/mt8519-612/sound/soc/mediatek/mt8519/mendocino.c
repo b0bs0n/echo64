@@ -12,6 +12,7 @@
 
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/string.h>
 #include <sound/pcm_params.h>
@@ -107,7 +108,12 @@ static const struct {
 } mendocino_dai_name_map[] = {
 	{ "max98396-aif1-a", "max98396-aif1" },
 	{ "tas2764-amplifier-a", "tas2764 ASI1" },
+	{ "tas5805m-amplifier-a", "tas5805m-amplifier" },
 	{ "tlv320adc5140-codec-a", "tlv320adcx140-codec" },
+	{ "tlv320adc5120-codec-a", "tlv320adcx140-codec" },
+	{ "tlv320adc5120-codec-b", "tlv320adcx140-codec" },
+	{ "ES7243l HiFi 0", "es7243l-hifi" },
+	{ "ES7243l HiFi 1", "es7243l-hifi" },
 };
 
 static const char *mendocino_map_dai_name(const char *name)
@@ -181,6 +187,20 @@ static int mendocino_etdm_hw_params(struct snd_pcm_substream *substream,
 					       lrck_width);
 		if (ret)
 			return ret;
+	}
+
+	if (id == DAI_LINK_ETDM1_IN && rtd->dai_link->num_codecs > 1) {
+		unsigned int slots = params_channels(params);
+		unsigned int width = lrck_width ?: params_physical_width(params);
+
+		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+			unsigned int tx_mask = 0x3U << (i * 2);
+
+			ret = snd_soc_dai_set_tdm_slot(codec_dai, tx_mask, 0,
+						       slots, width);
+			if (ret && ret != -ENOTSUPP)
+				return ret;
+		}
 	}
 
 	/*
@@ -415,7 +435,45 @@ static void mendocino_parse_of_codec(struct device *dev,
 	struct snd_soc_dai_link_component *codec = dai_link->codecs;
 	struct device_node *codec_node;
 	const char *dai_name;
+	u32 num_codecs = 0;
 	char prop[64];
+
+	snprintf(prop, sizeof(prop), PREFIX "%s-audio-codec-num", name);
+	if (!of_property_read_u32(np, prop, &num_codecs) && num_codecs > 0) {
+		struct snd_soc_dai_link_component *codecs;
+		unsigned int i, avail = 0;
+
+		codecs = devm_kcalloc(dev, num_codecs, sizeof(*codecs),
+				      GFP_KERNEL);
+		if (!codecs)
+			return;
+
+		for (i = 0; i < num_codecs; i++) {
+			snprintf(prop, sizeof(prop), PREFIX "%s-audio-codec%u",
+				 name, i);
+			codec_node = of_parse_phandle(np, prop, 0);
+			if (!codec_node)
+				continue;
+			if (!of_device_is_available(codec_node)) {
+				dev_info(dev, "%s: codec%u %pOF disabled, skipping\n",
+					 name, i, codec_node);
+				of_node_put(codec_node);
+				continue;
+			}
+			codecs[avail].of_node = codec_node;
+			snprintf(prop, sizeof(prop), PREFIX "%s-codec-dai-name%u",
+				 name, i);
+			if (!of_property_read_string(np, prop, &dai_name))
+				codecs[avail].dai_name = mendocino_map_dai_name(dai_name);
+			avail++;
+		}
+
+		if (avail) {
+			dai_link->codecs = codecs;
+			dai_link->num_codecs = avail;
+		}
+		return;
+	}
 
 	snprintf(prop, sizeof(prop), PREFIX "%s-audio-codec", name);
 	codec_node = of_parse_phandle(np, prop, 0);
@@ -652,17 +710,24 @@ static void mendocino_put_of_nodes(void *data)
 	struct snd_soc_card *card = data;
 	struct mendocino_priv *priv = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai_link *dai_link;
+	unsigned int j;
 	int i;
 
 	for_each_card_prelinks(card, i, dai_link) {
 		if (dai_link->platforms)
 			dai_link->platforms->of_node = NULL;
-		if (dai_link->num_codecs && dai_link->codecs->of_node) {
-			of_node_put(dai_link->codecs->of_node);
-			/* back to the dummy so a rebind starts clean */
-			dai_link->codecs->of_node = NULL;
-			dai_link->codecs->name = "snd-soc-dummy";
-			dai_link->codecs->dai_name = "snd-soc-dummy-dai";
+		for (j = 0; j < dai_link->num_codecs; j++) {
+			if (dai_link->codecs[j].of_node) {
+				of_node_put(dai_link->codecs[j].of_node);
+				dai_link->codecs[j].of_node = NULL;
+				dai_link->codecs[j].name = "snd-soc-dummy";
+				dai_link->codecs[j].dai_name = "snd-soc-dummy-dai";
+			}
+		}
+		if (dai_link->id == DAI_LINK_ETDM1_IN &&
+		    dai_link->codecs != etdm1_in_codecs) {
+			dai_link->codecs = etdm1_in_codecs;
+			dai_link->num_codecs = ARRAY_SIZE(etdm1_in_codecs);
 		}
 	}
 
@@ -675,11 +740,20 @@ static int mendocino_dev_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct snd_soc_dai_link *dai_link;
 	struct mendocino_priv *priv;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *amp_on;
 	int i, ret;
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+
+	pinctrl = devm_pinctrl_get(dev);
+	if (!IS_ERR(pinctrl)) {
+		amp_on = pinctrl_lookup_state(pinctrl, "ext_spk_amp_on");
+		if (!IS_ERR(amp_on))
+			pinctrl_select_state(pinctrl, amp_on);
+	}
 
 	priv->platform_node = of_parse_phandle(dev->of_node,
 					       PREFIX "platform", 0);

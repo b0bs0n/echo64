@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 
@@ -139,7 +140,41 @@ static int cset_set_phandle(struct of_changeset *ocs, struct device_node *np,
 	return cset_set_prop(ocs, np, name, &ph, sizeof(ph));
 }
 
-static void cannoli_adc_reset_release(void *data)
+static int cset_set_u32(struct of_changeset *ocs, struct device_node *np,
+			const char *name, u32 val)
+{
+	__be32 v = cpu_to_be32(val);
+
+	return cset_set_prop(ocs, np, name, &v, sizeof(v));
+}
+
+static int cset_enable_sound(struct device *dev, struct cannoli_board_priv *priv,
+			     struct device_node *sound)
+{
+	int ret;
+
+	if (of_device_is_available(sound))
+		return 0;
+
+	of_changeset_init(&priv->cset_snd);
+	ret = cset_enable_node(&priv->cset_snd, sound);
+	if (!ret)
+		ret = of_changeset_apply(&priv->cset_snd);
+	if (ret) {
+		dev_err(dev, "failed to enable /sound: %d\n", ret);
+		of_changeset_destroy(&priv->cset_snd);
+		if (priv->cset_i2c_applied) {
+			of_changeset_revert(&priv->cset_i2c);
+			of_changeset_destroy(&priv->cset_i2c);
+			priv->cset_i2c_applied = false;
+		}
+		return ret;
+	}
+	priv->cset_snd_applied = true;
+	return 0;
+}
+
+static void cannoli_regulator_release(void *data)
 {
 	struct regulator *reg = data;
 
@@ -194,6 +229,8 @@ static int cannoli_board_probe(struct platform_device *pdev)
 			ret = -EPROBE_DEFER;
 			goto out_cleanup;
 		}
+	}
+	if (ring_need || of_device_is_available(ring_lp50)) {
 		vled = regulator_get_optional(dev, "vled");
 		if (IS_ERR(vled)) {
 			ret = PTR_ERR(vled);
@@ -265,8 +302,33 @@ static int cannoli_board_probe(struct platform_device *pdev)
 			dev_info(dev, "detected LED ring: ISSI IS31FL3246 at 0x%02x\n", addr);
 		}
 
+		/*
+		 * Mainline leds-lp50xx does not take vled-supply; keep led_power
+		 * enabled for LP5036 while bound.
+		 */
 		if (vled) {
-			regulator_disable(vled);
+			if (pick_ring == ring_lp50) {
+				ret = devm_add_action_or_reset(dev,
+							       cannoli_regulator_release,
+							       vled);
+				vled = NULL;
+				if (ret)
+					goto out_cleanup;
+			} else {
+				regulator_disable(vled);
+				regulator_put(vled);
+				vled = NULL;
+			}
+		}
+	} else if (vled && of_device_is_available(ring_lp50)) {
+		if (regulator_enable(vled) == 0) {
+			ret = devm_add_action_or_reset(dev,
+						       cannoli_regulator_release,
+						       vled);
+			vled = NULL;
+			if (ret)
+				goto out_cleanup;
+		} else {
 			regulator_put(vled);
 			vled = NULL;
 		}
@@ -322,7 +384,7 @@ static int cannoli_board_probe(struct platform_device *pdev)
 			 * out of hardware shutdown.
 			 */
 			if (adc_reg_on) {
-				ret = devm_add_action_or_reset(dev, cannoli_adc_reset_release,
+				ret = devm_add_action_or_reset(dev, cannoli_regulator_release,
 							       adc_reset);
 				adc_reset = NULL;
 				if (ret)
@@ -381,23 +443,7 @@ static int cannoli_board_probe(struct platform_device *pdev)
 	}
 
 	/* 5. Apply changeset 2: enable /sound once I2C codecs are registered */
-	if (!of_device_is_available(sound)) {
-		of_changeset_init(&priv->cset_snd);
-		ret = cset_enable_node(&priv->cset_snd, sound);
-		if (!ret)
-			ret = of_changeset_apply(&priv->cset_snd);
-		if (ret) {
-			dev_err(dev, "failed to enable /sound: %d\n", ret);
-			of_changeset_destroy(&priv->cset_snd);
-			if (priv->cset_i2c_applied) {
-				of_changeset_revert(&priv->cset_i2c);
-				of_changeset_destroy(&priv->cset_i2c);
-				priv->cset_i2c_applied = false;
-			}
-			goto out_cleanup;
-		}
-		priv->cset_snd_applied = true;
-	}
+	ret = cset_enable_sound(dev, priv, sound);
 
 out_cleanup:
 	if (amp_reset)
@@ -437,14 +483,291 @@ static void cannoli_board_remove(struct platform_device *pdev)
 	}
 }
 
+static int churro_set_sound_capture(struct of_changeset *ocs,
+				    struct device_node *sound,
+				    struct device_node *c0,
+				    struct device_node *c1,
+				    const char *dai_name)
+{
+	int ret;
+
+	if (c0 && c1) {
+		ret = cset_set_u32(ocs, sound,
+				   "mediatek,etdm1-in-audio-codec-num", 2);
+		if (!ret)
+			ret = cset_set_phandle(ocs, sound,
+					       "mediatek,etdm1-in-audio-codec0",
+					       c0);
+		if (!ret)
+			ret = cset_set_string(ocs, sound,
+					      "mediatek,etdm1-in-codec-dai-name0",
+					      dai_name);
+		if (!ret)
+			ret = cset_set_phandle(ocs, sound,
+					       "mediatek,etdm1-in-audio-codec1",
+					       c1);
+		if (!ret)
+			ret = cset_set_string(ocs, sound,
+					      "mediatek,etdm1-in-codec-dai-name1",
+					      dai_name);
+		return ret;
+	}
+
+	ret = cset_set_phandle(ocs, sound, "mediatek,etdm1-in-audio-codec", c0);
+	if (!ret)
+		ret = cset_set_string(ocs, sound,
+				      "mediatek,etdm1-in-codec-dai-name",
+				      dai_name);
+	return ret;
+}
+
+static int churro_board_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np = dev->of_node;
+	struct cannoli_board_priv *priv;
+	struct device_node *ring_aw, *ring_lp;
+	struct device_node *amp_tas, *amp_max;
+	struct device_node *adc_ti0, *adc_ti1, *adc_es0, *adc_es1;
+	struct device_node *hwmon_ina, *hwmon_tmp, *sound;
+	struct device_node *pick_ring = NULL, *pick_amp = NULL;
+	struct device_node *pick_adc0 = NULL, *pick_adc1 = NULL;
+	struct i2c_adapter *adap_i2c0 = NULL, *adap_i2c3 = NULL, *adap_i2c2 = NULL;
+	struct regulator *vled = NULL;
+	struct gpio_desc *amp_reset = NULL;
+	bool aw_ok = false, lp_ok = false, tas_ok = false, max_ok = false;
+	bool ina_ok = false, tmp_ok = false;
+	const char *adc_dai = NULL;
+	int ret = 0;
+
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+	platform_set_drvdata(pdev, priv);
+
+	ring_aw = of_parse_phandle(np, "ring-aw21018", 0);
+	ring_lp = of_parse_phandle(np, "ring-lp5018", 0);
+	amp_tas = of_parse_phandle(np, "amp-tas5805m", 0);
+	amp_max = of_parse_phandle(np, "amp-max98396", 0);
+	adc_ti0 = of_parse_phandle(np, "adc-tlv320-0", 0);
+	adc_ti1 = of_parse_phandle(np, "adc-tlv320-1", 0);
+	adc_es0 = of_parse_phandle(np, "adc-es7243l-0", 0);
+	adc_es1 = of_parse_phandle(np, "adc-es7243l-1", 0);
+	hwmon_ina = of_parse_phandle(np, "hwmon-ina231", 0);
+	hwmon_tmp = of_parse_phandle(np, "hwmon-tmp108", 0);
+	sound = of_parse_phandle(np, "sound-card", 0);
+
+	if (!ring_aw || !ring_lp || !amp_tas || !amp_max ||
+	    !adc_ti0 || !adc_ti1 || !adc_es0 || !adc_es1 || !sound) {
+		dev_err(dev, "missing required candidate phandles in DT\n");
+		ret = -EINVAL;
+		goto out_put_nodes;
+	}
+
+	adap_i2c0 = adapter_of_child(amp_tas);
+	adap_i2c3 = adapter_of_child(adc_ti0);
+	if (!adap_i2c0 || !adap_i2c3) {
+		ret = -EPROBE_DEFER;
+		goto out_cleanup;
+	}
+	if (hwmon_tmp || hwmon_ina) {
+		adap_i2c2 = adapter_of_child(hwmon_tmp ?: hwmon_ina);
+		if (!adap_i2c2) {
+			ret = -EPROBE_DEFER;
+			goto out_cleanup;
+		}
+	}
+
+	vled = regulator_get_optional(dev, "vled");
+	if (IS_ERR(vled)) {
+		ret = PTR_ERR(vled);
+		vled = NULL;
+		if (ret == -EPROBE_DEFER)
+			goto out_cleanup;
+		ret = 0;
+	}
+
+	amp_reset = gpiod_get_optional(dev, "amp-reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(amp_reset)) {
+		ret = PTR_ERR(amp_reset);
+		amp_reset = NULL;
+		goto out_cleanup;
+	}
+
+	/* 1. Probe LED controller on i2c0 (AW21018 @ 0x20 vs LP5018 @ 0x28) */
+	if (vled && regulator_enable(vled) == 0)
+		usleep_range(5000, 6000);
+	else if (vled) {
+		regulator_put(vled);
+		vled = NULL;
+	}
+
+	if (!of_device_is_available(ring_aw) && !of_device_is_available(ring_lp)) {
+		lp_ok = i2c_node_acks(adap_i2c0, ring_lp);
+		aw_ok = !lp_ok && i2c_node_acks(adap_i2c0, ring_aw);
+		if (lp_ok) {
+			pick_ring = ring_lp;
+			dev_info(dev, "detected LED ring: TI LP5018\n");
+		} else if (aw_ok) {
+			pick_ring = ring_aw;
+			dev_info(dev, "detected LED ring: Awinic AW21018\n");
+		}
+	}
+
+	/*
+	 * Mainline leds-lp50xx does not take vled-supply; keep led_power
+	 * enabled for LP5018 while bound (including when U-Boot hwfixup
+	 * pre-enabled lp5018@28 in the DTB before Linux booted).
+	 */
+	if (vled) {
+		if (pick_ring == ring_lp || of_device_is_available(ring_lp)) {
+			ret = devm_add_action_or_reset(dev,
+						       cannoli_regulator_release,
+						       vled);
+			vled = NULL;
+			if (ret)
+				goto out_cleanup;
+		} else {
+			regulator_disable(vled);
+			regulator_put(vled);
+			vled = NULL;
+		}
+	}
+
+	/* 2. Probe speaker amp on i2c0 (TAS5805M @ 0x2d vs MAX98396 @ 0x38) */
+	if (amp_reset)
+		usleep_range(5000, 6000);
+
+	if (!of_device_is_available(amp_tas) && !of_device_is_available(amp_max)) {
+		tas_ok = i2c_node_acks(adap_i2c0, amp_tas);
+		max_ok = !tas_ok && i2c_node_acks(adap_i2c0, amp_max);
+		if (tas_ok) {
+			pick_amp = amp_tas;
+			dev_info(dev, "detected speaker amp: TI TAS5805M\n");
+		} else if (max_ok) {
+			pick_amp = amp_max;
+			dev_info(dev, "detected speaker amp: Maxim MAX98396\n");
+		}
+	}
+
+	if (amp_reset) {
+		gpiod_put(amp_reset);
+		amp_reset = NULL;
+	}
+
+	/* 3. Probe mic ADCs (dual TLV320ADC5120 @ 0x4e or dual ES7243L @ 0x10/0x11) */
+	if (i2c_node_acks(adap_i2c3, adc_ti0)) {
+		pick_adc0 = adc_ti0;
+		if (i2c_node_acks(adap_i2c0, adc_ti1))
+			pick_adc1 = adc_ti1;
+		adc_dai = "tlv320adcx140-codec";
+		dev_info(dev, "detected mic ADC: TI TLV320ADC5120 (%s)\n",
+			 pick_adc1 ? "dual" : "single");
+	} else if (i2c_node_acks(adap_i2c3, adc_es0)) {
+		pick_adc0 = adc_es0;
+		if (i2c_node_acks(adap_i2c3, adc_es1))
+			pick_adc1 = adc_es1;
+		adc_dai = "es7243l-hifi";
+		dev_info(dev, "detected mic ADC: Everest ES7243L (%s)\n",
+			 pick_adc1 ? "dual" : "single");
+	}
+
+	/* 4. Optional i2c2 sensors */
+	if (adap_i2c2) {
+		ina_ok = hwmon_ina && !of_device_is_available(hwmon_ina) &&
+			 i2c_node_acks(adap_i2c2, hwmon_ina);
+		tmp_ok = hwmon_tmp && !of_device_is_available(hwmon_tmp) &&
+			 i2c_node_acks(adap_i2c2, hwmon_tmp);
+	}
+
+	of_changeset_init(&priv->cset_i2c);
+	if (pick_ring)
+		ret = cset_enable_node(&priv->cset_i2c, pick_ring);
+	if (!ret && pick_amp) {
+		ret = cset_enable_node(&priv->cset_i2c, pick_amp);
+		if (!ret)
+			ret = cset_set_phandle(&priv->cset_i2c, sound,
+					       "mediatek,etdm2-out-audio-codec",
+					       pick_amp);
+		if (!ret)
+			ret = cset_set_string(&priv->cset_i2c, sound,
+					      "mediatek,etdm2-out-codec-dai-name",
+					      pick_amp == amp_tas ?
+					      "tas5805m-amplifier" :
+					      "max98396-aif1");
+	}
+	if (!ret && pick_adc0) {
+		ret = cset_enable_node(&priv->cset_i2c, pick_adc0);
+		if (!ret && pick_adc1)
+			ret = cset_enable_node(&priv->cset_i2c, pick_adc1);
+		if (!ret)
+			ret = churro_set_sound_capture(&priv->cset_i2c, sound,
+						       pick_adc0, pick_adc1,
+						       adc_dai);
+	}
+	if (!ret && ina_ok)
+		ret = cset_enable_node(&priv->cset_i2c, hwmon_ina);
+	if (!ret && tmp_ok)
+		ret = cset_enable_node(&priv->cset_i2c, hwmon_tmp);
+
+	if (!ret) {
+		ret = of_changeset_apply(&priv->cset_i2c);
+		if (!ret)
+			priv->cset_i2c_applied = true;
+	}
+	if (ret) {
+		dev_err(dev, "failed to apply I2C board changeset: %d\n", ret);
+		of_changeset_destroy(&priv->cset_i2c);
+		goto out_cleanup;
+	}
+
+	ret = cset_enable_sound(dev, priv, sound);
+
+out_cleanup:
+	if (amp_reset)
+		gpiod_put(amp_reset);
+	if (vled)
+		regulator_put(vled);
+	if (adap_i2c0)
+		i2c_put_adapter(adap_i2c0);
+	if (adap_i2c3)
+		i2c_put_adapter(adap_i2c3);
+	if (adap_i2c2)
+		i2c_put_adapter(adap_i2c2);
+out_put_nodes:
+	of_node_put(ring_aw);
+	of_node_put(ring_lp);
+	of_node_put(amp_tas);
+	of_node_put(amp_max);
+	of_node_put(adc_ti0);
+	of_node_put(adc_ti1);
+	of_node_put(adc_es0);
+	of_node_put(adc_es1);
+	of_node_put(hwmon_ina);
+	of_node_put(hwmon_tmp);
+	of_node_put(sound);
+	return ret;
+}
+
+static int board_probe_dispatch(struct platform_device *pdev)
+{
+	int (*probe_fn)(struct platform_device *pdev);
+
+	probe_fn = device_get_match_data(&pdev->dev);
+	if (!probe_fn)
+		return -ENODEV;
+	return probe_fn(pdev);
+}
+
 static const struct of_device_id cannoli_board_of_match[] = {
-	{ .compatible = "amazon,cannoli-board" },
+	{ .compatible = "amazon,cannoli-board", .data = cannoli_board_probe },
+	{ .compatible = "amazon,churro-board", .data = churro_board_probe },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, cannoli_board_of_match);
 
 static struct platform_driver cannoli_board_driver = {
-	.probe = cannoli_board_probe,
+	.probe = board_probe_dispatch,
 	.remove = cannoli_board_remove,
 	.driver = {
 		.name = "cannoli-board-probe",
@@ -454,5 +777,5 @@ static struct platform_driver cannoli_board_driver = {
 };
 module_platform_driver(cannoli_board_driver);
 
-MODULE_DESCRIPTION("MT8519 Echo Dot 5th Gen multi-SKU I2C hardware detector");
+MODULE_DESCRIPTION("MT8519 multi-SKU I2C hardware detector");
 MODULE_LICENSE("GPL");

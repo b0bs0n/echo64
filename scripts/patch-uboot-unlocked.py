@@ -1,38 +1,27 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Patch firebreak's 8349 AArch64 uboot_a.img to unlock unsigned kernel FIT boot.
+"""Patch 8349 AArch64 uboot_a.img (cannoli or churro) to unlock unsigned kernel FIT boot.
 
-Applies two minimal, byte-verified patches to the 988,520-byte AArch64 U-Boot
-payload inside firebreak's CVE-2026-46728 FIT container and updates hash-1:
+Applies a minimal, byte-verified patch to the AArch64 U-Boot payload inside the
+vendor 8349 FIT container and updates hash-1:
 
   1. Unlock patch (always applied, 8 bytes at payload offset 0x14960 / VA 0x44e14960):
        amzn_target_is_unlocked():
          stp x29, x30, [sp, #-16]! ; adrp x0, ...  ->  mov w0, #1 ; ret
-     Effect: skips fit_config_verify() ("Device is unlocked, kernel verification is
-     skipped..."), unlocks fastboot flash/erase/restricted commands, and sets
-     androidboot.unlocked_kernel=true. Because U-Boot's embedded DTB only marks
-     signature/key-dev as required="conf" (not "image"), unsigned FIT images with
-     plain SHA-256 hashes (including arch="arm64" Linux kernels!) boot natively.
+     Effect: skips fit_config_verify(), unlocks fastboot flash/erase/restricted
+     commands, and sets androidboot.unlocked_kernel=true.
 
-  2. Optional interactive UART prompt (--interactive, 2 bytes at payload offset 0xa6928):
+  2. Optional interactive UART prompt (--interactive):
        default_environment: "bootdelay=-2\\0" -> "bootdelay=03\\0"
-     Note: uses 2-char "03" (NOT "3\\0") so no double-NUL terminates default_environment[]
-     before mtk_boot / bootcmd!
+     Uses 2-char "03" so no double-NUL terminates default_environment[] before mtk_boot.
+
+  3. Optional USB fastboot override (--fastboot):
+       default_environment: "mtk_boot=run boot_rd_img;bootm ${loadaddr}#${loadcfg};reset\\0"
+       -> "mtk_boot=fastboot usb 0;fastboot usb 0;                    \\0"
 
 SAFETY:
   This script ONLY writes an output image file (or uploads to RAM via firebreak's
   BL2 USB listener if --ram-boot is explicitly requested). It NEVER writes to NAND.
-
-Examples:
-  # Generate a RAM-testable unlocked U-Boot with 3-second interactive MT8519> UART prompt:
-  python3 scripts/patch-uboot-unlocked.py --in uboot_a.img --out build/uboot-unlocked-ram.img --interactive
-
-  # Verify an existing image without writing:
-  python3 scripts/patch-uboot-unlocked.py --in uboot_a.img --verify-only
-
-  # Upload to RAM over USB BL2 window (0e8d:2000, zero NAND writes):
-  python3 scripts/patch-uboot-unlocked.py --in uboot_a.img --out build/uboot-unlocked-ram.img \
-      --interactive --ram-boot --firebreak /path/to/firebreak
 """
 from __future__ import annotations
 
@@ -41,51 +30,59 @@ import hashlib
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
-IMAGE_SIZE = 1032192
 PAYLOAD_AT = 0xCC
-PAYLOAD_LEN = 988520
-HASH_AT = 0xF16BC
 
-# Known firebreak / techo5-dot 8349 uboot_a images sharing the exact 8349 U-Boot binary
-KNOWN_INPUTS = {
-    "05881ce6e338b1726c62c5665a4dfcb35a6c63bd513883acb190bc28cb0a2631": "firebreak 8349 root-a (stock default)",
-    "f6103b5d95a6c885762795593411d77497c9e67a2823e79d426128644a03a246": "techo5-dot 8349 uboot_a (TECHO5 default)",
-    "e46093154a55433f10a93ad6ec45ffa4def019bc679cd0cc8e2a445efe3eed9a": "techo5-dot 8349 uboot_a (TECHO5-only)",
+
+@dataclass(frozen=True)
+class BoardProfile:
+    name: str
+    image_size: int
+    payload_len: int
+    hash_at: int
+    unlock_old: bytes
+    bootdelay_at: int
+    mtk_boot_at: int
+
+
+PROFILES = {
+    "cannoli": BoardProfile(
+        name="cannoli",
+        image_size=1032192,
+        payload_len=988520,
+        hash_at=0xF16BC,
+        unlock_old=bytes.fromhex("fd7bbfa9a00700f0"),
+        bootdelay_at=0xA691E,
+        mtk_boot_at=0xA692B,
+    ),
+    "churro": BoardProfile(
+        name="churro",
+        image_size=1032192,
+        payload_len=982128,
+        hash_at=0xEFDC4,
+        unlock_old=bytes.fromhex("fd7bbfa9a00700b0"),
+        bootdelay_at=0xA644D,
+        mtk_boot_at=0xA645A,
+    ),
 }
 
-# (payload_offset, expected_bytes, replacement_bytes, description)
-UNLOCK_PATCH = (
-    0x14960,
-    bytes.fromhex("fd7bbfa9a00700f0"),  # stp x29, x30, [sp, #-16]!; adrp x0, 0x44f0b000
-    bytes.fromhex("20008052c0035fd6"),  # mov w0, #1; ret
-    "amzn_target_is_unlocked() -> 1 (skip FIT conf sig verify & unlock fastboot)",
-)
+UNLOCK_NEW = bytes.fromhex("20008052c0035fd6")  # mov w0, #1; ret
 
-# "bootdelay=-2\0" sits at payload offset 0xa691e; "-2" is at +10 = 0xa6928.
-# Keeping exact 2-byte length ("03") prevents double-NUL truncation of mtk_boot/bootcmd!
-INTERACTIVE_PATCH = (
-    0xA691E,
-    b"bootdelay=-2\x00",
-    b"bootdelay=03\x00",
-    "default_environment: bootdelay=-2 -> bootdelay=03 (3s interactive MT8519> prompt)",
-)
-
-# "mtk_boot=run boot_rd_img;bootm ${loadaddr}#${loadcfg};reset\0" (60 bytes) at 0xa692b.
-# Space-padded to exact 60 bytes so no double-NUL truncates mtk_recovery/bootcmd.
-FASTBOOT_PATCH = (
-    0xA692B,
-    b"mtk_boot=run boot_rd_img;bootm ${loadaddr}#${loadcfg};reset\x00",
-    b"mtk_boot=fastboot usb 0;fastboot usb 0;                    \x00",
-    "default_environment: mtk_boot -> fastboot usb 0 (x2: re-enters fastboot if bootm fails!)",
-)
+# Known 8349 shadowed uboot_a images sharing the verified U-Boot binary layouts
+KNOWN_INPUTS = {
+    "05881ce6e338b1726c62c5665a4dfcb35a6c63bd513883acb190bc28cb0a2631": "cannoli 8349 root-a (stock default)",
+    "f6103b5d95a6c885762795593411d77497c9e67a2823e79d426128644a03a246": "cannoli techo5-dot 8349 uboot_a (default)",
+    "e46093154a55433f10a93ad6ec45ffa4def019bc679cd0cc8e2a445efe3eed9a": "cannoli techo5-dot 8349 uboot_a (TECHO5-only)",
+    "9c7bb0afefbc5cd1c6d6b6fd043fb58f4fce75054aff577e87aa6ae569acc42d": "churro 8349 root-a (shadowed, i2c3 Vol+ hook)",
+}
 
 RAM_BOOT_SNIPPET = r"""
 import sys
 from firebreak.mediatek import bl2
 data = open(sys.argv[1], "rb").read()
-print("Listening for MT8519 BL2 (0e8d:2000) — plug in 15V power now...", flush=True)
+print("Listening for MT8519 BL2 (0e8d:2000) — plug in power now...", flush=True)
 with bl2.listen(float(sys.argv[2])) as port:
     bl2.upload(port, data)
 print("Uploaded to RAM and executed! Check UART (921600 8N1).", flush=True)
@@ -96,39 +93,91 @@ def sha256_hex(buf: bytes | bytearray) -> str:
     return hashlib.sha256(buf).hexdigest()
 
 
-def verify_and_patch(raw: bytes, interactive: bool, fastboot: bool = False, allow_unknown_sha: bool = False) -> bytes:
-    if len(raw) != IMAGE_SIZE:
-        raise SystemExit(f"error: input size is {len(raw)} bytes, expected {IMAGE_SIZE}")
+def select_profile(raw: bytes, device: str | None) -> BoardProfile:
+    raw_len = len(raw)
+    if device:
+        prof = PROFILES[device]
+        if raw_len != prof.image_size:
+            raise SystemExit(
+                f"error: input size is {raw_len} bytes, expected {prof.image_size} for {prof.name}"
+            )
+        return prof
+
+    unlock_bytes = raw[PAYLOAD_AT + 0x14960 : PAYLOAD_AT + 0x14968]
+    matches = [
+        p for p in PROFILES.values()
+        if raw_len == p.image_size and unlock_bytes == p.unlock_old
+    ]
+    if len(matches) == 1:
+        return matches[0]
+
+    expected = ", ".join(f"{p.name}={p.image_size}" for p in PROFILES.values())
+    raise SystemExit(
+        f"error: could not auto-detect board for size {raw_len} bytes (expected {expected}); pass --device"
+    )
+
+
+def verify_and_patch(
+    raw: bytes,
+    interactive: bool,
+    fastboot: bool = False,
+    allow_unknown_sha: bool = False,
+    device: str | None = None,
+) -> bytes:
+    prof = select_profile(raw, device)
+    if b"/images/archive/kernel-1" not in raw:
+        raise SystemExit(
+            f"error: input {prof.name} FIT is not shadowed (/images/archive/kernel-1 missing); "
+            "BL2 RSA-PSS verification will reject a patched un-shadowed stock uboot.img "
+            "(use the shadowed root-a uboot_a.img from cannoli-os-builder / churro-os-builder)"
+        )
 
     in_sha = sha256_hex(raw)
     label = KNOWN_INPUTS.get(in_sha)
     if label:
-        print(f"Input image: {label} (sha256={in_sha[:16]}...)")
+        print(f"Input image [{prof.name}]: {label} (sha256={in_sha[:16]}...)")
     elif allow_unknown_sha:
-        print(f"Warning: unrecognized input sha256={in_sha} (--allow-unknown-sha set)")
+        print(f"Warning [{prof.name}]: unrecognized input sha256={in_sha} (--allow-unknown-sha set)")
     else:
         raise SystemExit(
             f"error: unrecognized uboot_a sha256 {in_sha}\n"
             f"Expected one of: {', '.join(k[:16] + '...' for k in KNOWN_INPUTS)}\n"
-            f"(Pass --allow-unknown-sha only if you verified this is an 8349 CVE-2026-46728 uboot_a FIT.)"
+            f"(Pass --allow-unknown-sha only if you verified this is a supported 8349 {prof.name} FIT.)"
         )
 
-    payload_orig = raw[PAYLOAD_AT : PAYLOAD_AT + PAYLOAD_LEN]
-    stored_hash = raw[HASH_AT : HASH_AT + 32]
+    payload_orig = raw[PAYLOAD_AT : PAYLOAD_AT + prof.payload_len]
+    stored_hash = raw[prof.hash_at : prof.hash_at + 32]
     calc_hash = hashlib.sha256(payload_orig).digest()
     if stored_hash != calc_hash:
         raise SystemExit(
-            f"error: input hash-1 mismatch at 0x{HASH_AT:x}: "
+            f"error: input hash-1 mismatch at 0x{prof.hash_at:x}: "
             f"stored={stored_hash.hex()[:16]}... calc={calc_hash.hex()[:16]}..."
         )
 
-    data = bytearray(raw)
-    patches = [UNLOCK_PATCH]
+    patches: list[tuple[int, bytes, bytes, str]] = [
+        (
+            0x14960,
+            prof.unlock_old,
+            UNLOCK_NEW,
+            "amzn_target_is_unlocked() -> 1 (skip FIT conf sig verify & unlock fastboot)",
+        )
+    ]
     if interactive:
-        patches.append(INTERACTIVE_PATCH)
+        patches.append((
+            prof.bootdelay_at,
+            b"bootdelay=-2\x00",
+            b"bootdelay=03\x00",
+            "default_environment: bootdelay=-2 -> bootdelay=03 (3s interactive MT8519> prompt)",
+        ))
     if fastboot:
-        patches.append(FASTBOOT_PATCH)
+        patches.append((
+            prof.mtk_boot_at,
+            b"mtk_boot=run boot_rd_img;bootm ${loadaddr}#${loadcfg};reset\x00",
+            b"mtk_boot=fastboot usb 0;fastboot usb 0;                    \x00",
+            "default_environment: mtk_boot -> fastboot usb 0 (x2: re-enters fastboot if bootm fails!)",
+        ))
 
+    data = bytearray(raw)
     patched_ranges: list[tuple[int, int]] = []
     for off, old, new, desc in patches:
         assert len(old) == len(new), f"patch length mismatch at 0x{off:x}"
@@ -144,25 +193,26 @@ def verify_and_patch(raw: bytes, interactive: bool, fastboot: bool = False, allo
         patched_ranges.append((at, at + len(new)))
         print(f"  [patch] payload+0x{off:05x} (VA 0x{0x44e00000 + off:08x}): {desc}")
 
-    new_payload = bytes(data[PAYLOAD_AT : PAYLOAD_AT + PAYLOAD_LEN])
+    new_payload = bytes(data[PAYLOAD_AT : PAYLOAD_AT + prof.payload_len])
     new_hash = hashlib.sha256(new_payload).digest()
-    data[HASH_AT : HASH_AT + 32] = new_hash
-    patched_ranges.append((HASH_AT, HASH_AT + 32))
+    data[prof.hash_at : prof.hash_at + 32] = new_hash
+    patched_ranges.append((prof.hash_at, prof.hash_at + 32))
 
-    # Paranoid integrity check: verify zero bytes changed outside patched_ranges
-    for i in range(IMAGE_SIZE):
+    for i in range(prof.image_size):
         if data[i] != raw[i] and not any(lo <= i < hi for lo, hi in patched_ranges):
             raise SystemExit(f"INTERNAL ERROR: unexpected modification at file offset 0x{i:x}")
 
-    print(f"  [hash-1] 0x{HASH_AT:x} updated -> {new_hash.hex()[:16]}...")
+    print(f"  [hash-1] 0x{prof.hash_at:x} updated -> {new_hash.hex()[:16]}...")
     print(f"  [output] sha256={sha256_hex(data)}")
     return bytes(data)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Patch 8349 cannoli uboot_a.img to unlock unsigned arm64 FIT boot.")
-    ap.add_argument("--in", dest="inp", required=True, help="Input firebreak/techo5-dot 8349 uboot_a.img")
+    ap = argparse.ArgumentParser(description="Patch 8349 cannoli/churro uboot_a.img to unlock unsigned arm64 FIT boot.")
+    ap.add_argument("--in", dest="inp", required=True, help="Input 8349 uboot.img / uboot_a.img")
     ap.add_argument("--out", dest="out", default=None, help="Output patched U-Boot FIT image path")
+    ap.add_argument("--device", choices=sorted(PROFILES.keys()), default=None,
+                    help="Target board profile (auto-detected from file size if omitted)")
     ap.add_argument("--interactive", action="store_true",
                     help="Also set bootdelay=03 for 3-second interactive MT8519> UART shell")
     ap.add_argument("--fastboot", action="store_true",
@@ -177,7 +227,11 @@ def main() -> int:
 
     raw = Path(args.inp).read_bytes()
     out_bytes = verify_and_patch(
-        raw, interactive=args.interactive, fastboot=args.fastboot, allow_unknown_sha=args.allow_unknown_sha
+        raw,
+        interactive=args.interactive,
+        fastboot=args.fastboot,
+        allow_unknown_sha=args.allow_unknown_sha,
+        device=args.device,
     )
 
     if args.verify_only:

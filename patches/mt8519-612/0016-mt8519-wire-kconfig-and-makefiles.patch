@@ -97,7 +97,7 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
 +obj-$(CONFIG_GPIO_AMZNCPLD) += gpio-amzncpld.o
 --- a/drivers/leds/Kconfig
 +++ b/drivers/leds/Kconfig
-@@ -974,3 +974,10 @@
+@@ -974,3 +974,17 @@
  source "drivers/leds/simple/Kconfig"
  
  endif # NEW_LEDS
@@ -108,14 +108,22 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
 +	select REGMAP_I2C
 +	help
 +	  Driver for Lumissil IS31FL3246 36-channel LED controller.
++
++config LEDS_AW210XX
++	tristate "LED support for Awinic AW21018"
++	depends on LEDS_CLASS_MULTICOLOR && I2C
++	select REGMAP_I2C
++	help
++	  Driver for Awinic AW21018 18-channel RGB LED controller.
 --- a/drivers/leds/Makefile
 +++ b/drivers/leds/Makefile
-@@ -119,3 +119,5 @@
+@@ -119,3 +119,6 @@
  
  # Simple LED drivers
  obj-y					+= simple/
 +
 +obj-$(CONFIG_LEDS_IS31FL3246) += leds-is31fl3246.o
++obj-$(CONFIG_LEDS_AW210XX) += leds-aw210xx.o
 --- a/drivers/regulator/Kconfig
 +++ b/drivers/regulator/Kconfig
 @@ -1722,3 +1722,10 @@
@@ -139,7 +147,29 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
 +obj-$(CONFIG_REGULATOR_MT6395) += mt6395-regulator.o
 --- a/sound/soc/codecs/Kconfig
 +++ b/sound/soc/codecs/Kconfig
-@@ -2602,3 +2602,13 @@
+@@ -116,6 +116,7 @@
+ 	imply SND_SOC_ES8328_SPI
+ 	imply SND_SOC_ES8328_I2C
+ 	imply SND_SOC_ES7134
++	imply SND_SOC_ES7243L
+ 	imply SND_SOC_ES7241
+ 	imply SND_SOC_FRAMER
+ 	imply SND_SOC_GTM601
+@@ -1129,5 +1130,12 @@
+ config SND_SOC_ES7241
+ 	tristate "Everest Semi ES7241 CODEC"
+ 
++config SND_SOC_ES7243L
++	tristate "Everest Semi ES7243L microphone ADC"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Driver for the Everest Semi ES7243L 2-channel microphone ADC.
++
+ config SND_SOC_ES83XX_DSM_COMMON
+ 	depends on ACPI
+ 	tristate
+@@ -2602,3 +2610,13 @@
  	tristate "Qualcomm TX Macro in LPASS(Low Power Audio SubSystem)"
  
  endmenu
@@ -155,7 +185,16 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
 +	  4-channel microphone ADC with TDM output.
 --- a/sound/soc/codecs/Makefile
 +++ b/sound/soc/codecs/Makefile
-@@ -822,3 +822,7 @@
+@@ -529,6 +529,8 @@
+ obj-$(CONFIG_SND_SOC_DA9055)	+= snd-soc-da9055.o
+ obj-$(CONFIG_SND_SOC_DMIC)	+= snd-soc-dmic.o
+ obj-$(CONFIG_SND_SOC_ES7134)	+= snd-soc-es7134.o
++snd-soc-es7243l-y := es7243l.o
++obj-$(CONFIG_SND_SOC_ES7243L)	+= snd-soc-es7243l.o
+ obj-$(CONFIG_SND_SOC_ES7241)	+= snd-soc-es7241.o
+ obj-$(CONFIG_SND_SOC_ES83XX_DSM_COMMON)    += snd-soc-es83xx-dsm-common.o
+ obj-$(CONFIG_SND_SOC_ES8311)    += snd-soc-es8311.o
+@@ -822,3 +824,7 @@
  
  # Mux
  obj-$(CONFIG_SND_SOC_SIMPLE_MUX)	+= snd-soc-simple-mux.o
@@ -165,7 +204,7 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
 +obj-$(CONFIG_SND_SOC_AK5704)	+= snd-soc-ak5704.o
 --- a/sound/soc/mediatek/Kconfig
 +++ b/sound/soc/mediatek/Kconfig
-@@ -318,3 +318,34 @@
+@@ -318,3 +318,36 @@
  	  boards with the MT6357 PMIC codec.
  	  Select Y if you have such device.
  	  If unsure select "N".
@@ -191,8 +230,10 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
 +	depends on SND_SOC_MT8519
 +	depends on I2C
 +	select SND_SOC_AK5704
++	select SND_SOC_ES7243L
 +	select SND_SOC_MAX98396
 +	select SND_SOC_TAS2764
++	select SND_SOC_TAS5805M
 +	select SND_SOC_TLV320ADCX140
 +	help
 +	  This adds the ASoC machine driver for MT8519 boards with an

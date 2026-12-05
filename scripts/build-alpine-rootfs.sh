@@ -20,6 +20,7 @@ set -euo pipefail
 
 ALPINE_BRANCH="${ALPINE_BRANCH:-v3.25}"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
+TARGET_DEVICE="${TARGET_DEVICE:-cannoli}"
 OUT_DIR="${OUT_DIR:-/work/out/alpine-rootfs}"
 CPIO_OUT="${CPIO_OUT:-/work/out/initramfs-alpine.cpio.zst}"
 MT7663_FW_DIR="${MT7663_FW_DIR:-/work/out/mt7663-fw}"
@@ -196,7 +197,7 @@ else
 fi
 
 # Hostname, writable /run/hosts symlink (so echod localnames can add .local entries), shadow
-echo "cannoli" > "${OUT_DIR}/etc/hostname"
+echo "${TARGET_DEVICE}" > "${OUT_DIR}/etc/hostname"
 rm -f "${OUT_DIR}/etc/hosts"
 ln -s /run/hosts "${OUT_DIR}/etc/hosts"
 
@@ -213,11 +214,11 @@ grep -q '^streaming:' "${OUT_DIR}/etc/passwd" || echo 'streaming:x:88:88:streami
 grep -q '^streaming:' "${OUT_DIR}/etc/group" || echo 'streaming:x:88:' >> "${OUT_DIR}/etc/group"
 grep -q '^inet:' "${OUT_DIR}/etc/group" || echo 'inet:x:3003:avahi,streaming' >> "${OUT_DIR}/etc/group"
 rm -f "${OUT_DIR}"/etc/avahi/services/*.service
-cat > "${OUT_DIR}/etc/profile" << 'PROFILE'
+cat > "${OUT_DIR}/etc/profile" << PROFILE
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
-export TERM="${TERM:-xterm-256color}"
-export PS1='\[\e[1;36m\]root@cannoli64\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]# '
+export TERM="\${TERM:-xterm-256color}"
+export PS1='\[\e[1;36m\]root@${TARGET_DEVICE}64\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]# '
 PROFILE
 cp "${OUT_DIR}/etc/profile" "${OUT_DIR}/root/.bashrc"
 
@@ -248,35 +249,46 @@ esac
 DHCP
 chmod 0755 "${OUT_DIR}/usr/share/udhcpc/default.script"
 
-# Helper: AK5704 + UL9 4-ch 96 kHz mic mixer setup (capture only, zero playback)
+# Helper: mic ADC + UL9 4-ch capture mixer setup (AK5704, TLV320ADC5120, or ES7243L)
 cat > "${OUT_DIR}/usr/local/bin/cannoli-mic-init" << 'MICINIT'
 #!/bin/sh
 set -e
+ctls="$(amixer -D hw:0 controls 2>/dev/null || true)"
+if printf '%s\n' "$ctls" | grep -q 'AK5704 Clock Mode Select'; then
+  for kv in \
+    "AK5704 Pull-down Disable bits PSW0N=1" \
+    "AK5704 Pull-down Disable bits PSW1N=1" \
+    "AK5704 Pull-down Disable bits PSW2N=1" \
+    "AK5704 Clock Mode Select=2" \
+    "AK5704 SDTO Data Length=2" \
+    "AK5704 TDM Mode Select=1" \
+    "AK5704 ADC1A Enable=1" \
+    "AK5704 ADC1B Enable=1" \
+    "AK5704 ADC2A Enable=1" \
+    "AK5704 ADC2B Enable=1" \
+    "AK5704 SDTO1 MUX=0" \
+    "AK5704 SDTO2 MUX=0"
+  do
+    amixer -D hw:0 cset name="${kv%=*}" "${kv#*=}" >/dev/null
+  done
+  rate=96000
+else
+  rate=48000
+fi
 for kv in \
-  "AK5704 Pull-down Disable bits PSW0N=1" \
-  "AK5704 Pull-down Disable bits PSW1N=1" \
-  "AK5704 Pull-down Disable bits PSW2N=1" \
-  "AK5704 Clock Mode Select=2" \
-  "AK5704 SDTO Data Length=2" \
-  "AK5704 TDM Mode Select=1" \
-  "AK5704 ADC1A Enable=1" \
-  "AK5704 ADC1B Enable=1" \
-  "AK5704 ADC2A Enable=1" \
-  "AK5704 ADC2B Enable=1" \
-  "AK5704 SDTO1 MUX=0" \
-  "AK5704 SDTO2 MUX=0" \
   "O26 I45 Switch=1" \
   "O27 I44 Switch=1" \
   "O28 I43 Switch=1" \
   "O29 I42 Switch=1"
 do
-  k="${kv%=*}"
-  v="${kv#*=}"
-  amixer -D hw:0 cset name="$k" "$v" >/dev/null
+  amixer -D hw:0 cset name="${kv%=*}" "${kv#*=}" >/dev/null
 done
-echo "AK5704 + UL9 4-ch 96kHz capture route initialized (use: arecord -D hw:0,9 -f S32_LE -r 96000 -c 4 -d 2 /tmp/mic.wav)"
+echo "UL9 4-ch ${rate}Hz capture route initialized (use: arecord -D hw:0,9 -f S32_LE -r ${rate} -c 4 -d 2 /tmp/mic.wav)"
 MICINIT
 chmod 0755 "${OUT_DIR}/usr/local/bin/cannoli-mic-init"
+if [ "${TARGET_DEVICE}" != "cannoli" ]; then
+  ln -sf /usr/local/bin/cannoli-mic-init "${OUT_DIR}/usr/local/bin/${TARGET_DEVICE}-mic-init"
+fi
 
 # Helper: quick Wi-Fi connect from USB shell (writes /etc/wpa_supplicant/wpa_supplicant.conf in RAM)
 cat > "${OUT_DIR}/usr/local/bin/wifi-connect" << 'WIFICONN'
@@ -299,23 +311,26 @@ ip -4 addr show wlan0 | grep inet
 WIFICONN
 chmod 0755 "${OUT_DIR}/usr/local/bin/wifi-connect"
 
-# Helper: IS31FL3246 RGB LED ring control
+# Helper: multicolor RGB LED ring/bar control (IS31FL3246, LP5036, AW21018, or LP5018)
 cat > "${OUT_DIR}/usr/local/bin/cannoli-leds" << 'LEDS'
 #!/bin/sh
 # Usage: cannoli-leds <r> <g> <b> [brightness]  |  cannoli-leds off
 if [ "${1:-off}" = "off" ]; then
-  for i in $(seq 0 11); do
-    echo 0 > "/sys/class/leds/is31fl3246:ledmod_${i}/brightness" 2>/dev/null || true
+  for d in /sys/class/leds/*:ledmod_*; do
+    [ -e "$d/brightness" ] && echo 0 > "$d/brightness" 2>/dev/null || true
   done
   exit 0
 fi
 R="${1:-0}" G="${2:-64}" B="${3:-128}" BR="${4:-80}"
-for i in $(seq 0 11); do
-  echo "$R $G $B" > "/sys/class/leds/is31fl3246:ledmod_${i}/multi_intensity" 2>/dev/null || true
-  echo "$BR" > "/sys/class/leds/is31fl3246:ledmod_${i}/brightness" 2>/dev/null || true
+for d in /sys/class/leds/*:ledmod_*; do
+  [ -e "$d/multi_intensity" ] && echo "$R $G $B" > "$d/multi_intensity" 2>/dev/null || true
+  [ -e "$d/brightness" ] && echo "$BR" > "$d/brightness" 2>/dev/null || true
 done
 LEDS
 chmod 0755 "${OUT_DIR}/usr/local/bin/cannoli-leds"
+if [ "${TARGET_DEVICE}" != "cannoli" ]; then
+  ln -sf /usr/local/bin/cannoli-leds "${OUT_DIR}/usr/local/bin/${TARGET_DEVICE}-leds"
+fi
 
 # Helper: lsblk-style overview of attached UBI devices, volumes, RO/RW mode, and mountpoints
 cat > "${OUT_DIR}/usr/local/bin/lsubi" << 'LSUBI'
@@ -416,12 +431,31 @@ active_slot() {
   return 1
 }
 
+uboot_layout() {
+  [ -r /proc/device-tree/compatible ] || return 1
+  if tr '\0' '\n' < /proc/device-tree/compatible | grep -qx 'amazon,churro'; then
+    UBOOT_HASH_OFF=$((0xEFDC4))
+    UBOOT_PAY_LEN=982128
+    UBOOT_I1_OFF=$((0xCC + 0xD5254))
+    UBOOT_I2_OFF=$((0xCC + 0xD5264))
+  elif tr '\0' '\n' < /proc/device-tree/compatible | grep -qx 'amazon,cannoli'; then
+    UBOOT_HASH_OFF=$((0xF16BC))
+    UBOOT_PAY_LEN=988520
+    UBOOT_I1_OFF=$((0xCC + 0xD5634))
+    UBOOT_I2_OFF=$((0xCC + 0xD5644))
+  else
+    return 1
+  fi
+}
+
 uboot_default_slot() {
   uvol="$(find_vol uboot_a || true)"
   [ -n "$uvol" ] || { echo "unknown"; return 0; }
-  # Payload starts at 0xCC; branch instructions at payload offsets 0xD5634 and 0xD5644
-  i1="$(dd if="/dev/$uvol" bs=1 skip=$((0xCC + 0xD5634)) count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
-  i2="$(dd if="/dev/$uvol" bs=1 skip=$((0xCC + 0xD5644)) count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+  usize="$(cat "/sys/class/ubi/ubi0/$uvol/data_bytes" 2>/dev/null || echo 0)"
+  [ "$usize" -eq 1032192 ] || { echo "n/a (size=$usize)"; return 0; }
+  uboot_layout || { echo "unknown board"; return 0; }
+  i1="$(dd if="/dev/$uvol" bs=1 skip="$UBOOT_I1_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+  i2="$(dd if="/dev/$uvol" bs=1 skip="$UBOOT_I2_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
   case "${i1}:${i2}" in
     01020054:81010054) echo "a (boot_a default, Vol+ = boot_b)" ;;
     a1000054:80010054) echo "b (boot_b default, Vol+ = boot_a)" ;;
@@ -525,19 +559,20 @@ case "$cmd" in
     tmp_new="/tmp/uboot_a.new.$$"
     head -c "$usize" "/dev/$uvol" > "$tmp_orig"
     orig_sha="$(sha256sum "$tmp_orig" | awk '{print $1}')"
+    uboot_layout || { rm -f "$tmp_orig"; echo "ERROR: unsupported board compatible; refusing to touch uboot_a" >&2; exit 1; }
 
-    # Verify original FIT layout: stored hash-1 at 0xF16BC MUST match sha256(payload[0xCC : 0xCC+988520])
-    stored_hash="$(dd if="$tmp_orig" bs=1 skip=$((0xF16BC)) count=32 2>/dev/null | hexdump -v -e '32/1 "%02x"')"
-    calc_orig_hash="$(dd if="$tmp_orig" bs=1 skip=$((0xCC)) count=988520 2>/dev/null | sha256sum | awk '{print $1}')"
+    # Verify original FIT layout: stored hash-1 MUST match sha256(payload[0xCC : 0xCC+UBOOT_PAY_LEN])
+    stored_hash="$(dd if="$tmp_orig" bs=1 skip="$UBOOT_HASH_OFF" count=32 2>/dev/null | hexdump -v -e '32/1 "%02x"')"
+    calc_orig_hash="$(dd if="$tmp_orig" bs=1 skip=$((0xCC)) count="$UBOOT_PAY_LEN" 2>/dev/null | sha256sum | awk '{print $1}')"
     if [ "$stored_hash" != "$calc_orig_hash" ]; then
       rm -f "$tmp_orig"
-      echo "ERROR: uboot_a FIT hash-1 at 0xF16BC does not match payload; refusing to touch uboot_a" >&2
+      printf 'ERROR: uboot_a FIT hash-1 at 0x%x does not match payload; refusing to touch uboot_a\n' "$UBOOT_HASH_OFF" >&2
       exit 1
     fi
 
     # Verify BOTH known branch instructions before patching
-    i1="$(dd if="$tmp_orig" bs=1 skip=$((0xCC + 0xD5634)) count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
-    i2="$(dd if="$tmp_orig" bs=1 skip=$((0xCC + 0xD5644)) count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+    i1="$(dd if="$tmp_orig" bs=1 skip="$UBOOT_I1_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+    i2="$(dd if="$tmp_orig" bs=1 skip="$UBOOT_I2_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
     case "${i1}:${i2}" in
       01020054:81010054) cur_def="a" ;;
       a1000054:80010054) cur_def="b" ;;
@@ -562,22 +597,22 @@ case "$cmd" in
     cp "$tmp_orig" "$tmp_new"
     if [ "$target" = "a" ]; then
       exp_i1="01020054"; exp_i2="81010054"
-      printf '\x01\x02\x00\x54' | dd of="$tmp_new" bs=1 seek=$((0xCC + 0xD5634)) count=4 conv=notrunc 2>/dev/null
-      printf '\x81\x01\x00\x54' | dd of="$tmp_new" bs=1 seek=$((0xCC + 0xD5644)) count=4 conv=notrunc 2>/dev/null
+      printf '\x01\x02\x00\x54' | dd of="$tmp_new" bs=1 seek="$UBOOT_I1_OFF" count=4 conv=notrunc 2>/dev/null
+      printf '\x81\x01\x00\x54' | dd of="$tmp_new" bs=1 seek="$UBOOT_I2_OFF" count=4 conv=notrunc 2>/dev/null
     else
       exp_i1="a1000054"; exp_i2="80010054"
-      printf '\xa1\x00\x00\x54' | dd of="$tmp_new" bs=1 seek=$((0xCC + 0xD5634)) count=4 conv=notrunc 2>/dev/null
-      printf '\x80\x01\x00\x54' | dd of="$tmp_new" bs=1 seek=$((0xCC + 0xD5644)) count=4 conv=notrunc 2>/dev/null
+      printf '\xa1\x00\x00\x54' | dd of="$tmp_new" bs=1 seek="$UBOOT_I1_OFF" count=4 conv=notrunc 2>/dev/null
+      printf '\x80\x01\x00\x54' | dd of="$tmp_new" bs=1 seek="$UBOOT_I2_OFF" count=4 conv=notrunc 2>/dev/null
     fi
 
-    # Recompute and write FIT /images/kernel-1/hash-1 at 0xF16BC over payload [0xCC .. 0xCC + 988520)
-    hash_hex="$(dd if="$tmp_new" bs=1 skip=$((0xCC)) count=988520 2>/dev/null | sha256sum | awk '{print $1}')"
-    printf "$(echo "$hash_hex" | sed 's/../\\x&/g')" | dd of="$tmp_new" bs=1 seek=$((0xF16BC)) count=32 conv=notrunc 2>/dev/null
+    # Recompute and write FIT /images/kernel-1/hash-1 over payload [0xCC .. 0xCC + UBOOT_PAY_LEN)
+    hash_hex="$(dd if="$tmp_new" bs=1 skip=$((0xCC)) count="$UBOOT_PAY_LEN" 2>/dev/null | sha256sum | awk '{print $1}')"
+    printf "$(echo "$hash_hex" | sed 's/../\\x&/g')" | dd of="$tmp_new" bs=1 seek="$UBOOT_HASH_OFF" count=32 conv=notrunc 2>/dev/null
 
     # Pre-write verification of patched image before touching flash
-    chk_i1="$(dd if="$tmp_new" bs=1 skip=$((0xCC + 0xD5634)) count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
-    chk_i2="$(dd if="$tmp_new" bs=1 skip=$((0xCC + 0xD5644)) count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
-    chk_hash="$(dd if="$tmp_new" bs=1 skip=$((0xF16BC)) count=32 2>/dev/null | hexdump -v -e '32/1 "%02x"')"
+    chk_i1="$(dd if="$tmp_new" bs=1 skip="$UBOOT_I1_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+    chk_i2="$(dd if="$tmp_new" bs=1 skip="$UBOOT_I2_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+    chk_hash="$(dd if="$tmp_new" bs=1 skip="$UBOOT_HASH_OFF" count=32 2>/dev/null | hexdump -v -e '32/1 "%02x"')"
     chk_sz="$(stat -c '%s' "$tmp_new")"
     diff_cnt="$(cmp -l "$tmp_orig" "$tmp_new" | wc -l)"
     if [ "$chk_sz" -ne "$usize" ] || [ "$chk_i1" != "$exp_i1" ] || [ "$chk_i2" != "$exp_i2" ] || \
@@ -623,6 +658,9 @@ esac
 OTA
 chmod 0755 "${OUT_DIR}/usr/local/bin/cannoli-ota"
 ln -sf /usr/local/bin/cannoli-ota "${OUT_DIR}/usr/bin/cannoli-ota"
+if [ "${TARGET_DEVICE}" != "cannoli" ]; then
+  ln -sf /usr/local/bin/cannoli-ota "${OUT_DIR}/usr/local/bin/${TARGET_DEVICE}-ota"
+fi
 
 # Optional SSH authorized_keys + Wi-Fi config (strictly out-of-tree at build time)
 if [ -n "${SSH_PUBKEY_FILE}" ] && [ -f "${SSH_PUBKEY_FILE}" ]; then
@@ -652,7 +690,8 @@ mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /dev/shm
 mount -t tmpfs tmpfs /run
 mkdir -p /run/dbus /run/techo5
-[ -e /run/hosts ] || printf '127.0.0.1\tlocalhost localhost.localdomain cannoli\n::1\t\tlocalhost localhost.localdomain cannoli\n' > /run/hosts
+_hn="$(cat /etc/hostname 2>/dev/null || echo cannoli)"
+[ -e /run/hosts ] || printf '127.0.0.1\tlocalhost localhost.localdomain %s\n::1\t\tlocalhost localhost.localdomain %s\n' "$_hn" "$_hn" > /run/hosts
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
 
 hostname -F /etc/hostname

@@ -227,12 +227,11 @@ static int amzncpld_gpio_direction_output(struct gpio_chip *chip,
 
 	switch (offset) {
 	case AMZ_CPLD_GPIO_SW_MUTE_SET:
-		if (data->model_id != CPLD45165)
-			return 0;
-
-		ret = amzncpld_set_bit(data, regs->reg_i2c, regs->bit_sw_mute_dir, 1);
-		if (ret)
-			return ret;
+		if (data->model_id == CPLD45165) {
+			ret = amzncpld_set_bit(data, regs->reg_i2c, regs->bit_sw_mute_dir, 1);
+			if (ret)
+				return ret;
+		}
 		return amzncpld_set_bit(data, regs->reg_i2c, regs->bit_sw_mute_set, !!value);
 	case AMZ_CPLD_GPIO_ADC_RST:
 		ret = amzncpld_set_bit(data, regs->reg_i2c, regs->bit_adc_rst_dir, 1);
