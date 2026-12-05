@@ -77,7 +77,7 @@ check_needed() {
   fi
   for lib in ${needed}; do
     case "${lib}" in
-      libasound.so.2|libc.musl-aarch64.so.1) ;;
+      libasound.so.2|libc.musl-aarch64.so.1|libc.so) ;;
       *)
         echo "ERROR: unexpected dependency in ${bin}: ${lib}" >&2
         exit 1

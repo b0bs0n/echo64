@@ -166,6 +166,25 @@ else
   echo "[alpine] WARNING: ${ECHOD_BIN} not found (image will boot without echod)" >&2
 fi
 
+# Copy echo64 userspace ALSA extplug playback DSP bundle if built via scripts/build-dsp.sh
+DSP_DIR="${DSP_DIR:-/work/out/dsp}"
+DSP_SO="libasound_module_pcm_${TARGET_DEVICE}_dsp.so"
+DSP_CONF="asound.${TARGET_DEVICE}.conf"
+if [ -f "${DSP_DIR}/${DSP_SO}" ]; then
+  mkdir -p "${OUT_DIR}/usr/lib/alsa-lib"
+  install -m 0755 "${DSP_DIR}/${DSP_SO}" "${OUT_DIR}/usr/lib/alsa-lib/${DSP_SO}"
+  install -m 0755 "${DSP_DIR}/echo-dsp-ctl" "${OUT_DIR}/usr/local/bin/echo-dsp-ctl"
+  install -m 0755 "${DSP_DIR}/echo-dsp-play" "${OUT_DIR}/usr/local/bin/echo-dsp-play"
+  install -m 0644 "${DSP_DIR}/${DSP_CONF}" "${OUT_DIR}/etc/asound.conf"
+  if [ -f "${DSP_DIR}/libasound_module_rate_speexrate.so" ]; then
+    install -m 0755 "${DSP_DIR}/libasound_module_rate_speexrate.so" "${OUT_DIR}/usr/lib/alsa-lib/libasound_module_rate_speexrate.so"
+    ln -sf libasound_module_rate_speexrate.so "${OUT_DIR}/usr/lib/alsa-lib/libasound_module_rate_speexrate_medium.so"
+    ln -sf libasound_module_rate_speexrate.so "${OUT_DIR}/usr/lib/alsa-lib/libasound_module_rate_speexrate_best.so"
+  fi
+else
+  echo "[alpine] WARNING: ${DSP_DIR}/${DSP_SO} not found (run scripts/build-dsp.sh ${TARGET_DEVICE} to bundle playback DSP)" >&2
+fi
+
 # Copy MT7663 Wi-Fi/BT firmware (auto-fetch & SHA-256 verify from upstream linux-firmware if not cached)
 LINUX_FW_BASE="${LINUX_FW_BASE:-https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mediatek}"
 mkdir -p "${MT7663_FW_DIR}"

@@ -1,10 +1,17 @@
-# cannoli-linux64
+# echo64
 
-Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port and wireless A/B OTA toolchain for the **Amazon Echo Dot 5th Gen** (`cannoli`, MT8519, 4× Cortex-A55), built for [TECHO5](https://github.com/HuskerMinion/techo5).
+Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, and wireless A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, built for [TECHO5](https://github.com/HuskerMinion/techo5).
 
-> **Legal & flash safety:** No proprietary blobs (stock bootloaders, vendor audio tuning) are shipped here; MT7663 Wi-Fi/BT firmware (`mt7663pr2h.bin`, `mt7663_n9_v3.bin`) is fetched at build time from upstream `linux-firmware`. In DTS, `mtd0..mtd6` are `read-only;` and `ubi0` (`mtd7`) stops at `0x1fe00000` before the factory SPI-NAND BBT.
+> **Legal & flash safety:** No proprietary blobs (stock bootloaders, vendor audio tuning tables) are shipped here; MT7663 Wi-Fi/BT firmware (`mt7663pr2h.bin`, `mt7663_n9_v3.bin`) is fetched at build time from upstream `linux-firmware`, and the `dsp/` playback plugins use clean-room parametric RBJ filters only. In DTS, `mtd0..mtd6` are `read-only;` and `ubi0` (`mtd7`) stops at `0x1fe00000` before the factory SPI-NAND BBT.
 
 ---
+
+## Supported Boards
+
+| Board | SoC / RAM | Amp / Audio Rate | Mic ADC | LEDs | Buttons & Mute | Status |
+|---|---|---|---|---|---|---|
+| **Echo Dot 5th Gen (`cannoli`)** | MT8519 (4× A55, 512 MiB) | `MAX98396` / `TAS2764` @ **96 kHz** | `AK5704` / `TLV320ADC5140` (3-mic 96 kHz) | `IS31FL3246` / `LP5036` (12 RGB) | CPLD + Action (`Vol±`, `Action`, `Mute`, `SW_MUTE_DEVICE`) | Verified (`MAX98396` + `AK5704` + `IS31FL3246`) |
+| **Echo Pop 1st Gen (`churro`)** | MT8519 (4× A55, 512 MiB) | `TAS5805M` / `MAX98396` @ **48 kHz** | Dual `ES7243L` / `TLV320ADC5120` (3-mic 48 kHz) | `LP5018` / `AW21018` (5 RGB front bar) | CPLD (`Vol±`, `Mute`, `SW_MUTE_DEVICE`, PWM mute LED; no Action) | Verified (`TAS5805M` + dual `ES7243L` + `LP5018`) |
 
 ## Hardware Support
 
@@ -14,50 +21,44 @@ Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** 
 | **SPI-NAND & UBI** | `spi-mtk-snfi` v10 (2048 B subpage writes + empty-sector recovery), `ubi0` RW, SquashFS `ubiblock` + tmpfs overlay | Verified |
 | **Wi-Fi (MT7663S)** | Mainline `mt7663s` (1×1 WF1 chainmask, factory MAC from DT `idme`, `power_save off`) | Verified |
 | **Bluetooth (MT7663S)** | Mainline `btmtksdio`, BlueZ `bluetoothd -E` (factory BDADDR, class `0x000414`), `bluez-alsa` (`bluealsad`) | Verified |
-| **Speaker Amp (multi-SKU)** | Mainline `max98396` & `tas2764` via `cannoli-board-probe` (`of_changeset`) | MAX98396 verified; TAS2764 untested on HW |
-| **Mic ADC (multi-SKU)** | `ak5704` (96 kHz 6-ch `UL9` + HW loopback) & mainline `tlv320adcx140` via `of_changeset` | AK5704 verified; TLV320ADC5140 untested on HW |
-| **LED Ring (multi-SKU)** | `leds-is31fl3246` & mainline `leds-lp50xx` (`LP5036`, GRB `multi_index`) via `of_changeset` | IS31FL3246 verified; LP5036 untested on HW |
-| **Buttons & Mute** | `gpio-amzncpld` + mainline `gpio-keys` (`KEY_VOLUMEUP/DOWN/HELP/MUTE`, `SW_MUTE_DEVICE`) | Verified |
-| **ALS** | Out-of-tree IIO `drivers/iio/light/tsl2540.c` (`in_intensity{0,1}_raw`, `calibscale`, `integration_time`) | Verified |
+| **Playback DSP (`dsp/`)** | `malloc`-free ARMv8 NEON `float64x2_t` ALSA `extplug` per board (`cannoli_dsp` @ 96 kHz + `speexrate_medium`, `churro_dsp` @ 48 kHz), static `echo-dsp-ctl`, `echo-dsp-play`, lock-free `/run/echo-dsp/state` | Verified on both boards |
+| **Speaker Amp (multi-SKU)** | Mainline `max98396`, `tas2764`, and `tas5805m` (`MONO_MINI`) via `cannoli-board-probe` (`of_changeset`) | `MAX98396` & `TAS5805M` verified |
+| **Mic ADC (multi-SKU)** | `ak5704`, `es7243l`, and mainline `tlv320adcx140` (`ADC5140`/`ADC5120`) + `UL9` hardware AEC loopback | `AK5704` & `ES7243L` verified |
+| **LEDs (multi-SKU)** | `leds-is31fl3246`, `leds-aw210xx`, and mainline `leds-lp50xx` (`LP5036`/`LP5018`, `vled` regulator hold) | `IS31FL3246` & `LP5018` verified |
+| **Buttons & Mute** | `gpio-amzncpld` + mainline `gpio-keys` + MT8519 `pwm-mediatek` (churro mute LED) | Verified |
+| **ALS (`cannoli`)** | Out-of-tree IIO `drivers/iio/light/tsl2540.c` (`in_intensity{0,1}_raw`, `calibscale`, `integration_time`) | Verified |
 | **Thermal** | `mt8519-thermal` (`cpu-thermal`) with OP-TEE eFuse calibration | Verified |
 | **USB Console** | Mainline `mtu3` + `phy-mtk-tphy` CDC-ACM `/dev/ttyGS0` (unauthenticated root recovery shell) | Verified |
 | **Streaming & Voice** | AirPlay 1 (`shairport-sync`), AirPlay 2 (`techo5-shairport-sync` + `techo5-nqptp` + `avahi`), 64-bit `echod` | Verified |
 
-Live measurement at pinned `1300 MHz` during active AirPlay 2 playback: 64-bit `echod` uses **28.6% of 1 core** (vs 46.9% on 32-bit 5.4 `main`, 36.7% on optimized 32-bit).
+### Playback DSP Architecture (`dsp/`)
 
-### Known Gaps / Not Built or Tested Yet
+Every Linux audio client (`echod` via `echo-dsp-play`, `shairport-sync`, `bluealsad`, `aplay`) plays through `/etc/asound.conf` → `pcm.echo_dsp` (`libasound_module_pcm_<board>_dsp.so`) → `hw:0,1` (`DL2` → `ETDM2`), keeping hardware AEC loopback to `UL9` intact and removing per-board Go playback tuning from `echod`:
 
-- **Alternate board SKUs (wired, need physical HW test):** `TAS2764`, `TLV320ADC5140`, `LP5036`.
+- **Shared control ABI (`dsp/echo_dsp_ctl.h`):** 64-byte `mmap`'d seqlock state at `/run/echo-dsp/state` (`volume`, `bass_db`, `mid_db`, `treble_db`, `flags` [`BYPASS`/`MUTE`/`SPEECH_CUT`], `thermal_mode`, `ultrasound_hz`). Live inspection and A/B testing via `-static` musl `echo-dsp-ctl` (`echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`).
+- **`cannoli_dsp` (96 kHz native, `N = 768` / 8 ms, `~31 KB` `.so`, `1.5 MB` RSS / `3%` of 1 core live):** continuous 31-step C1 Hermite volume curve, 4-shelf `UserEQ` + `SpeechCut`, 2-shelf continuous `VolEQ` (20 ms smoothing), 10-section clean-room RBJ `DriverEQ`, 4-band stereo-linked `MBLimiter_LR` (`200/900/5000 Hz`, absolute thermal caps `0/-2/-3/-5 dB`), `DriverFBL_LR` (`-0.1 dBFS` + `USPDFBLThrottling`), mono downmix, and post-FBL `24–44 kHz` ultrasound presence tone. `asound.cannoli.conf` pairs it with Alpine's standalone `speexrate_medium` (`libasound_module_rate_speexrate.so`) for 44.1 / 48 kHz clients.
+- **`churro_dsp` (48 kHz native, `N = 384` / 8 ms, `~30 KB` `.so`):** continuous softplus-knee volume curve, `UserEQ` + `SpeechCut`, 4-band stereo-linked `MBCompressor` (`70/200/5000 Hz`), 4-section continuous `VolEQ` with sliding HPF (20 ms smoothing), 12-section clean-room RBJ `DriverEQ`, 4-band `MBLimiter_LR` (`70/165/4000 Hz`), `DriverFBL_LR` (`-1.0 dBFS` with absolute thermal caps `0/-3/-8/-15 dB`), `speexrate_medium` for 44.1 kHz clients, and mono PBTL `S32_LE` output.
+
+### Known Gaps / Not Tested Yet
+
+- **Alternate board SKUs (wired, need physical HW test):** `TAS2764`, `TLV320ADC5140`, `TLV320ADC5120`, `LP5036`, `AW21018`.
 - **Optional TECHO5 helpers not bundled yet:** `techo5-librespot` (Spotify Connect), `techo5-aec` (`webrtc-audio-processing-1`), captive-portal AP (`hostapd`/`dnsmasq`) + `iptables` firewall.
 - **Unwired hardware:** Echo Dot 5 **with Clock** 7-segment LED matrix, tap-to-snooze accelerometer.
 
 ---
 
-## Installing from TECHO5 (Linux 5.4)
+## Building from Source
 
-Installs 64-bit Linux 6.12 + Alpine 3.25 into **slot `_a`** (`boot_a` + `system_a`), keeping TECHO5 5.4 intact on **slot `_b`** as a **Vol+** hardware fallback. Existing `/data` config (Wi-Fi, SSH keys, Dropbear host key, BlueZ pairings, timezone, wake words, audio-algorithms) is reused automatically.
+Set `TARGET_DEVICE=cannoli` (Echo Dot 5th Gen) or `TARGET_DEVICE=churro` (Echo Pop 1st Gen).
 
 **Host tools:** `podman` (or `docker`; add `--platform linux/amd64` on ARM64 hosts), `fastboot`, `git`, `python3`, Go 1.27+.
-*(Note: Steps 1, 4, and 5 use `ssh` pipes rather than `scp` because TECHO5 5.4 Dropbear lacks `sftp-server`. Once running `cannoli-linux64`, `scp`/`sftp` work natively.)*
 
-### 1. Back up `uboot_a`
-
-```bash
-mkdir -p out/backup
-
-# Resolve uboot_a by UBI volume name (must be 1,032,192 bytes)
-ssh root@<ECHO_IP> '
-  for v in /sys/class/ubi/ubi0/ubi0_*; do
-    [ -f "$v/name" ] && [ "$(cat "$v/name")" = "uboot_a" ] && exec cat "/dev/${v##*/}"
-  done
-  exit 1
-' > out/backup/uboot_a.orig.img
-```
-
-### 2. Build container, Linux 6.12 kernel, and DTB
+### 1. Build container, Linux 6.12 kernel, and DTB
 
 ```bash
-podman build -t cannoli-linux64:24.04 -f Containerfile .
+export TARGET_DEVICE=cannoli   # or churro
+
+podman build -t echo64:24.04 -f Containerfile .
 
 mkdir -p src
 curl -fL -o src/linux-6.12.120.tar.xz \
@@ -71,47 +72,53 @@ for p in patches/mt8519-612/00*.patch; do
   patch -d src/linux-6.12 -p1 < "$p"
 done
 
-mkdir -p out/kbuild-p3
-podman run --rm -v "$PWD":/work cannoli-linux64:24.04 bash -c '
+mkdir -p "out/kbuild-${TARGET_DEVICE}"
+podman run --rm -e TARGET_DEVICE -v "$PWD":/work echo64:24.04 bash -c '
   set -euo pipefail
-  cp /work/configs/cannoli-612-full.defconfig /work/out/kbuild-p3/.config
-  make -C /work/src/linux-6.12 O=/work/out/kbuild-p3 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-  for sym in CONFIG_GPIO_AMZNCPLD=y CONFIG_REGULATOR_MT6395=y CONFIG_LEDS_IS31FL3246=y \
-             CONFIG_MT8519_CANNOLI_BOARD_PROBE=y CONFIG_SND_SOC_MT8519_MENDOCINO=y \
-             CONFIG_SND_SOC_AK5704=y CONFIG_TSL2540=y CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y \
-             CONFIG_MTK_SOC_THERMAL=y CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y; do
-    grep -q "^${sym}$" /work/out/kbuild-p3/.config || { echo "MISSING: ${sym}" >&2; exit 1; }
-  done
-  make -C /work/src/linux-6.12 O=/work/out/kbuild-p3 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
-  cp /work/out/kbuild-p3/arch/arm64/boot/Image /work/out/Image-alpine
-  dtc -I dts -O dtb -i /work/dts -o /work/out/mt8519-amazon-cannoli-flash.dtb /work/dts/mt8519-amazon-cannoli.dts
+  cp "/work/configs/${TARGET_DEVICE}-612-full.defconfig" "/work/out/kbuild-${TARGET_DEVICE}/.config"
+  make -C /work/src/linux-6.12 "O=/work/out/kbuild-${TARGET_DEVICE}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+  make -C /work/src/linux-6.12 "O=/work/out/kbuild-${TARGET_DEVICE}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
+  cp "/work/out/kbuild-${TARGET_DEVICE}/arch/arm64/boot/Image" /work/out/Image-alpine
+  dtc -I dts -O dtb -i /work/dts \
+    -o "/work/out/mt8519-amazon-${TARGET_DEVICE}-flash.dtb" \
+    "/work/dts/mt8519-amazon-${TARGET_DEVICE}.dts"
 '
 ```
 
-### 3. Build AirPlay 2, 64-bit `echod`, and flash images
+### 2. Build AirPlay 2, playback DSP, 64-bit `echod`, and flash images
 
 ```bash
 # AirPlay 2 (techo5-shairport-sync + techo5-nqptp)
 podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/build-airplay2.sh
 
-# 64-bit echod (requires TECHO5 PR #879+)
+# Playback DSP (libasound_module_pcm_<board>_dsp.so, static echo-dsp-ctl, echo-dsp-play, speexrate)
+podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/build-dsp.sh all
+
+# Run host ASan/UBSan DSP unit tests (NEON + scalar parity for both boards)
+make -C dsp test
+
+# 64-bit echod (tags: 'dot,cannoli' for Dot 5, 'dot,cannoli,churro' for Echo Pop)
 REPO="$PWD"
+TAGS=$([ "$TARGET_DEVICE" = churro ] && echo 'dot,cannoli,churro' || echo 'dot,cannoli')
 (cd /path/to/techo5/echod && \
-  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags 'dot,cannoli' -ldflags '-s -w' \
+  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags "$TAGS" -ldflags '-s -w' \
     -o "$REPO/out/echod" ./cmd/echod)
 
-# Alpine 3.25 SquashFS (~37 MiB) + boot_a FIT (~12 MiB, limit 13.04 MiB)
-# (Automatically fetches & SHA-256-verifies MT7663 firmware from upstream linux-firmware)
-podman run --rm -v "$PWD":/work cannoli-linux64:24.04 bash -c '
+# Alpine 3.25 SquashFS + boot_a FIT (limit 13.04 MiB)
+podman run --rm -e TARGET_DEVICE -v "$PWD":/work echo64:24.04 bash -c '
   set -euo pipefail
   rm -rf /work/out/alpine-rootfs-flash
   OUT_DIR=/work/out/alpine-rootfs-flash SSH_PUBKEY_FILE="" WPA_CONF_FILE="" \
+    KCONFIG_FILE="/work/out/kbuild-${TARGET_DEVICE}/.config" \
     /work/scripts/build-alpine-rootfs.sh
-  /work/scripts/build-alpine-flash.sh
+  KCONFIG_FILE="/work/out/kbuild-${TARGET_DEVICE}/.config" \
+    /work/scripts/build-alpine-flash.sh
 '
 ```
 
-### 4. Unlock `uboot_a` for unsigned `arm64` FIT boot
+### 3. Unlock `uboot_a` & Flash
+
+Unlock your unit's backed-up `uboot_a` (`1,032,192` B for `cannoli` / `churro` shadowed `root-a`):
 
 ```bash
 python3 scripts/patch-uboot-unlocked.py \
@@ -119,96 +126,7 @@ python3 scripts/patch-uboot-unlocked.py \
   --out out/uboot_a-unlocked.img
 ```
 
-*(Optional: test in RAM first via `--ram-boot --firebreak /path/to/firebreak`.)*
-
-Flash `uboot_a` with volume-name lookup, SHA-256 readback, and automatic rollback on mismatch:
-
-```bash
-ssh root@<ECHO_IP> 'cat > /tmp/uboot_a-unlocked.img' < out/uboot_a-unlocked.img
-ssh root@<ECHO_IP> '
-  set -e
-  find_vol() { for v in /sys/class/ubi/ubi0/ubi0_*; do [ -f "$v/name" ] && [ "$(cat "$v/name")" = "$1" ] && { echo "${v##*/}"; return 0; }; done; return 1; }
-  uvol="$(find_vol uboot_a)"
-  usize="$(cat "/sys/class/ubi/ubi0/$uvol/data_bytes")"
-  [ "$usize" -eq 1032192 ] || { echo "unexpected uboot_a size $usize" >&2; exit 1; }
-  head -c "$usize" "/dev/$uvol" > /tmp/uboot_a.orig.img
-  orig_sha="$(sha256sum /tmp/uboot_a.orig.img | awk "{print \$1}")"
-  exp="$(sha256sum /tmp/uboot_a-unlocked.img | awk "{print \$1}")"
-  ubiupdatevol "/dev/$uvol" /tmp/uboot_a-unlocked.img && sync
-  got="$(head -c "$usize" "/dev/$uvol" | sha256sum | awk "{print \$1}")"
-  if [ "$exp" != "$got" ]; then
-    echo "MISMATCH (exp=$exp got=$got) -- rolling back, do NOT reboot!" >&2
-    ubiupdatevol "/dev/$uvol" /tmp/uboot_a.orig.img && sync
-    rb="$(head -c "$usize" "/dev/$uvol" | sha256sum | awk "{print \$1}")"
-    [ "$rb" = "$orig_sha" ] && echo "Rollback OK." >&2 || echo "CRITICAL: rollback mismatch!" >&2
-    exit 1
-  fi
-  rm -f /tmp/uboot_a-unlocked.img /tmp/uboot_a.orig.img
-  echo "uboot_a ($uvol) OK: $got"
-'
-```
-
-### 5. Flash slot `_a` and boot
-
-**Option A — Over Wi-Fi from TECHO5 5.4 (running on slot `_b`):**
-
-```bash
-ssh root@<ECHO_IP> 'cat > /tmp/cannoli-612-boot-a.itb' < out/cannoli-612-boot-a.itb
-ssh root@<ECHO_IP> 'cat > /tmp/system-alpine-3.25.sqfs' < out/system-alpine-3.25.sqfs
-ssh root@<ECHO_IP> '
-  set -e
-  grep -q "androidboot.slot_suffix=_b" /proc/cmdline || { echo "ERROR: not booted on slot _b" >&2; exit 1; }
-  find_vol() { for v in /sys/class/ubi/ubi0/ubi0_*; do [ -f "$v/name" ] && [ "$(cat "$v/name")" = "$1" ] && { echo "${v##*/}"; return 0; }; done; return 1; }
-  flash_vol() {
-    vol="$(find_vol "$1")"; sz="$(stat -c %s "$2")"; exp="$(sha256sum "$2" | awk "{print \$1}")"
-    ubiupdatevol "/dev/$vol" "$2" && sync
-    got="$(head -c "$sz" "/dev/$vol" | sha256sum | awk "{print \$1}")"
-    [ "$exp" = "$got" ] || { echo "SHA-256 mismatch on $1!" >&2; exit 1; }
-    echo "OK $1 ($vol): $got"
-  }
-  flash_vol system_a /tmp/system-alpine-3.25.sqfs
-  flash_vol boot_a /tmp/cannoli-612-boot-a.itb
-  rm -f /tmp/system-alpine-3.25.sqfs /tmp/cannoli-612-boot-a.itb
-'
-```
-
-Hold **Vol+** while power-cycling to boot slot `_a`.
-
-**Option B — USB `fastboot`:**
-
-Reboot to bootloader (`ssh root@<ECHO_IP> 'sync && reboot bootloader'`, or `/sbin/reboot-bootloader` on `cannoli-linux64`), then:
-
-```bash
-fastboot flash boot_a out/cannoli-612-boot-a.itb
-fastboot flash system_a out/system-alpine-3.25.sqfs
-fastboot reboot
-```
-
-Once verified on slot `_a` (SSH up in ~12 s), make it the power-on default:
-
-```bash
-cannoli-ota status
-cannoli-ota set-default a
-```
-
----
-
-## Running & Debugging `echod`
-
-- **Auto-start:** `/sbin/cannoli-init` brings up `dbus-daemon`, `bluetoothd -E`, `bluealsad`, `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, and automatically supervises `/usr/local/bin/echod run` once `wlan0` has an IP and `bluealsad` is up. `echod` itself manages `avahi-daemon`, `techo5-shairport-sync`, and `techo5-nqptp` using your existing `/data` config.
-- **Logs:** `/data/techo5-linux/echod.log` (rotated at 5 MB; falls back to `/var/log/echod.log` if `/data` is read-only).
-- **Pause auto-respawn / run manually:**
-  ```bash
-  touch /run/techo5/hold && killall -TERM echod
-  /usr/local/bin/echod run   # or run audioprobe / echod tools ...
-  rm /run/techo5/hold
-  ```
-- **Hot-swap a new `echod` build without reflashing** (rootfs is SquashFS + RW tmpfs overlay):
-  ```bash
-  ssh root@<ECHO_IP> 'touch /run/techo5/hold && killall -TERM echod'
-  scp /tmp/echod-arm64 root@<ECHO_IP>:/usr/local/bin/echod
-  ssh root@<ECHO_IP> 'chmod 755 /usr/local/bin/echod && rm /run/techo5/hold'
-  ```
+Flash `out/${TARGET_DEVICE}-612-boot-a.itb` and `out/system-alpine-3.25.sqfs` over Wi-Fi via `cannoli-ota` (or `fastboot` on PID `0x0660` for `cannoli` / `0x0690` for `churro`). See [docs/DEV-WORKFLOW.md](docs/DEV-WORKFLOW.md) for the complete initial install, backup, and rollback steps.
 
 ---
 
@@ -217,11 +135,11 @@ cannoli-ota set-default a
 Always flash the **inactive** slot (`b` when on `_a`, `a` when on `_b`). `cannoli-ota` checks magic bytes, volume bounds, active-slot guard, and full SHA-256 readback, and backs up/rolls back `uboot_a` on `set-default`.
 
 ```bash
-scp out/cannoli-612-boot-a.itb out/system-alpine-3.25.sqfs root@<ECHO_IP>:/tmp/
+scp "out/${TARGET_DEVICE}-612-boot-a.itb" out/system-alpine-3.25.sqfs root@<ECHO_IP>:/tmp/
 ssh root@<ECHO_IP> '
   set -e
-  cannoli-ota flash-slot b /tmp/cannoli-612-boot-a.itb /tmp/system-alpine-3.25.sqfs
-  rm -f /tmp/cannoli-612-boot-a.itb /tmp/system-alpine-3.25.sqfs
+  cannoli-ota flash-slot b /tmp/*-612-boot-a.itb /tmp/system-alpine-3.25.sqfs
+  rm -f /tmp/*-612-boot-a.itb /tmp/system-alpine-3.25.sqfs
   cannoli-ota set-default b
   reboot
 '
@@ -232,9 +150,18 @@ ssh root@<ECHO_IP> '
 
 ---
 
+## Running & Debugging
+
+- **Auto-start:** `/sbin/cannoli-init` brings up `dbus-daemon`, `bluetoothd -E`, `bluealsad`, `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, and supervises `/usr/local/bin/echod run`.
+- **Logs:** `/data/techo5-linux/echod.log` (rotated at 5 MB).
+- **Live DSP control:** `echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`, `echo-dsp-ctl volume 0.5`.
+- **Pause auto-respawn:** `touch /run/techo5/hold && killall -TERM echod` (remove `/run/techo5/hold` to resume).
+
+---
+
 ## Layout & License
 
-- `Containerfile`, `configs/`, `dts/`, `patches/mt8519-612/` (0001–0017 + drivers), `patches/airplay2/`, `scripts/`, `docs/DEV-WORKFLOW.md`.
+- `Containerfile`, `configs/`, `dts/`, `dsp/`, `patches/mt8519-612/` (0001–0020 + drivers), `patches/airplay2/`, `scripts/`, `docs/DEV-WORKFLOW.md`.
 - Licensed under **GPL-2.0-only** ([LICENSE](LICENSE)); third-party notices in [NOTICE](NOTICE) and [LICENSES/MIT](LICENSES/MIT).
 
-*Amazon, Echo, Echo Dot, and Alexa are trademarks of Amazon.com, Inc. or its affiliates. MediaTek is a trademark of MediaTek Inc. Independent community project, not affiliated with or endorsed by Amazon or MediaTek.*
+*Amazon, Echo, Echo Dot, Echo Pop, and Alexa are trademarks of Amazon.com, Inc. or its affiliates. MediaTek is a trademark of MediaTek Inc. Independent community project, not affiliated with or endorsed by Amazon or MediaTek.*
