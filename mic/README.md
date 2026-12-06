@@ -1,0 +1,147 @@
+# Unified Mic Capture & FlushLock v2 DSP (`mic/`)
+
+Resident capture daemon (`echo-micd`), ALSA `ioplug` capture plugin (`libasound_module_pcm_echo_mic.so`), and static control CLI (`echo-mic-ctl`) for MT8519 `echo64` boards (**Echo Dot 5th Gen `cannoli`** and **Echo Pop 1st Gen `churro`**).
+
+Just as `dsp/` provides a single shared playback sink for every Linux audio client, `mic/` provides a single shared capture source that owns `hw:0,9` (`UL9`) continuously and fans out:
+
+1. **Raw stream (`pcm.echo_mic_raw` / `/run/echo-mic/raw.ring`)**: native sample rate (`96 kHz` on `cannoli`, `48 kHz` on `churro`), 5 canonical `S32_LE` channels (`ch0..ch2` live microphones + `ch3..ch4` sample-locked hardware `DL2` AEC reference).
+2. **Clean stream (`pcm.echo_mic_clean`, default capture via `asym` / `/run/echo-mic/clean.ring`)**: `16 kHz` mono `S16_LE` voice stream processed in-process by NEON-accelerated **FlushLock v2** (input PGA normalization, Kalman PBFDAF + Hammerstein nonlinear AEC, causal RLS-WPE dereverberation, 4-tap convolutional WPD beamformer with single-mic high-frequency `w_omni` crossover and 15 s stale-lock aging, noise-gated per-sample output AGC, and dynamic `microWakeWord` v2 `.tflite` hot-swap with quiet-room 1-MWW / noisy 8–9-MWW idle gating).
+3. **Wake, heading (DOA), and control sideband**: lock-free 128-byte seqlock state snapshot (`/run/echo-mic/state`) and `AF_UNIX` binary RPC/event socket (`/run/echo-mic/ctl.sock`).
+
+---
+
+## Architecture
+
+```text
+  hw:0,9 (MT8519 UL9: 6-ch S32_LE @ 96 kHz cannoli / 48 kHz churro)
+    O26..O28 = 3 live mics (ETDM1 I42..I45, SKU-mapped)
+    O29      = unwired slot (dropped)
+    O30..O31 = hardware DL2 playback loopback (I40/I41, post-playback-DSP)
+          │
+          ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ echo-micd (3-thread zero-stall resident daemon)                     │
+  │                                                                     │
+  │  Thread 0 (Capture RT)                                              │
+  │   └─ reads hw:0,9, strips unwired slot -> /run/echo-mic/raw.ring    │
+  │                                                                     │
+  │  Thread 2 (Processing Worker)                                       │
+  │   ├─ 240/120-tap polyphase Kaiser FIR decimator (96/48 -> 16 kHz)   │
+  │   └─ in-process NEON FlushLock v2 (AEC + WPE + WPD + leveler + MWW) │
+  │       -> /run/echo-mic/clean.ring + /run/echo-mic/state             │
+  │                                                                     │
+  │  Thread 1 (Control, Privacy & Events)                               │
+  │   ├─ /run/echo-mic/ctl.sock (SCM_RIGHTS ring FDs, RPC, EVT_* push)  │
+  │   ├─ evdev SW_MUTE_DEVICE latch (+ SYN_DROPPED resync)              │
+  │   └─ hardware PGA gain & TI codec ASI_EN cut                        │
+  └─────────────────────────────────────────────────────────────────────┘
+          │                                       │
+          ├─► libasound_module_pcm_echo_mic.so    ├─► echod (pure Go, CGO_ENABLED=0)
+          │   (pcm.!default capture, echo_mic_raw)│   mmap atomic reader + ctl.sock
+          │                                       │
+          └─► echo-mic-ctl (-static musl CLI)     └─► arecord / PipeWire / Linux apps
+```
+
+### Hardware AEC Reference Loopback
+
+MT8519 playback (`hw:0,1`, `DL2`) runs through the `dsp/` ALSA `extplug` before reaching the AFE interconnect (`I40`/`I41`). `echo-micd` routes `O30 I40 Switch=1` and `O31 I41 Switch=1` into `UL9` channels 4–5 on the same `APLL2` clock domain as the microphones, delivering a sample-locked, post-EQ, post-limiter acoustic echo reference (`~4.4 ms` speaker-to-mic delay on `churro`).
+
+### Supported Microphone SKUs
+
+`echo_mic_hw.c` auto-detects the board from `/proc/device-tree/compatible` and the fitted ADC SKU from sysfs/ALSA controls, clearing stale `O26..O29` crossbar routes before programming canonical channel order:
+
+| Board | Native Rate | ADC SKU | Active Crossbar Routes (`O26..O28`) | Gain Control |
+|---|---:|---|---|---|
+| `cannoli` (Dot 5) | `96 kHz` | `AK5704` | `I45`, `I44`, `I43` (`O29=I42`) | `AK5704 MIC Amp Gain` (3 dB) + `Input Digital Volume` (0.375 dB) |
+| `cannoli` (Dot 5) | `96 kHz` | `TLV320ADC5140` | `I42`, `I43`, `I44` (`O29=I45`) | `Analog CH1..4 Mic Gain Volume` + `CH1..4_ASI_EN` cut |
+| `churro` (Pop) | `48 kHz` | Dual `ES7243L` | `I42`, `I43`, `I45` (`O29=I44`) | `ADC{0,1} PGA{1,2} Gain` (3 dB) + `ADC Capture Volume` (0.5 dB) |
+| `churro` (Pop) | `48 kHz` | Dual `TLV320ADC5120` | `I42`, `I43`, `I45` (`O29=I44`) | `ADC{0,1} Analog CH{1,2} Mic Gain Volume` + `ASI_EN` cut |
+
+---
+
+## Using ALSA Capture Streams
+
+Install [asound.cannoli.mic.conf](asound.cannoli.mic.conf) or [asound.churro.mic.conf](asound.churro.mic.conf) as `/etc/asound.conf` (done automatically by `scripts/build-alpine-rootfs.sh` when `out/mic/` is present). Both configs use ALSA `asym` to pair `pcm.echo_dsp_plug` (playback) with `pcm.echo_mic_clean_plug` (capture) as `pcm.!default`.
+
+Multiple root ALSA clients can record simultaneously alongside `echod`:
+
+```sh
+# Clean 16 kHz mono echo-canceled voice (default capture PCM)
+arecord -D default -f S16_LE -r 16000 -c 1 -d 5 /tmp/clean.wav
+
+# Native 5-channel raw stream (3 mics + 2 hardware DL2 AEC reference channels)
+# Use -r 96000 on cannoli or -r 48000 on churro:
+arecord -D echo_mic_raw -f S32_LE -r 48000 -c 5 -d 5 /tmp/raw.wav
+```
+
+---
+
+## Runtime ABI & Privacy Model (`/run/echo-mic/`)
+
+All runtime artifacts live under `/run/echo-mic/` (override with `--run-dir <dir>` for testing):
+
+| File | Mode | Purpose |
+|---|---|---|
+| `lock` | `0644` | Exclusive `flock(LOCK_EX)` held by the live `echo-micd` instance. |
+| `state` | `0644` | 128-byte lock-free seqlock telemetry & config snapshot (`echo_mic_state_t` in [echo_mic_abi.h](echo_mic_abi.h)). |
+| `raw.ring` | `0600` | Versioned SPMC block ring (`32 × 20 ms`, `5 ch` `S32_LE`). Read-only FDs are handed out via `SCM_RIGHTS` over `ctl.sock`. |
+| `clean.ring` | `0600` | Versioned SPMC block ring (`128 × 20 ms`, `1 ch` `16 kHz` `S16_LE` + per-block `WAKE`/`DOA`/gain metadata). |
+| `ctl.sock` | `0600` | `AF_UNIX` `SOCK_STREAM` for ring subscriptions, push events (`EVT_WAKE`, `EVT_DOA`, `EVT_STATE`), controls, and `.tflite` model uploads. Peer UID is checked via `SO_PEERCRED` (root only unless started with `--allow-unprivileged-ctl`). |
+
+### Privacy Invariants
+
+- **Boot mute gate (`--start-muted`):** At boot, `echo-micd` starts soft-muted until the voice daemon attaches and explicitly syncs the persisted mute state.
+- **Torn-read safe SPMC rings:** Every slot uses `seq_begin = 2*block_id + 1` (written before payload) and `seq_end = 2*block_id + 2` (written after payload) with release/acquire fences.
+- **Persistent mute vs temporary hush:** Hardware mute (`SW_MUTE_DEVICE`) and persistent soft mute scrub ring history (`seq_begin = UINT64_MAX`, zeroed payload) and cut TI codec `ASI_EN` where supported. Temporary software hush (`hush 1`) zeroes published audio without toggling hardware codec switches or scrubbing rings.
+- **Pause daemon auto-respawn:** Touch `/run/echo-mic/hold` and send `SIGTERM` to `echo-micd` (remove `/run/echo-mic/hold` to resume).
+
+---
+
+## CLI Control (`echo-mic-ctl`)
+
+```sh
+echo-mic-ctl status                                      # lock-free snapshot of /run/echo-mic/state
+echo-mic-ctl watch                                       # stream JSONL wake/DOA/state events
+echo-mic-ctl mute <0|1>                                  # toggle persistent soft mute
+echo-mic-ctl hush <0|1>                                  # toggle temporary software hush
+echo-mic-ctl wake <0|1>                                  # enable/disable wake word detection
+echo-mic-ctl aec-adapt <0|1>                             # enable/freeze AEC filter adaptation
+echo-mic-ctl leveling <0|1>                              # enable/disable speech-gated output leveler
+echo-mic-ctl gain <0..59>                                # set hardware ADC gain in dB
+echo-mic-ctl threshold <0.0..1.0>                        # set live wake threshold (0 = model default)
+echo-mic-ctl force-lock                                  # trigger one-shot directional beamformer lock
+echo-mic-ctl load <model.tflite> [--window N] [--threshold F]  # hot-load microWakeWord v2 model
+echo-mic-ctl unload                                      # unload wake word model
+```
+
+---
+
+## Building & Testing
+
+### Host Tests (macOS / Linux, ASan + UBSan)
+
+```sh
+# Ring ABI/torn-read/stress tests, Kaiser decimator & FlushLock AEC ERLE tests,
+# and full daemon + CLI + SCM_RIGHTS E2E integration test:
+make -C mic test
+
+# Optional: include rapid consecutive real microWakeWord .tflite hot-load E2E check:
+ECHO_WAKE_MODEL=/path/to/alexa.tflite make -C mic test
+```
+
+### Cross-Compile for `aarch64-linux-musl` (`Cortex-A55`)
+
+```sh
+podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/build-mic.sh
+```
+
+Outputs stripped binaries to `out/mic/`:
+- `echo-micd` (`~305 KB`, links only `libasound.so.2` and `libc.musl-aarch64.so.1`)
+- `echo-mic-ctl` (`~51 KB`, `-static` musl)
+- `libasound_module_pcm_echo_mic.so` (`~11 KB`, verified `_snd_pcm_echo_mic_open` and `__snd_pcm_echo_mic_open_dlsym_pcm_001` exports)
+- `asound.cannoli.mic.conf` and `asound.churro.mic.conf`
+
+### Live Performance (Echo Pop `churro`, Dual `ES7243L`, Pinned 1300 MHz)
+
+- **CPU (`100%` = 1 Cortex-A55 core):** `echo-micd` `47%` (quiet room with 1-MWW idle gate: capture `1%`, proc/AEC/WPE `23%`, background WPD `17%`, wake `4%`, ctl `0%`), RSS `~15.8 MB`, `0` xruns.
+- **Voice-band ERLE (`300–3400 Hz`, volume `0.45` playback):** `34.4 dB` on podcast (`-0.9 dB` vs quiet floor), `38.6 dB` on music (`-1.9 dB` vs quiet floor).

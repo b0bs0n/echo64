@@ -1,0 +1,382 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * echo_mic_abi.h — Shared binary ABI for the echo64 unified mic capture stack.
+ *
+ * All runtime files live under /run/echo-mic/ (overridable via ECHO_MIC_RUN_DIR
+ * or --run-dir for testing):
+ *   - /run/echo-mic/lock       exclusive flock(LOCK_EX) held by live echo-micd
+ *   - /run/echo-mic/state      128-byte read-only (0644) seqlock telemetry & config snapshot
+ *   - /run/echo-mic/raw.ring   versioned SPMC block ring (native 96/48 kHz 5-ch S32_LE)
+ *   - /run/echo-mic/clean.ring versioned SPMC block ring (16 kHz mono S16_LE + WAKE/DOA)
+ *   - /run/echo-mic/ctl.sock   AF_UNIX SOCK_STREAM for subscriptions, events, and mutations
+ *
+ * Little-endian wire convention throughout (AArch64 / x86_64).
+ */
+#ifndef ECHO_MIC_ABI_H
+#define ECHO_MIC_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#define ECHO_MIC_RUN_DIR_DEFAULT "/run/echo-mic"
+#define ECHO_MIC_LOCK_NAME       "lock"
+#define ECHO_MIC_STATE_NAME      "state"
+#define ECHO_MIC_RAW_RING_NAME   "raw.ring"
+#define ECHO_MIC_CLEAN_RING_NAME "clean.ring"
+#define ECHO_MIC_SOCK_NAME       "ctl.sock"
+
+#define ECHO_MIC_ABI_VERSION 1u
+
+#define ECHO_MIC_STATE_MAGIC 0x54534D45u /* "EMST" in LE bytes */
+#define ECHO_MIC_RING_MAGIC  0x47524D45u /* "EMRG" in LE bytes */
+#define ECHO_MIC_MSG_MAGIC   0x47534D45u /* "EMSG" in LE bytes */
+
+/* Board identifiers */
+#define ECHO_MIC_BOARD_UNKNOWN 0u
+#define ECHO_MIC_BOARD_CANNOLI 1u
+#define ECHO_MIC_BOARD_CHURRO  2u
+
+/* Ring kinds */
+#define ECHO_MIC_RING_RAW   1u
+#define ECHO_MIC_RING_CLEAN 2u
+
+/* Sample formats */
+#define ECHO_MIC_FMT_S16_LE 1u
+#define ECHO_MIC_FMT_S32_LE 3u
+
+/* Fixed geometry constants */
+#define ECHO_MIC_RAW_CHANNELS   5u    /* ch0..2 canonical mics + ch3..4 hw AEC ref */
+#define ECHO_MIC_RAW_MICS       3u
+#define ECHO_MIC_RAW_REFS       2u
+#define ECHO_MIC_CLEAN_CHANNELS 1u
+#define ECHO_MIC_CLEAN_RATE     16000u
+#define ECHO_MIC_CLEAN_BLOCK    320u  /* 20 ms @ 16 kHz */
+#define ECHO_MIC_RAW_SLOTS      32u   /* 640 ms @ 20 ms/slot (power of 2) */
+#define ECHO_MIC_CLEAN_SLOTS    128u  /* 2.56 s @ 20 ms/slot (power of 2) */
+#define ECHO_MIC_MAX_MODEL_SIZE (512u * 1024u)
+
+/* State bitmask (echo_mic_state_t.flags) */
+#define ECHO_MIC_ST_RUNNING      (1u << 0)
+#define ECHO_MIC_ST_HW_MUTED     (1u << 1)
+#define ECHO_MIC_ST_SOFT_MUTED   (1u << 2)
+#define ECHO_MIC_ST_HUSHED       (1u << 3)
+#define ECHO_MIC_ST_LOCKED       (1u << 4)
+#define ECHO_MIC_ST_CANCELING    (1u << 5)
+#define ECHO_MIC_ST_HAS_DOA      (1u << 6)
+#define ECHO_MIC_ST_MODEL_LOADED (1u << 8)
+#define ECHO_MIC_ST_MODEL_ERR    (1u << 9)
+#define ECHO_MIC_ST_REF_VALID    (1u << 10)
+#define ECHO_MIC_ST_ENABLE_WAKE  (1u << 11)
+#define ECHO_MIC_ST_AEC_ADAPT    (1u << 12)
+#define ECHO_MIC_ST_LEVELING     (1u << 13)
+
+/* Raw slot flags (echo_mic_slot_hdr_t.flags on raw.ring) */
+#define ECHO_MIC_RAW_CUT       (1u << 0) /* privacy muted/hushed on this block */
+#define ECHO_MIC_RAW_DISCONT   (1u << 1) /* discontinuity/XRUN preceded this block */
+#define ECHO_MIC_RAW_REF_VALID (1u << 2) /* hardware AEC ref channels active */
+
+/* Clean slot flags (echo_mic_slot_hdr_t.flags on clean.ring & wake events) */
+#define ECHO_MIC_CLN_CUT         (1u << 0)
+#define ECHO_MIC_CLN_DISCONT     (1u << 1)
+#define ECHO_MIC_CLN_FIRED       (1u << 3) /* wake word triggered on this exchange */
+#define ECHO_MIC_CLN_LOCKED      (1u << 4) /* directional beamformer currently locked */
+#define ECHO_MIC_CLN_LOCKED_BEAM (1u << 5) /* wake won on the locked beam */
+#define ECHO_MIC_CLN_CANCELING   (1u << 6) /* echo canceler actively canceling playback */
+#define ECHO_MIC_CLN_FLUSH       (1u << 7) /* zero-tail flush wake trigger */
+#define ECHO_MIC_CLN_HAS_DOA     (1u << 8) /* doa_deg is valid */
+#define ECHO_MIC_CLN_MODEL_ERR   (1u << 9) /* active wake model rejected by processor */
+
+/*
+ * 128-byte read-only state snapshot written exclusively by echo-micd.
+ * Every 64-bit field is 8-byte aligned; no hidden padding.
+ */
+typedef struct {
+	uint32_t magic;           /* offset   0: ECHO_MIC_STATE_MAGIC */
+	uint32_t version;         /* offset   4: ECHO_MIC_ABI_VERSION */
+	uint32_t seq;             /* offset   8: seqlock (even = stable) */
+	uint32_t flags;           /* offset  12: ECHO_MIC_ST_* */
+	uint64_t daemon_gen;      /* offset  16: monotonic daemon instance id */
+	uint64_t heartbeat_ns;    /* offset  24: CLOCK_MONOTONIC ns */
+	int32_t  mic_gain_db;     /* offset  32: active hardware mic gain (0..59 dB) */
+	float    wake_threshold;  /* offset  36: active wake threshold (0 = default) */
+	uint32_t model_gen;       /* offset  40: latest uploaded model generation */
+	uint32_t model_err_gen;   /* offset  44: last rejected model generation */
+	float    doa_deg;         /* offset  48: live heading [0, 360) */
+	float    gain_db;         /* offset  52: latest applied leveler gain (dB) */
+	float    peak_score;      /* offset  56: latest live peak wake score */
+	uint32_t wake_seq;        /* offset  60: monotonic wake count */
+	uint64_t last_wake_frame; /* offset  64: clean.ring frame_end of reporting block */
+	float    last_wake_score; /* offset  72: score of last wake */
+	float    last_wake_doa;   /* offset  76: heading of last wake */
+	uint32_t last_wake_flags; /* offset  80: ECHO_MIC_CLN_* flags of last wake */
+	uint32_t xruns;           /* offset  84: capture xrun count */
+	uint32_t board_id;        /* offset  88: ECHO_MIC_BOARD_* */
+	uint32_t raw_rate;        /* offset  92: native raw sample rate (96000 or 48000) */
+	uint32_t raw_channels;    /* offset  96: 5 */
+	uint32_t clean_rate;      /* offset 100: 16000 */
+	uint32_t sliding_window;  /* offset 104: wake model sliding window (0 = default) */
+	uint32_t reserved[5];     /* offset 108..127: zeroed */
+} echo_mic_state_t;
+
+_Static_assert(sizeof(echo_mic_state_t) == 128, "echo_mic_state_t must be 128 bytes");
+_Static_assert(offsetof(echo_mic_state_t, seq) == 8, "seq offset");
+_Static_assert(offsetof(echo_mic_state_t, daemon_gen) == 16, "daemon_gen offset");
+_Static_assert(offsetof(echo_mic_state_t, heartbeat_ns) == 24, "heartbeat_ns offset");
+_Static_assert(offsetof(echo_mic_state_t, mic_gain_db) == 32, "mic_gain_db offset");
+_Static_assert(offsetof(echo_mic_state_t, doa_deg) == 48, "doa_deg offset");
+_Static_assert(offsetof(echo_mic_state_t, last_wake_frame) == 64, "last_wake_frame offset");
+_Static_assert(offsetof(echo_mic_state_t, xruns) == 84, "xruns offset");
+_Static_assert(offsetof(echo_mic_state_t, reserved) == 108, "reserved offset");
+
+/*
+ * 128-byte ring buffer header (two 64-byte cache lines).
+ * Followed immediately by slot_count slots of size slot_stride bytes.
+ */
+typedef struct {
+	/* Cache line 0: immutable while daemon_gen is active */
+	uint32_t magic;        /* offset  0: ECHO_MIC_RING_MAGIC */
+	uint32_t version;      /* offset  4: ECHO_MIC_ABI_VERSION */
+	uint32_t kind;         /* offset  8: ECHO_MIC_RING_RAW / CLEAN */
+	uint32_t format;       /* offset 12: ECHO_MIC_FMT_S16_LE / S32_LE */
+	uint32_t rate;         /* offset 16: sample rate in Hz */
+	uint32_t channels;     /* offset 20: channel count */
+	uint32_t frame_bytes;  /* offset 24: bytes per interleaved frame */
+	uint32_t block_frames; /* offset 28: frames per slot (20 ms) */
+	uint32_t slot_count;   /* offset 32: power of 2 */
+	uint32_t slot_stride;  /* offset 36: 64-byte aligned total slot bytes */
+	uint64_t daemon_gen;   /* offset 40: matches echo_mic_state_t.daemon_gen */
+	uint32_t reserved0[4]; /* offset 48..63 */
+	/* Cache line 1: hot producer cursor */
+	uint64_t latest_block; /* offset 64: total committed blocks (0 = empty) */
+	uint64_t reserved1[7]; /* offset 72..127 */
+} echo_mic_ring_hdr_t;
+
+_Static_assert(sizeof(echo_mic_ring_hdr_t) == 128, "echo_mic_ring_hdr_t must be 128 bytes");
+_Static_assert(offsetof(echo_mic_ring_hdr_t, daemon_gen) == 40, "daemon_gen offset");
+_Static_assert(offsetof(echo_mic_ring_hdr_t, latest_block) == 64, "latest_block offset");
+
+/*
+ * 64-byte versioned block slot header (followed immediately by block_frames * frame_bytes PCM).
+ *
+ * Torn-read safety invariant:
+ *   Writer:
+ *     1. atomic_store_release(&slot->seq_begin, block_id * 2 + 1)
+ *     2. write header fields & PCM payload
+ *     3. atomic_store_release(&slot->seq_end,   block_id * 2 + 2)
+ *     4. atomic_store_release(&hdr->latest_block, block_id + 1)
+ *   Reader (for target block_id):
+ *     1. s_end = atomic_load_acquire(&slot->seq_end); require s_end == block_id * 2 + 2
+ *     2. copy header fields & PCM payload
+ *     3. atomic_thread_fence(ACQUIRE)
+ *     4. s_beg = atomic_load_acquire(&slot->seq_begin); require s_beg == block_id * 2 + 1
+ */
+typedef struct {
+	uint64_t seq_begin;   /* offset  0: 2*block_id + 1 written BEFORE payload */
+	uint64_t seq_end;     /* offset  8: 2*block_id + 2 written AFTER payload */
+	uint64_t block_id;    /* offset 16: monotonic block index (0, 1, 2, ...) */
+	uint64_t frame_start; /* offset 24: block_id * block_frames */
+	uint32_t frames;      /* offset 32: frames in payload (== block_frames) */
+	uint32_t flags;       /* offset 36: ECHO_MIC_RAW_* or ECHO_MIC_CLN_* */
+	uint32_t wake_seq;    /* offset 40: clean ring wake counter */
+	uint32_t model_gen;   /* offset 44: clean ring model generation */
+	float    score;       /* offset 48: clean ring wake score */
+	float    doa_deg;     /* offset 52: clean ring heading [0, 360) */
+	float    gain_db;     /* offset 56: clean ring applied leveler gain dB */
+	uint32_t reserved;    /* offset 60: zeroed */
+} echo_mic_slot_hdr_t;
+
+_Static_assert(sizeof(echo_mic_slot_hdr_t) == 64, "echo_mic_slot_hdr_t must be 64 bytes");
+_Static_assert(offsetof(echo_mic_slot_hdr_t, seq_begin) == 0, "seq_begin offset");
+_Static_assert(offsetof(echo_mic_slot_hdr_t, seq_end) == 8, "seq_end offset");
+_Static_assert(offsetof(echo_mic_slot_hdr_t, block_id) == 16, "block_id offset");
+_Static_assert(offsetof(echo_mic_slot_hdr_t, frame_start) == 24, "frame_start offset");
+_Static_assert(offsetof(echo_mic_slot_hdr_t, flags) == 36, "flags offset");
+_Static_assert(offsetof(echo_mic_slot_hdr_t, score) == 48, "score offset");
+
+/* Control & event socket framing (AF_UNIX SOCK_STREAM) */
+enum {
+	ECHO_MIC_MSG_REPLY       = 1,
+	ECHO_MIC_MSG_SUB_RING    = 2,  /* payload: echo_mic_sub_ring_req_t; reply sends 2 fds (notify_fd, ring_fd) */
+	ECHO_MIC_MSG_SUB_EVENTS  = 3,  /* payload: empty; daemon pushes EVT_* frames */
+	ECHO_MIC_MSG_SET_CTL     = 4,  /* payload: echo_mic_set_ctl_req_t (root only) */
+	ECHO_MIC_MSG_FORCE_LOCK  = 5,  /* payload: empty (root only) */
+	ECHO_MIC_MSG_LOAD_MODEL  = 6,  /* payload: echo_mic_load_model_hdr_t + raw .tflite (root only) */
+	ECHO_MIC_MSG_UNLOAD_MODEL= 7,  /* payload: empty (root only) */
+	ECHO_MIC_MSG_EVT_WAKE    = 16, /* payload: echo_mic_evt_wake_t */
+	ECHO_MIC_MSG_EVT_DOA     = 17, /* payload: echo_mic_evt_doa_t */
+	ECHO_MIC_MSG_EVT_STATE   = 18, /* payload: echo_mic_evt_state_t */
+};
+
+/* Reply status codes */
+enum {
+	ECHO_MIC_OK          = 0,
+	ECHO_MIC_ERR_INVAL   = 1,
+	ECHO_MIC_ERR_PERM    = 2,
+	ECHO_MIC_ERR_BUSY    = 3,
+	ECHO_MIC_ERR_TOOBIG  = 4,
+	ECHO_MIC_ERR_NOENT   = 5,
+	ECHO_MIC_ERR_IO      = 6,
+};
+
+/* Mask bits for ECHO_MIC_MSG_SET_CTL */
+#define ECHO_MIC_SET_SOFT_MUTE   (1u << 0)
+#define ECHO_MIC_SET_HUSH        (1u << 1)
+#define ECHO_MIC_SET_ENABLE_WAKE (1u << 2)
+#define ECHO_MIC_SET_AEC_ADAPT   (1u << 3)
+#define ECHO_MIC_SET_LEVELING    (1u << 4)
+#define ECHO_MIC_SET_GAIN_DB     (1u << 6)
+#define ECHO_MIC_SET_THRESHOLD   (1u << 7)
+
+typedef struct {
+	uint32_t magic;       /* ECHO_MIC_MSG_MAGIC */
+	uint16_t type;        /* ECHO_MIC_MSG_* */
+	uint16_t flags;       /* message-specific flags */
+	uint32_t payload_len; /* bytes following this header */
+	uint32_t seq;         /* request sequence echoed in reply */
+} echo_mic_msg_hdr_t;
+
+_Static_assert(sizeof(echo_mic_msg_hdr_t) == 16, "echo_mic_msg_hdr_t must be 16 bytes");
+
+typedef struct {
+	uint32_t status;      /* ECHO_MIC_OK / ERR_* */
+	uint32_t model_gen;   /* current model_gen (for LOAD/UNLOAD) */
+	uint64_t daemon_gen;  /* current daemon_gen (for SUB_RING) */
+} echo_mic_reply_t;
+
+_Static_assert(sizeof(echo_mic_reply_t) == 16, "echo_mic_reply_t must be 16 bytes");
+
+typedef struct {
+	uint32_t ring_kind;   /* ECHO_MIC_RING_RAW or ECHO_MIC_RING_CLEAN */
+	uint32_t reserved;
+} echo_mic_sub_ring_req_t;
+
+_Static_assert(sizeof(echo_mic_sub_ring_req_t) == 8, "echo_mic_sub_ring_req_t must be 8 bytes");
+
+typedef struct {
+	uint32_t mask;        /* ECHO_MIC_SET_* bits selecting fields to apply */
+	uint32_t values;      /* boolean values for bits 0..5 */
+	int32_t  mic_gain_db; /* 0..59 dB when ECHO_MIC_SET_GAIN_DB set */
+	float    threshold;   /* [0.0, 1.0] when ECHO_MIC_SET_THRESHOLD set */
+} echo_mic_set_ctl_req_t;
+
+_Static_assert(sizeof(echo_mic_set_ctl_req_t) == 16, "echo_mic_set_ctl_req_t must be 16 bytes");
+
+typedef struct {
+	uint32_t sliding_window; /* 0 = keep default (8), 1..32 */
+	float    threshold;      /* 0 = keep current, else (0, 1] */
+	uint32_t model_bytes;    /* raw .tflite payload bytes following this header */
+	uint32_t reserved;
+} echo_mic_load_model_hdr_t;
+
+_Static_assert(sizeof(echo_mic_load_model_hdr_t) == 16, "echo_mic_load_model_hdr_t must be 16 bytes");
+
+typedef struct {
+	uint64_t daemon_gen;
+	uint64_t clean_frame; /* frame_end of reporting 20 ms clean block */
+	uint32_t wake_seq;
+	uint32_t flags;       /* ECHO_MIC_CLN_* */
+	float    score;
+	float    doa_deg;
+} echo_mic_evt_wake_t;
+
+_Static_assert(sizeof(echo_mic_evt_wake_t) == 32, "echo_mic_evt_wake_t must be 32 bytes");
+
+typedef struct {
+	uint64_t daemon_gen;
+	uint32_t flags;       /* ECHO_MIC_CLN_* */
+	float    doa_deg;
+	float    gain_db;
+	float    peak_score;
+	uint32_t reserved;
+} echo_mic_evt_doa_t;
+
+_Static_assert(sizeof(echo_mic_evt_doa_t) == 32, "echo_mic_evt_doa_t must be 32 bytes");
+
+typedef struct {
+	uint64_t daemon_gen;
+	uint32_t state_flags; /* ECHO_MIC_ST_* */
+	uint32_t model_gen;
+	uint32_t model_err_gen;
+	int32_t  mic_gain_db;
+	uint32_t xruns;
+	uint32_t reserved;
+} echo_mic_evt_state_t;
+
+_Static_assert(sizeof(echo_mic_evt_state_t) == 32, "echo_mic_evt_state_t must be 32 bytes");
+
+static inline float echo_mic_load_f32(const float *p)
+{
+	uint32_t bits = __atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED);
+	float v;
+	memcpy(&v, &bits, sizeof(v));
+	return v;
+}
+
+static inline void echo_mic_store_f32(float *p, float v)
+{
+	uint32_t bits;
+	memcpy(&bits, &v, sizeof(bits));
+	__atomic_store_n((uint32_t *)p, bits, __ATOMIC_RELAXED);
+}
+
+static inline uint32_t echo_mic_align64(uint32_t n)
+{
+	return (n + 63u) & ~63u;
+}
+
+static inline size_t echo_mic_ring_bytes(uint32_t block_frames, uint32_t frame_bytes, uint32_t slot_count)
+{
+	uint32_t stride = echo_mic_align64((uint32_t)sizeof(echo_mic_slot_hdr_t) + block_frames * frame_bytes);
+	return sizeof(echo_mic_ring_hdr_t) + (size_t)stride * (size_t)slot_count;
+}
+
+/* Lock-free bounded seqlock snapshot of /run/echo-mic/state. Returns 1 on valid snapshot, 0 otherwise. */
+static inline int echo_mic_state_snapshot(const echo_mic_state_t *shm, echo_mic_state_t *out)
+{
+	if (!shm || !out)
+		return 0;
+	for (int tries = 0; tries < 8; tries++) {
+		uint32_t s1 = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
+		if (s1 & 1u)
+			continue;
+		echo_mic_state_t tmp;
+		tmp.magic           = __atomic_load_n(&shm->magic, __ATOMIC_RELAXED);
+		tmp.version         = __atomic_load_n(&shm->version, __ATOMIC_RELAXED);
+		tmp.seq             = s1;
+		tmp.flags           = __atomic_load_n(&shm->flags, __ATOMIC_RELAXED);
+		tmp.daemon_gen      = __atomic_load_n(&shm->daemon_gen, __ATOMIC_RELAXED);
+		tmp.heartbeat_ns    = __atomic_load_n(&shm->heartbeat_ns, __ATOMIC_RELAXED);
+		tmp.mic_gain_db     = __atomic_load_n(&shm->mic_gain_db, __ATOMIC_RELAXED);
+		tmp.wake_threshold  = echo_mic_load_f32(&shm->wake_threshold);
+		tmp.model_gen       = __atomic_load_n(&shm->model_gen, __ATOMIC_RELAXED);
+		tmp.model_err_gen   = __atomic_load_n(&shm->model_err_gen, __ATOMIC_RELAXED);
+		tmp.doa_deg         = echo_mic_load_f32(&shm->doa_deg);
+		tmp.gain_db         = echo_mic_load_f32(&shm->gain_db);
+		tmp.peak_score      = echo_mic_load_f32(&shm->peak_score);
+		tmp.wake_seq        = __atomic_load_n(&shm->wake_seq, __ATOMIC_RELAXED);
+		tmp.last_wake_frame = __atomic_load_n(&shm->last_wake_frame, __ATOMIC_RELAXED);
+		tmp.last_wake_score = echo_mic_load_f32(&shm->last_wake_score);
+		tmp.last_wake_doa   = echo_mic_load_f32(&shm->last_wake_doa);
+		tmp.last_wake_flags = __atomic_load_n(&shm->last_wake_flags, __ATOMIC_RELAXED);
+		tmp.xruns           = __atomic_load_n(&shm->xruns, __ATOMIC_RELAXED);
+		tmp.board_id        = __atomic_load_n(&shm->board_id, __ATOMIC_RELAXED);
+		tmp.raw_rate        = __atomic_load_n(&shm->raw_rate, __ATOMIC_RELAXED);
+		tmp.raw_channels    = __atomic_load_n(&shm->raw_channels, __ATOMIC_RELAXED);
+		tmp.clean_rate      = __atomic_load_n(&shm->clean_rate, __ATOMIC_RELAXED);
+		tmp.sliding_window  = __atomic_load_n(&shm->sliding_window, __ATOMIC_RELAXED);
+		for (size_t i = 0; i < 5; i++)
+			tmp.reserved[i] = __atomic_load_n(&shm->reserved[i], __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		uint32_t s2 = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+		if (s1 == s2) {
+			if (tmp.magic != ECHO_MIC_STATE_MAGIC || tmp.version != ECHO_MIC_ABI_VERSION)
+				return 0;
+			*out = tmp;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+#endif /* ECHO_MIC_ABI_H */

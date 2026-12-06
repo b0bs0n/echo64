@@ -185,6 +185,21 @@ else
   echo "[alpine] WARNING: ${DSP_DIR}/${DSP_SO} not found (run scripts/build-dsp.sh ${TARGET_DEVICE} to bundle playback DSP)" >&2
 fi
 
+# Copy echo64 unified mic capture bundle if built via scripts/build-mic.sh
+MIC_DIR="${MIC_DIR:-/work/out/mic}"
+MIC_SO="libasound_module_pcm_echo_mic.so"
+MIC_CONF="asound.${TARGET_DEVICE}.mic.conf"
+if [ -f "${MIC_DIR}/${MIC_SO}" ] && [ -f "${MIC_DIR}/echo-micd" ]; then
+  mkdir -p "${OUT_DIR}/usr/lib/alsa-lib"
+  install -m 0755 "${MIC_DIR}/${MIC_SO}" "${OUT_DIR}/usr/lib/alsa-lib/${MIC_SO}"
+  install -m 0755 "${MIC_DIR}/echo-micd" "${OUT_DIR}/usr/local/bin/echo-micd"
+  install -m 0755 "${MIC_DIR}/echo-mic-ctl" "${OUT_DIR}/usr/local/bin/echo-mic-ctl"
+  # Only switch /etc/asound.conf to the combined asym playback+capture layout when playback DSP is also installed.
+  if [ -f "${OUT_DIR}/usr/lib/alsa-lib/${DSP_SO}" ] && [ -f "${MIC_DIR}/${MIC_CONF}" ]; then
+    install -m 0644 "${MIC_DIR}/${MIC_CONF}" "${OUT_DIR}/etc/asound.conf"
+  fi
+fi
+
 # Copy MT7663 Wi-Fi/BT firmware (auto-fetch & SHA-256 verify from upstream linux-firmware if not cached)
 LINUX_FW_BASE="${LINUX_FW_BASE:-https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mediatek}"
 mkdir -p "${MT7663_FW_DIR}"

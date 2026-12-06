@@ -88,6 +88,24 @@ podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 \
 
 Outputs `out/airplay2/techo5-shairport-sync` (`5.6.3`, AirPlay 2 + static minimal FFmpeg ALAC/AAC/swresample) and `out/airplay2/techo5-nqptp` (`1.2.9`, static, `-u streaming`).
 
+### 4.1.1 Cross-Compile Playback DSP (`dsp/`) and Unified Mic Stack (`mic/`)
+
+```bash
+# Playback ALSA extplug DSP + echo-dsp-ctl + echo-dsp-play
+podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 \
+  /work/scripts/build-dsp.sh all
+
+# Unified mic daemon (in-process NEON FlushLock v2) + echo-mic-ctl + ALSA ioplug
+podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 \
+  /work/scripts/build-mic.sh
+
+# Host ASan/UBSan verification
+make -C dsp test
+make -C mic test
+```
+
+When `out/mic/` is populated, `scripts/build-alpine-rootfs.sh` installs `echo-micd`, `echo-mic-ctl`, `libasound_module_pcm_echo_mic.so`, and the combined `asym` `/etc/asound.conf`, and `scripts/build-alpine-flash.sh` supervises `echo-micd --start-muted` ahead of `echod`.
+
 ### 4.2 Build Clean Secret-Free Rootfs, SquashFS, and `boot_a` FIT
 
 Stage optional 64-bit `echod` at `out/echod` (MT7663 firmware is fetched and SHA-256-verified from upstream `linux-firmware` automatically), then run:

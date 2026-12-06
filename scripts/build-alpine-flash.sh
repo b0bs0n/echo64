@@ -210,10 +210,34 @@ fi
   fi
 ) &
 
+# Supervise echo-micd (unified UL9 capture + in-process FlushLock v2 + raw/clean rings) when bundled
+# Touch /run/echo-mic/hold to pause auto-respawn during hardware debugging.
+if [ -x /usr/local/bin/echo-micd ]; then
+  mkdir -p /run/echo-mic
+  (
+    while true; do
+      while [ -e /run/echo-mic/hold ]; do sleep 2; done
+      MIC_ARGS=""
+      if [ -x /usr/local/bin/echod ]; then
+        MIC_ARGS="--start-muted"
+      fi
+      # shellcheck disable=SC2086
+      /usr/local/bin/echo-micd ${MIC_ARGS} >> /var/log/echo-micd.log 2>&1 || true
+      [ -e /run/echo-mic/hold ] || sleep 2
+    done
+  ) &
+fi
+
 # Supervise 64-bit echod when bundled in /usr/local/bin/echod
 # Touch /run/techo5/hold to pause auto-respawn during audio/hardware debugging.
 if [ -x /usr/local/bin/echod ]; then
   (
+    if [ -x /usr/local/bin/echo-micd ] && [ ! -e /run/echo-mic/hold ]; then
+      for _ in $(seq 1 30); do
+        [ -S /run/echo-mic/ctl.sock ] && break
+        usleep 100000
+      done
+    fi
     if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
       for _ in $(seq 1 30); do
         ip -4 addr show wlan0 2>/dev/null | grep -q 'inet ' && break
