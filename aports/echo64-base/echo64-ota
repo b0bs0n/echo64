@@ -219,13 +219,19 @@ parse_apk_sim_pkgs() {
 	sed -n 's/^([[:space:]]*[0-9]*\/[0-9]*) Installing \([^ ]*\) (\([^)]*\))$/\1-\2/p' | sort
 }
 
-copy_apk_config() {
-	dest="$1"
-	mkdir -p "$dest/etc/apk"
-	cp -a /etc/apk/keys "$dest/etc/apk/"
-	cp -a /etc/apk/repositories "$dest/etc/apk/"
+# Stage build-time apk keys and merged repositories outside the target rootfs so
+# alpine-keys and echo64-keys cleanly own /etc/apk/keys/* and repositories.d/echo64.list
+# without triggering .apk-new conflicts during mirror/key migrations.
+prepare_apk_cfg() {
+	cfg="$1"
+	mkdir -p "$cfg/keys"
+	cp -a /etc/apk/keys/* "$cfg/keys/"
+	: > "$cfg/repositories"
+	[ -r /etc/apk/repositories ] && cat /etc/apk/repositories >> "$cfg/repositories"
 	if [ -d /etc/apk/repositories.d ]; then
-		cp -a /etc/apk/repositories.d "$dest/etc/apk/"
+		for rf in /etc/apk/repositories.d/*.list; do
+			[ -r "$rf" ] && cat "$rf" >> "$cfg/repositories"
+		done
 	fi
 }
 
@@ -335,13 +341,18 @@ rebuild_slot() {
 	echo "[ota] Mounting RAM staging tmpfs capped at ${tmpfs_cap_mib} MiB (MemAvailable=${avail_mib} MiB)..."
 	mount -t tmpfs -o "size=${tmpfs_cap_mib}M,mode=0755" tmpfs "$work"
 
-	copy_apk_config "$work/root"
+	prepare_apk_cfg "$work/apk-cfg"
+	mkdir -p "$work/root/etc/apk"
+	cp -a /etc/apk/repositories "$work/root/etc/apk/repositories"
 	# apk-tools v3 requires initializing the empty DB before --simulate
 	apk --root "$work/root" --initdb --no-network add >/dev/null
 
 	echo "[ota] Simulating apk dependency resolution..."
 	# shellcheck disable=SC2086
-	sim_out="$(apk --root "$work/root" --no-cache --simulate add -- $desired 2>&1)" || {
+	sim_out="$(apk --root "$work/root" --no-cache \
+		--keys-dir "$work/apk-cfg/keys" \
+		--repositories-file "$work/apk-cfg/repositories" \
+		--simulate add -- $desired 2>&1)" || {
 		echo "$sim_out" >&2
 		echo "ERROR: apk simulation failed" >&2
 		exit 1
@@ -355,11 +366,17 @@ rebuild_slot() {
 	staged_boot_sha=""
 	boot_is_newer=0
 	if [ "$with_boot" = "1" ]; then
-		copy_apk_config "$work/boot"
+		mkdir -p "$work/boot"
 		apk --root "$work/boot" --initdb --no-network add >/dev/null
-		if apk --root "$work/boot" --no-cache --simulate add -- "$boot_pkg" >/dev/null 2>&1; then
+		if apk --root "$work/boot" --no-cache \
+			--keys-dir "$work/apk-cfg/keys" \
+			--repositories-file "$work/apk-cfg/repositories" \
+			--simulate add -- "$boot_pkg" >/dev/null 2>&1; then
 			echo "[ota] Staging signed ${boot_pkg} for boot comparison..."
-			apk --root "$work/boot" --no-cache add -- "$boot_pkg" >/dev/null
+			apk --root "$work/boot" --no-cache \
+				--keys-dir "$work/apk-cfg/keys" \
+				--repositories-file "$work/apk-cfg/repositories" \
+				add -- "$boot_pkg" >/dev/null
 			staged_boot_img="$work/boot/usr/share/echo64/boot.itb"
 			[ -f "$staged_boot_img" ] || { echo "ERROR: ${boot_pkg} did not contain /usr/share/echo64/boot.itb" >&2; exit 1; }
 			read_fdt_totalsize "$staged_boot_img" >/dev/null || { echo "ERROR: ${staged_boot_img} is not a valid FIT image" >&2; exit 1; }
@@ -397,9 +414,15 @@ rebuild_slot() {
 	mount --bind /proc "$work/root/proc"
 	# Bootstrap alpine-baselayout + busybox first so /etc/passwd and /etc/group exist
 	# before upstream pre-install hooks (e.g. dbus creating 'messagebus') run.
-	apk --root "$work/root" --no-cache add -- alpine-baselayout busybox >/dev/null
+	apk --root "$work/root" --no-cache \
+		--keys-dir "$work/apk-cfg/keys" \
+		--repositories-file "$work/apk-cfg/repositories" \
+		add -- alpine-baselayout busybox >/dev/null
 	# shellcheck disable=SC2086
-	apk --root "$work/root" --no-cache add -- $desired
+	apk --root "$work/root" --no-cache \
+		--keys-dir "$work/apk-cfg/keys" \
+		--repositories-file "$work/apk-cfg/repositories" \
+		add -- $desired
 	umount "$work/root/dev"
 	umount "$work/root/proc"
 
