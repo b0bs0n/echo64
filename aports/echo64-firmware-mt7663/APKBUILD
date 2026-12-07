@@ -1,0 +1,30 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=echo64-firmware-mt7663
+pkgver=20250917
+pkgrel=0
+pkgdesc="MT7663S Wi-Fi and Bluetooth firmware from upstream linux-firmware for echo64"
+url="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git"
+arch="noarch"
+license="LicenseRef-MediaTek-Firmware"
+options="!check !strip !tracedeps"
+
+_fw_tag="20250917"
+_fw_base="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mediatek"
+_sha256_pr2h="534f2152f9b0f48dfcec9c1727b0bab9a3727a655d76d5ec818cc39a55602336"
+_sha256_n9="d8b8488f37f65e41ded9a911950afb000d236b36e5aa94ad9650ad0c3a86fd45"
+
+source="
+	mt7663pr2h-${_fw_tag}.bin::${_fw_base}/mt7663pr2h.bin?h=${_fw_tag}
+	mt7663_n9_v3-${_fw_tag}.bin::${_fw_base}/mt7663_n9_v3.bin?h=${_fw_tag}
+"
+
+package() {
+	printf '%s  %s\n' "$_sha256_pr2h" "$srcdir/mt7663pr2h-${_fw_tag}.bin" | sha256sum -c -
+	printf '%s  %s\n' "$_sha256_n9" "$srcdir/mt7663_n9_v3-${_fw_tag}.bin" | sha256sum -c -
+
+	# Linux kernel firmware_loader searches /lib/firmware (Alpine 3.25 is not usr-merged)
+	install -Dm644 "$srcdir/mt7663pr2h-${_fw_tag}.bin" \
+		"$pkgdir/lib/firmware/mediatek/mt7663pr2h.bin"
+	install -Dm644 "$srcdir/mt7663_n9_v3-${_fw_tag}.bin" \
+		"$pkgdir/lib/firmware/mediatek/mt7663_n9_v3.bin"
+}

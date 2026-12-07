@@ -1,0 +1,61 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=echo64-dsp
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="ARMv8 NEON ALSA extplug playback DSP tools and plugins for echo64"
+url="https://github.com/b0bs0n/echo64"
+arch="aarch64"
+license="GPL-2.0-only"
+depends="alsa-plugins"
+makedepends="gcc musl-dev alsa-lib-dev binutils make"
+subpackages="$pkgname-cannoli $pkgname-churro"
+
+_src_root() {
+	printf '%s\n' "${ECHO64_SRC:-$startdir/../..}"
+}
+
+prepare() {
+	mkdir -p "$builddir"
+	cp -a "$(_src_root)/dsp"/. "$builddir/"
+}
+
+build() {
+	make -C "$builddir" release
+}
+
+check() {
+	cd "$builddir"
+	local board
+	for board in cannoli churro; do
+		local so="libasound_module_pcm_${board}_dsp.so"
+		nm -D --defined-only "$so" | grep -q "_snd_pcm_${board}_dsp_open"
+		nm -D --defined-only "$so" | grep -q "__snd_pcm_${board}_dsp_open_dlsym_pcm_001"
+		if nm -D --undefined-only "$so" | grep -q "snd_dlsym_start"; then
+			error "$so references snd_dlsym_start (missing -DPIC)"
+			return 1
+		fi
+	done
+	make -C "$builddir" SAN="" CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2" test
+}
+
+package() {
+	cd "$builddir"
+	install -Dm755 echo-dsp-ctl "$pkgdir/usr/bin/echo-dsp-ctl"
+	install -Dm755 echo-dsp-play "$pkgdir/usr/bin/echo-dsp-play"
+}
+
+cannoli() {
+	pkgdesc="Echo Dot 5th Gen (cannoli) 96 kHz NEON playback DSP plugin"
+	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-churro"
+
+	install -Dm755 "$builddir/libasound_module_pcm_cannoli_dsp.so" \
+		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_cannoli_dsp.so"
+}
+
+churro() {
+	pkgdesc="Echo Pop 1st Gen (churro) 48 kHz NEON playback DSP plugin"
+	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-cannoli"
+
+	install -Dm755 "$builddir/libasound_module_pcm_churro_dsp.so" \
+		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_churro_dsp.so"
+}

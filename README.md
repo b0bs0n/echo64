@@ -1,6 +1,6 @@
 # echo64
 
-Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, and wireless A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, built for [TECHO5](https://github.com/HuskerMinion/techo5).
+Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, **unified resident mic capture + in-process NEON FlushLock v2 DSP**, and wireless A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, built for [TECHO5](https://github.com/HuskerMinion/techo5).
 
 > **Legal & flash safety:** No proprietary blobs (stock bootloaders, vendor audio tuning tables) are shipped here; MT7663 Wi-Fi/BT firmware (`mt7663pr2h.bin`, `mt7663_n9_v3.bin`) is fetched at build time from upstream `linux-firmware`, and the `dsp/` playback plugins use clean-room parametric RBJ filters only. In DTS, `mtd0..mtd6` are `read-only;` and `ubi0` (`mtd7`) stops at `0x1fe00000` before the factory SPI-NAND BBT.
 
@@ -22,6 +22,7 @@ Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** 
 | **Wi-Fi (MT7663S)** | Mainline `mt7663s` (1×1 WF1 chainmask, factory MAC from DT `idme`, `power_save off`) | Verified |
 | **Bluetooth (MT7663S)** | Mainline `btmtksdio`, BlueZ `bluetoothd -E` (factory BDADDR, class `0x000414`), `bluez-alsa` (`bluealsad`) | Verified |
 | **Playback DSP (`dsp/`)** | `malloc`-free ARMv8 NEON `float64x2_t` ALSA `extplug` per board (`cannoli_dsp` @ 96 kHz + `speexrate_medium`, `churro_dsp` @ 48 kHz), static `echo-dsp-ctl`, `echo-dsp-play`, lock-free `/run/echo-dsp/state` | Verified on both boards |
+| **Mic Capture & DSP (`mic/`)** | Resident `echo-micd` owning `UL9` (`hw:0,9`) + hardware `DL2` AEC loopback (`O30`/`O31`), in-process NEON FlushLock v2 (Kalman AEC + WPE + WPD + dynamic `microWakeWord` v2 + DOA), ALSA `ioplug` (`pcm.!default` clean 16 kHz + `pcm.echo_mic_raw` 5-ch native), static `echo-mic-ctl` | Verified on `churro` (`ES7243L`) |
 | **Speaker Amp (multi-SKU)** | Mainline `max98396`, `tas2764`, and `tas5805m` (`MONO_MINI`) via `cannoli-board-probe` (`of_changeset`) | `MAX98396` & `TAS5805M` verified |
 | **Mic ADC (multi-SKU)** | `ak5704`, `es7243l`, and mainline `tlv320adcx140` (`ADC5140`/`ADC5120`) + `UL9` hardware AEC loopback | `AK5704` & `ES7243L` verified |
 | **LEDs (multi-SKU)** | `leds-is31fl3246`, `leds-aw210xx`, and mainline `leds-lp50xx` (`LP5036`/`LP5018`, `vled` regulator hold) | `IS31FL3246` & `LP5018` verified |
@@ -38,6 +39,14 @@ Every Linux audio client (`echod` via `echo-dsp-play`, `shairport-sync`, `blueal
 - **Shared control ABI (`dsp/echo_dsp_ctl.h`):** 64-byte `mmap`'d seqlock state at `/run/echo-dsp/state` (`volume`, `bass_db`, `mid_db`, `treble_db`, `flags` [`BYPASS`/`MUTE`/`SPEECH_CUT`], `thermal_mode`, `ultrasound_hz`). Live inspection and A/B testing via `-static` musl `echo-dsp-ctl` (`echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`).
 - **`cannoli_dsp` (96 kHz native, `N = 768` / 8 ms, `~31 KB` `.so`, `1.5 MB` RSS / `3%` of 1 core live):** continuous 31-step C1 Hermite volume curve, 4-shelf `UserEQ` + `SpeechCut`, 2-shelf continuous `VolEQ` (20 ms smoothing), 10-section clean-room RBJ `DriverEQ`, 4-band stereo-linked `MBLimiter_LR` (`200/900/5000 Hz`, absolute thermal caps `0/-2/-3/-5 dB`), `DriverFBL_LR` (`-0.1 dBFS` + `USPDFBLThrottling`), mono downmix, and post-FBL `24–44 kHz` ultrasound presence tone. `asound.cannoli.conf` pairs it with Alpine's standalone `speexrate_medium` (`libasound_module_rate_speexrate.so`) for 44.1 / 48 kHz clients.
 - **`churro_dsp` (48 kHz native, `N = 384` / 8 ms, `~30 KB` `.so`):** continuous softplus-knee volume curve, `UserEQ` + `SpeechCut`, 4-band stereo-linked `MBCompressor` (`70/200/5000 Hz`), 4-section continuous `VolEQ` with sliding HPF (20 ms smoothing), 12-section clean-room RBJ `DriverEQ`, 4-band `MBLimiter_LR` (`70/165/4000 Hz`), `DriverFBL_LR` (`-1.0 dBFS` with absolute thermal caps `0/-3/-8/-15 dB`), `speexrate_medium` for 44.1 kHz clients, and mono PBTL `S32_LE` output.
+
+### Unified Mic Capture Architecture (`mic/`)
+
+The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously inside a 3-thread resident daemon (`echo-micd`) and exposes both raw and echo-canceled streams concurrently to `echod` and any root Linux ALSA client via `/etc/asound.conf` (`asym` combining playback `echo_dsp_plug` + capture `echo_mic_clean_plug`):
+
+- **Dual versioned SPMC rings (`/run/echo-mic/{raw,clean}.ring`, `0600`):** `raw.ring` carries native `96 kHz` (`cannoli`) or `48 kHz` (`churro`) 5-channel `S32_LE` (`3` canonical mics + `2` hardware `DL2` AEC loopback channels via `O30 I40`/`O31 I41`); `clean.ring` carries `16 kHz` mono `S16_LE` voice processed by in-process NEON **FlushLock v2** (240/120-tap polyphase Kaiser decimation, Kalman PBFDAF + Hammerstein NL-AEC, causal RLS-WPE, 4-tap WPD beamformer, quiet-room 1-MWW / noisy 8–9-MWW idle gate, speech-gated leveler, and dynamic `.tflite` hot-swap).
+- **Zero-copy `echod` bridge & ALSA `ioplug`:** `echod` stays pure Go (`CGO_ENABLED=0`), attaching over `/run/echo-mic/ctl.sock` (`SCM_RIGHTS` ring FDs + async control/model RPCs) without spawning an external-ASP subprocess. Standard Linux clients use `libasound_module_pcm_echo_mic.so` (`arecord -D default` for clean voice, `arecord -D echo_mic_raw` for 5-ch raw).
+- **Privacy & CLI:** `--start-muted` boot gate, `evdev` `SW_MUTE_DEVICE` latch with `SYN_DROPPED` resync, ring scrub on persistent mute, and `-static` `echo-mic-ctl` (`status`, `watch`, `mute`, `hush`, `gain`, `load`, `unload`). See [mic/README.md](mic/README.md) for the full ABI, mixer SKU table, and test commands.
 
 ### Known Gaps / Not Tested Yet
 
@@ -94,8 +103,12 @@ podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/buil
 # Playback DSP (libasound_module_pcm_<board>_dsp.so, static echo-dsp-ctl, echo-dsp-play, speexrate)
 podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/build-dsp.sh all
 
-# Run host ASan/UBSan DSP unit tests (NEON + scalar parity for both boards)
+# Unified mic capture & FlushLock v2 (echo-micd, static echo-mic-ctl, libasound_module_pcm_echo_mic.so)
+podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/build-mic.sh
+
+# Run host ASan/UBSan playback DSP and mic capture/FlushLock unit tests
 make -C dsp test
+make -C mic test
 
 # 64-bit echod (tags: 'dot,cannoli' for Dot 5, 'dot,cannoli,churro' for Echo Pop)
 REPO="$PWD"
@@ -157,16 +170,16 @@ ssh root@<ECHO_IP> '
 
 ## Running & Debugging
 
-- **Auto-start:** `/sbin/cannoli-init` brings up `dbus-daemon`, `bluetoothd -E`, `bluealsad`, `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, and supervises `/usr/local/bin/echod run`.
-- **Logs:** `/data/techo5-linux/echod.log` (rotated at 5 MB).
-- **Live DSP control:** `echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`, `echo-dsp-ctl volume 0.5`.
-- **Pause auto-respawn:** `touch /run/techo5/hold && killall -TERM echod` (remove `/run/techo5/hold` to resume).
+- **Auto-start:** `/sbin/cannoli-init` brings up `dbus-daemon`, `bluetoothd -E`, `bluealsad`, `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, and supervises `/usr/local/bin/echo-micd --start-muted` and `/usr/local/bin/echod run`.
+- **Logs:** `/data/techo5-linux/echod.log` (rotated at 5 MB) and `/var/log/echo-micd.log`.
+- **Live DSP control:** `echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`, `echo-dsp-ctl volume 0.5`; `echo-mic-ctl status`, `echo-mic-ctl watch`.
+- **Pause auto-respawn:** `touch /run/techo5/hold && killall -TERM echod` (and `/run/echo-mic/hold` for `echo-micd`).
 
 ---
 
 ## Layout & License
 
-- `Containerfile`, `configs/`, `dts/`, `dsp/`, `patches/mt8519-612/` (0001–0020 + drivers), `patches/airplay2/`, `scripts/`, `docs/DEV-WORKFLOW.md`.
+- `Containerfile`, `configs/`, `dts/`, `dsp/`, `mic/`, `patches/mt8519-612/` (0001–0020 + drivers), `patches/airplay2/`, `scripts/`, `docs/DEV-WORKFLOW.md`.
 - Licensed under **GPL-2.0-only** ([LICENSE](LICENSE)); third-party notices in [NOTICE](NOTICE) and [LICENSES/MIT](LICENSES/MIT).
 
 *Amazon, Echo, Echo Dot, Echo Pop, and Alexa are trademarks of Amazon.com, Inc. or its affiliates. MediaTek is a trademark of MediaTek Inc. Independent community project, not affiliated with or endorsed by Amazon or MediaTek.*

@@ -1,0 +1,23 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=echo64-debug
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="Optional interactive diagnostics and debugging tools for echo64"
+url="https://github.com/b0bs0n/echo64"
+arch="noarch"
+license="GPL-2.0-only"
+depends="
+	curl
+	fastfetch
+	file
+	htop
+	i2c-tools
+	less
+	nano
+	usbutils
+"
+options="!check !tracedeps"
+
+package() {
+	mkdir -p "$pkgdir"
+}

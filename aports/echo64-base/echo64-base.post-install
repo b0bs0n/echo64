@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+# Set root login shell to /bin/bash and lock password login (key-only SSH)
+if [ -f /etc/passwd ]; then
+	sed -i 's|^root:.*|root:x:0:0:root:/root:/bin/bash|' /etc/passwd
+fi
+if [ -f /etc/shadow ]; then
+	sed -i 's|^root::|root:*:|' /etc/shadow || true
+fi
+grep -qx '/bin/bash' /etc/shells 2>/dev/null || echo '/bin/bash' >> /etc/shells

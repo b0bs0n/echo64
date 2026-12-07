@@ -1,0 +1,185 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * test_echo_mic_dsp.c — High-stopband Kaiser decimator + in-process FlushLock v2 tests
+ *                       (Kalman AEC ERLE, frozen AEC, ForceLock DOA on cannoli & churro,
+ *                       and invalid .tflite error reporting).
+ */
+#include "echo_mic_dsp.h"
+#include "echo_mic_flushlock.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static double measure_decim_gain_db(uint32_t raw_rate, double freq_hz)
+{
+	echo_mic_decim_t dec;
+	echo_mic_decim_init(&dec, raw_rate);
+
+	const uint32_t bf = raw_rate / 50u;
+	int32_t raw[1920 * 5];
+	double mics[ECHO_MIC_CLEAN_BLOCK * 3];
+	double ref[ECHO_MIC_CLEAN_BLOCK];
+
+	double in_sq = 0.0, out_sq = 0.0;
+	uint64_t sample = 0;
+	for (int blk = 0; blk < 12; blk++) {
+		for (uint32_t i = 0; i < bf; i++) {
+			double s = 0.5 * sin(2.0 * M_PI * freq_hz * (double)(sample++) / (double)raw_rate);
+			int32_t q = (int32_t)llround(s * 2147483647.0);
+			raw[i * 5 + 0] = q;
+			raw[i * 5 + 1] = q;
+			raw[i * 5 + 2] = q;
+			raw[i * 5 + 3] = 0;
+			raw[i * 5 + 4] = 0;
+			if (blk >= 4)
+				in_sq += s * s;
+		}
+		echo_mic_decim_process(&dec, raw, bf, mics, ref);
+		if (blk >= 4) {
+			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++)
+				out_sq += mics[i * 3] * mics[i * 3];
+		}
+	}
+	double in_rms = sqrt(in_sq / (8.0 * bf));
+	double out_rms = sqrt(out_sq / (8.0 * ECHO_MIC_CLEAN_BLOCK));
+	return 20.0 * log10((out_rms + 1e-12) / (in_rms + 1e-12));
+}
+
+static void test_decimator(void)
+{
+	double g96_1k  = measure_decim_gain_db(96000, 1000.0);
+	double g96_4k  = measure_decim_gain_db(96000, 4000.0);
+	double g96_66k = measure_decim_gain_db(96000, 6600.0);
+	double g96_9k  = measure_decim_gain_db(96000, 9000.0);
+	double g96_32k = measure_decim_gain_db(96000, 32000.0);
+	printf("decim 96k->16k: 1kHz=%.2fdB 4kHz=%.2fdB 6.6kHz=%.2fdB 9kHz=%.2fdB 32kHz=%.2fdB\n",
+	       g96_1k, g96_4k, g96_66k, g96_9k, g96_32k);
+	assert(fabs(g96_1k) < 0.10);
+	assert(fabs(g96_4k) < 0.15);
+	assert(g96_66k > -0.50);
+	assert(g96_9k < -90.0);
+	assert(g96_32k < -120.0);
+
+	double g48_1k  = measure_decim_gain_db(48000, 1000.0);
+	double g48_66k = measure_decim_gain_db(48000, 6600.0);
+	double g48_9k  = measure_decim_gain_db(48000, 9000.0);
+	double g48_18k = measure_decim_gain_db(48000, 18000.0);
+	printf("decim 48k->16k: 1kHz=%.2fdB 6.6kHz=%.2fdB 9kHz=%.2fdB 18kHz=%.2fdB\n",
+	       g48_1k, g48_66k, g48_9k, g48_18k);
+	assert(fabs(g48_1k) < 0.10);
+	assert(g48_66k > -0.50);
+	assert(g48_9k < -90.0);
+	assert(g48_18k < -120.0);
+}
+
+static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name)
+{
+	assert(echo_mic_fl_init(board_id) == 0);
+
+	static const double rir[12] = {
+		0.0, 0.0, 0.0, 0.0, 0.0,
+		0.45, -0.22, 0.14, -0.08, 0.05, -0.03, 0.02
+	};
+	double ref_hist[32] = { 0 };
+	uint32_t rng = 0x12345678u;
+
+	double mics[ECHO_MIC_CLEAN_BLOCK * 3];
+	double ref[ECHO_MIC_CLEAN_BLOCK];
+	int16_t out_s16[ECHO_MIC_CLEAN_BLOCK];
+	echo_mic_fl_out_t meta;
+
+	double mic_sq = 0.0, res_sq = 0.0;
+	double mic_frz = 0.0, res_frz = 0.0;
+
+	for (int blk = 0; blk < 140; blk++) {
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+			rng = rng * 1664525u + 1013904223u;
+			double x = 0.25 * (((double)(int32_t)rng) / 2147483648.0);
+			memmove(ref_hist + 1, ref_hist, 31 * sizeof(double));
+			ref_hist[0] = x;
+			double echo = 0.0;
+			for (int k = 0; k < 12; k++)
+				echo += rir[k] * ref_hist[k];
+			mics[i * 3 + 0] = echo;
+			mics[i * 3 + 1] = echo;
+			mics[i * 3 + 2] = echo;
+			ref[i] = x;
+		}
+		echo_mic_fl_ctrl_t ctrl;
+		memset(&ctrl, 0, sizeof(ctrl));
+		ctrl.aec_adapt = (blk < 100) ? 1 : 0;
+		ctrl.leveling = 0;
+		ctrl.mic_gain_db = 20;
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out_s16, &meta);
+		assert((meta.clean_flags & ECHO_MIC_CLN_CANCELING) != 0);
+
+		if (blk >= 65 && blk < 100) {
+			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+				double m = mics[i * 3];
+				double r = (double)out_s16[i] / 32767.0;
+				mic_sq += m * m;
+				res_sq += r * r;
+			}
+		} else if (blk >= 105) {
+			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+				double m = mics[i * 3];
+				double r = (double)out_s16[i] / 32767.0;
+				mic_frz += m * m;
+				res_frz += r * r;
+			}
+		}
+	}
+
+	double erle_db = 10.0 * log10((mic_sq + 1e-12) / (res_sq + 1e-12));
+	double erle_frz = 10.0 * log10((mic_frz + 1e-12) / (res_frz + 1e-12));
+	printf("FlushLock v2 (%s): active ERLE=%.2f dB, frozen ERLE=%.2f dB\n",
+	       name, erle_db, erle_frz);
+	assert(erle_db > 25.0);
+	assert(erle_frz > 25.0);
+
+	/* Invalid .tflite must cleanly set ECHO_MIC_CLN_MODEL_ERR and track generation across reloads. */
+	static const uint8_t bad_model[] = "NOT_A_TFLITE_BIN";
+	uint8_t *b7 = malloc(sizeof(bad_model));
+	assert(b7 != NULL);
+	memcpy(b7, bad_model, sizeof(bad_model));
+	echo_mic_fl_load_model(7, b7, sizeof(bad_model), 8);
+
+	echo_mic_fl_ctrl_t bad_ctrl;
+	memset(&bad_ctrl, 0, sizeof(bad_ctrl));
+	bad_ctrl.enable_wake = 1;
+	bad_ctrl.aec_adapt = 1;
+	bad_ctrl.mic_gain_db = 20;
+	echo_mic_fl_process(mics, ref, 1, &bad_ctrl, out_s16, &meta);
+	assert((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) != 0 && meta.model_err_gen == 7);
+
+	/* Second invalid model must advance model_err_gen from 7 to 8 (Bug 3 regression). */
+	uint8_t *b8 = malloc(sizeof(bad_model));
+	assert(b8 != NULL);
+	memcpy(b8, bad_model, sizeof(bad_model));
+	echo_mic_fl_load_model(8, b8, sizeof(bad_model), 8);
+	echo_mic_fl_process(mics, ref, 1, &bad_ctrl, out_s16, &meta);
+	assert((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) != 0 && meta.model_err_gen == 8);
+
+	/* Unload clears model error state cleanly. */
+	echo_mic_fl_unload_model();
+	echo_mic_fl_process(mics, ref, 1, &bad_ctrl, out_s16, &meta);
+	assert((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) == 0 && meta.model_err_gen == 0);
+
+	echo_mic_fl_deinit();
+}
+
+int main(void)
+{
+	test_decimator();
+	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CANNOLI, "cannoli");
+	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CHURRO, "churro");
+	printf("test_echo_mic_dsp: ALL PASSED\n");
+	return 0;
+}

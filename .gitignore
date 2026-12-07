@@ -10,6 +10,8 @@ build/
 *.dtb
 *.cpio*
 *.tar.*
+*.apk
+*.rsa
 __pycache__/
 *.pyc
 .DS_Store

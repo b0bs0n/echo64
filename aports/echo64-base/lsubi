@@ -1,0 +1,43 @@
+#!/bin/sh
+# lsblk-style overview of attached UBI devices, volumes, RO/RW mode, and mountpoints
+found=0
+for u in /sys/class/ubi/ubi[0-9]*; do
+	[ -d "$u" ] || continue
+	case "${u##*/}" in *_*) continue ;; esac
+	found=1
+	dev="${u##*/}"
+	mtd="mtd$(cat "$u/mtd_num" 2>/dev/null || echo ?)"
+	ro="$(cat "$u/ro_mode" 2>/dev/null || echo 1)"
+	mode="$([ "$ro" = "1" ] && echo ro || echo rw)"
+	bad="$(cat "$u/bad_peb_count" 2>/dev/null || echo 0)"
+	tot="$(cat "$u/total_eraseblocks" 2>/dev/null || echo 0)"
+	printf "%s (%s, %s PEBs, %s bad, %s)\n" "$dev" "$mtd" "$tot" "$bad" "$mode"
+	printf "%-8s %-12s %10s  %-4s  %s\n" "VOL" "NAME" "SIZE" "UBI" "MOUNT"
+	for v in $(ls -d "${u}/${dev}_"* 2>/dev/null | sort -t_ -k2 -n); do
+		[ -d "$v" ] || continue
+		id="${v##*/}"
+		name="$(cat "$v/name" 2>/dev/null || echo ?)"
+		sz="$(awk '{printf "%.2f MiB", $1/1048576}' "$v/data_bytes" 2>/dev/null || echo ?)"
+		blk="ubiblock${id#ubi}"
+		mnt="$(awk -v id="$id" -v nm="$name" -v dev="$dev" -v blk="/dev/$blk" '
+			$1==blk || $1==dev":"nm || $1=="/dev/"id {
+				split($4, o, ",")
+				print $2" ("$3","o[1]")"
+				f=1
+			}
+			END { if (!f) print "-" }
+		' /proc/mounts)"
+		if [ "$mnt" = "-" ] && [ -b "/dev/$blk" ]; then
+			if awk '$2=="/" && $3=="overlay" {found=1} END{exit !found}' /proc/mounts; then
+				mnt="ubiblock -> / (overlay,rw-tmpfs)"
+			else
+				mnt="/dev/$blk (unmounted)"
+			fi
+		fi
+		printf "%-8s %-12s %10s  %-4s  %s\n" "$id" "$name" "$sz" "$mode" "$mnt"
+	done
+done
+if [ "$found" = "0" ]; then
+	echo "No attached UBI devices. Raw MTD partitions:"
+	cat /proc/mtd
+fi
