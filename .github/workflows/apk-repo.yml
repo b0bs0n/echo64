@@ -42,6 +42,7 @@ permissions:
 
 env:
   ALPINE_BRANCH: v3.25
+  ALPINE_IMAGE: "docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
   APK_KEY_NAME: echo64-2026.rsa.pub
   DEFAULT_TECHO5_SHA: "83527754b5a2edb03588cf2984764620d783f04e"
 
@@ -54,41 +55,40 @@ jobs:
       cancel-in-progress: true
     steps:
       - name: Checkout echo64
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Checkout pinned HuskerMinion/techo5 (for techo5-echod)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: HuskerMinion/techo5
           ref: ${{ inputs.techo5_ref || env.DEFAULT_TECHO5_SHA }}
           path: techo5-src
 
-      - name: Build all echo64 & TECHO5 apk packages natively on aarch64 (ephemeral key)
+      - name: Build all echo64 & TECHO5 apk packages natively on aarch64
         env:
           INPUT_REPO_URL: ${{ inputs.repo_url }}
         run: |
           set -euo pipefail
-          REPO_ARGS=""
+          DOCKER_ENV_ARGS=(
+            -e "TECHO5_SRC=/techo5"
+            -e "ALPINE_BRANCH=${ALPINE_BRANCH}"
+            -e "APK_KEY_NAME=${APK_KEY_NAME}"
+          )
           if [ -n "${INPUT_REPO_URL}" ]; then
-            REPO_ARGS="-e ECHO64_REPO_URL=${INPUT_REPO_URL}"
+            DOCKER_ENV_ARGS+=(-e "ECHO64_REPO_URL=${INPUT_REPO_URL}")
           fi
-          # Keep committed keys/*.pub intact inside echo64-keys for Job 2 re-signing on non-PR builds
-          KEEP_KEYS="0"
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && ls keys/*.pub >/dev/null 2>&1; then
-            KEEP_KEYS="1"
+          # Only PR smoke builds embed the ephemeral key inside echo64-keys; main builds
+          # strictly embed committed keys/*.pub and are verified + re-signed in Job 2.
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            DOCKER_ENV_ARGS+=(-e "ECHO64_DEV_KEYS=1")
           fi
-          # shellcheck disable=SC2086
           docker run --rm \
             -v "$PWD":/work \
             -v "$PWD/techo5-src":/techo5:ro \
-            -e TECHO5_SRC=/techo5 \
-            -e ALPINE_BRANCH="$ALPINE_BRANCH" \
-            -e APK_KEY_NAME="$APK_KEY_NAME" \
-            -e KEEP_COMMITTED_KEYS="$KEEP_KEYS" \
-            $REPO_ARGS \
-            docker.io/library/alpine:3.25 \
+            "${DOCKER_ENV_ARGS[@]}" \
+            "${ALPINE_IMAGE}" \
             /work/scripts/build-aports.sh all
 
       - name: Smoke-test SquashFS assembly on PRs (ephemeral key)
@@ -99,50 +99,64 @@ jobs:
             for profile in base techo5; do
               docker run --rm \
                 -v "$PWD":/work \
+                -v "$PWD/out/apk-repo":/repo:ro \
                 -e TARGET_DEVICE="$board" \
                 -e PROFILE="$profile" \
                 -e ALPINE_BRANCH="$ALPINE_BRANCH" \
-                docker.io/library/alpine:3.25 \
+                -e LOCAL_APK_REPO="/repo/${ALPINE_BRANCH}" \
+                -e TRUST_KEYS_DIR="/repo/keys" \
+                "${ALPINE_IMAGE}" \
                 /work/scripts/build-image-from-apk.sh
             done
           done
           ls -lh out/system-*.sqfs
 
       - name: Upload built apk packages for isolated signing
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: built-apks
           path: out/apk-repo/${{ env.ALPINE_BRANCH }}/aarch64/*.apk
           retention-days: 1
 
-  # Job 2: Isolated signing + SquashFS verification + Pages staging (runs ZERO third-party build code).
+  # Job 2: Isolated signing + SquashFS verification + Pages staging (main-only, zero third-party build code).
   sign-and-stage:
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    environment: apk-signing
     runs-on: ubuntu-24.04-arm
     outputs:
       signed: ${{ steps.sign.outputs.signed }}
     steps:
-      - name: Checkout echo64 signing scripts & public keys
-        uses: actions/checkout@v4
+      - name: Checkout echo64 signing scripts & committed public keys
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download built apk packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: built-apks
           path: out/apk-repo/${{ env.ALPINE_BRANCH }}/aarch64
 
-      - name: Re-sign packages and index in isolated container
+      - name: Verify echo64-keys & re-sign packages/index in isolated container
         id: sign
         env:
           APK_SIGN_KEY_SECRET: ${{ secrets.APK_SIGN_KEY }}
         run: |
           set -euo pipefail
+          cleanup_keys() {
+            rm -rf "$RUNNER_TEMP/sign-keys"
+          }
+          trap cleanup_keys EXIT
+
           if [ -z "${APK_SIGN_KEY_SECRET}" ]; then
-            echo "No APK_SIGN_KEY secret configured; skipping signing and Pages publish."
+            echo "No APK_SIGN_KEY secret configured in 'apk-signing' environment; skipping signing and Pages publish."
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          if [ ! -f "keys/${APK_KEY_NAME}" ]; then
+            echo "ERROR: committed public key keys/${APK_KEY_NAME} is missing!" >&2
+            exit 1
           fi
 
           mkdir -p "$RUNNER_TEMP/sign-keys" out/apk-repo/keys
@@ -153,32 +167,31 @@ jobs:
           openssl rsa -in "$RUNNER_TEMP/sign-keys/${KEY_STEM}" -pubout \
             -out "$RUNNER_TEMP/sign-keys/${APK_KEY_NAME}" 2>/dev/null
 
-          if [ -f "keys/${APK_KEY_NAME}" ]; then
-            cmp -s "keys/${APK_KEY_NAME}" "$RUNNER_TEMP/sign-keys/${APK_KEY_NAME}" || {
-              echo "ERROR: keys/${APK_KEY_NAME} does not match secrets.APK_SIGN_KEY!" >&2
-              exit 1
-            }
-          fi
-          cp "$RUNNER_TEMP/sign-keys/${APK_KEY_NAME}" "out/apk-repo/keys/${APK_KEY_NAME}"
-          if ls keys/*.pub >/dev/null 2>&1; then
-            cp keys/*.pub out/apk-repo/keys/
-          fi
+          cmp -s "keys/${APK_KEY_NAME}" "$RUNNER_TEMP/sign-keys/${APK_KEY_NAME}" || {
+            echo "ERROR: keys/${APK_KEY_NAME} does not match secrets.APK_SIGN_KEY!" >&2
+            exit 1
+          }
+
+          rm -rf out/apk-repo/keys
+          mkdir -p out/apk-repo/keys
+          cp keys/*.pub out/apk-repo/keys/
 
           docker run --rm \
             -v "$PWD":/work \
             -v "$RUNNER_TEMP/sign-keys":/sign-keys:ro \
-            docker.io/library/alpine:3.25 \
+            "${ALPINE_IMAGE}" \
             sh -c "
               set -eu
               apk add --no-cache abuild python3 >/dev/null
               python3 /work/scripts/sign-apk-repo.py \
                 --repo-dir '/work/out/apk-repo/${ALPINE_BRANCH}/aarch64' \
                 --privkey '/sign-keys/${KEY_STEM}' \
-                --pubkey-name '${APK_KEY_NAME}'
+                --pubkey-name '${APK_KEY_NAME}' \
+                --verify-keys-dir '/work/keys'
             "
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Verify SquashFS assembly from real signed repository
+      - name: Verify SquashFS assembly from read-only signed repository
         if: steps.sign.outputs.signed == 'true'
         run: |
           set -euo pipefail
@@ -186,10 +199,13 @@ jobs:
             for profile in base techo5; do
               docker run --rm \
                 -v "$PWD":/work \
+                -v "$PWD/out/apk-repo":/repo:ro \
                 -e TARGET_DEVICE="$board" \
                 -e PROFILE="$profile" \
                 -e ALPINE_BRANCH="$ALPINE_BRANCH" \
-                docker.io/library/alpine:3.25 \
+                -e LOCAL_APK_REPO="/repo/${ALPINE_BRANCH}" \
+                -e TRUST_KEYS_DIR="/work/keys" \
+                "${ALPINE_IMAGE}" \
                 /work/scripts/build-image-from-apk.sh
             done
           done
@@ -221,7 +237,7 @@ jobs:
 
       - name: Upload GitHub Pages artifact
         if: steps.sign.outputs.signed == 'true'
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: _site
 
@@ -242,4 +258,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

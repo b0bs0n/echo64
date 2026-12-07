@@ -21,35 +21,35 @@ Native `aarch64` Alpine Linux 3.25 `APKBUILD` recipes for composing `echo64` Squ
 ## Local Build (`aarch64` container)
 
 ```sh
-# 1. Build all packages (including techo5-airplay2 and techo5-echod)
+# 1. Build all packages (use ECHO64_DEV_KEYS=1 for ephemeral local dev signing,
+#    or pass -v /path/to/echo64-2026.rsa:/key.rsa:ro -e APK_SIGN_KEY=/key.rsa for release signing)
 docker run --rm --platform linux/arm64 \
   -v "$PWD":/work \
   -v /path/to/techo5:/techo5:ro \
   -e TECHO5_SRC=/techo5 \
+  -e ECHO64_DEV_KEYS=1 \
   docker.io/library/alpine:3.25 \
   /work/scripts/build-aports.sh all
 
 # 2. Assemble SquashFS images (PROFILE: base | techo5 | full)
 docker run --rm --platform linux/arm64 \
   -v "$PWD":/work \
+  -v "$PWD/out/apk-repo":/repo:ro \
   -e TARGET_DEVICE=cannoli \
   -e PROFILE=techo5 \
+  -e LOCAL_APK_REPO=/repo/v3.25 \
+  -e TRUST_KEYS_DIR=/repo/keys \
   docker.io/library/alpine:3.25 \
   /work/scripts/build-image-from-apk.sh
 ```
 
 ## Signing Key, Key Rotation & Publishing to GitHub Pages
 
-1. Generate a persistent 4096-bit RSA signing key pair locally (keep the private key out of git — `*.rsa` is gitignored):
-   ```sh
-   openssl genrsa -out echo64-2026.rsa 4096
-   openssl rsa -in echo64-2026.rsa -pubout -out keys/echo64-2026.rsa.pub
-   ```
-2. Commit `keys/echo64-2026.rsa.pub` to the repository.
-3. Add the contents of `echo64-2026.rsa` as the repository secret **`APK_SIGN_KEY`** and enable **GitHub Pages** (Source: *GitHub Actions*).
-4. Push to `main` (or trigger `.github/workflows/apk-repo.yml` manually). Packages compile in an unprivileged job without `APK_SIGN_KEY`, then a separate isolated signing job re-signs all `.apk`s + `APKINDEX.tar.gz` and publishes at:
+1. `keys/echo64-2026.rsa.pub` is committed in git; keep its 4096-bit private key (`echo64-2026.rsa`, gitignored via `*.rsa`) strictly offline / in GitHub Actions.
+2. Create a GitHub Environment named **`apk-signing`** restricted to the **`main`** branch, add the private key as the environment secret **`APK_SIGN_KEY`**, and enable **GitHub Pages** (Source: *GitHub Actions*).
+3. Push to `main` (or trigger `.github/workflows/apk-repo.yml` on `main`). Packages compile in an unprivileged job without `APK_SIGN_KEY`, then the isolated `sign-and-stage` job verifies `echo64-keys` matches `keys/*.pub` byte-for-byte, re-signs all `.apk`s + `APKINDEX.tar.gz`, smoke-tests all 4 SquashFS images against the read-only signed repo, and publishes at:
    `https://b0bs0n.github.io/echo64/apk/v3.25`
-5. **Key rotation:** Commit the new `keys/echo64-<year>.rsa.pub` alongside the old `.pub` key first so devices receive both keys via `echo64-keys`, then update `APK_KEY_NAME` and `APK_SIGN_KEY` in CI.
+4. **Key rotation:** Commit the new `keys/echo64-<year>.rsa.pub` alongside the old `.pub` key first so devices receive both keys via `echo64-keys`, then update `APK_KEY_NAME` and `APK_SIGN_KEY` in CI.
 
 ## Switching to a Custom Repo Server Later
 

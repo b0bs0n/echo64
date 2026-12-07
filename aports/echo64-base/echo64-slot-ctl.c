@@ -269,9 +269,9 @@ static const struct board_layout *detect_board(void)
 	return NULL;
 }
 
-static bool find_uboot_volume(char *dev_out, size_t dev_cap,
-			      uint32_t *data_bytes_out, uint32_t *leb_size_out,
-			      bool *is_dynamic_out)
+static bool find_ubi_volume(const char *vol_name, char *dev_out, size_t dev_cap,
+			    uint32_t *data_bytes_out, uint32_t *leb_size_out,
+			    char *vol_type_out, size_t vol_type_cap)
 {
 	DIR *dir = opendir("/sys/class/ubi/ubi0");
 	if (!dir)
@@ -284,7 +284,7 @@ static bool find_uboot_volume(char *dev_out, size_t dev_cap,
 			continue;
 		char path[256], val[64];
 		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%s/name", de->d_name);
-		if (!read_text_file(path, val, sizeof(val)) || strcmp(val, "uboot_a") != 0)
+		if (!read_text_file(path, val, sizeof(val)) || strcmp(val, vol_name) != 0)
 			continue;
 
 		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%s/data_bytes", de->d_name);
@@ -298,7 +298,8 @@ static bool find_uboot_volume(char *dev_out, size_t dev_cap,
 		*leb_size_out = (uint32_t)strtoul(val, NULL, 10);
 
 		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%s/type", de->d_name);
-		*is_dynamic_out = read_text_file(path, val, sizeof(val)) && strcmp(val, "dynamic") == 0;
+		if (!read_text_file(path, vol_type_out, vol_type_cap) || vol_type_out[0] == '\0')
+			snprintf(vol_type_out, vol_type_cap, "unknown");
 
 		snprintf(dev_out, dev_cap, "/dev/%s", de->d_name);
 		found = true;
@@ -333,19 +334,19 @@ static bool range_inside_leb(uint32_t off, uint32_t len, uint32_t leb_idx, uint3
 	return off >= lo && off + len <= hi;
 }
 
-static void save_backup_if_writable(const uint8_t *img)
+static bool save_backup_if_writable(const uint8_t *img)
 {
 	if (access("/data", W_OK) != 0)
-		return;
+		return false;
 	int fd = open("/data/uboot_a.bak.tmp", O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	if (fd < 0)
-		return;
+		return false;
 	bool ok = write_full(fd, img, UBOOT_SIZE) && fsync(fd) == 0;
 	close(fd);
-	if (ok)
-		rename("/data/uboot_a.bak.tmp", "/data/uboot_a.bak");
-	else
-		unlink("/data/uboot_a.bak.tmp");
+	if (ok && rename("/data/uboot_a.bak.tmp", "/data/uboot_a.bak") == 0)
+		return true;
+	unlink("/data/uboot_a.bak.tmp");
+	return false;
 }
 
 static void mask_termination_signals(void)
@@ -360,8 +361,9 @@ static void usage(void)
 {
 	fprintf(stderr,
 		"Usage:\n"
-		"  echo64-slot-ctl status [--file IMAGE --board cannoli|churro]\n"
-		"  echo64-slot-ctl set <a|b> [--file IMAGE --board cannoli|churro]\n");
+		"  echo64-slot-ctl status [--volume NAME] [--file IMAGE --board cannoli|churro]\n"
+		"  echo64-slot-ctl check [--volume NAME] [--file IMAGE --board cannoli|churro] [--allow-nonatomic]\n"
+		"  echo64-slot-ctl set <a|b> [--volume NAME] [--file IMAGE --board cannoli|churro] [--allow-nonatomic]\n");
 }
 
 int main(int argc, char **argv)
@@ -381,23 +383,34 @@ int main(int argc, char **argv)
 		}
 		target = argv[2][0];
 		argi = 3;
-	} else if (strcmp(cmd, "status") != 0) {
+	} else if (strcmp(cmd, "status") != 0 && strcmp(cmd, "check") != 0) {
 		usage();
 		return 1;
 	}
 
 	const char *test_file = NULL;
 	const char *board_arg = NULL;
+	const char *vol_name = "uboot_a";
+	bool allow_nonatomic = false;
 	while (argi < argc) {
 		if (strcmp(argv[argi], "--file") == 0 && argi + 1 < argc) {
 			test_file = argv[++argi];
 		} else if (strcmp(argv[argi], "--board") == 0 && argi + 1 < argc) {
 			board_arg = argv[++argi];
+		} else if (strcmp(argv[argi], "--volume") == 0 && argi + 1 < argc) {
+			vol_name = argv[++argi];
+		} else if (strcmp(argv[argi], "--allow-nonatomic") == 0) {
+			allow_nonatomic = true;
 		} else {
 			usage();
 			return 1;
 		}
 		argi++;
+	}
+
+	if (!vol_name[0] || strchr(vol_name, '/') != NULL) {
+		fprintf(stderr, "ERROR: invalid UBI volume name '%s'\n", vol_name);
+		return 1;
 	}
 
 	const struct board_layout *board = board_arg ? find_board_by_name(board_arg) : detect_board();
@@ -409,18 +422,19 @@ int main(int argc, char **argv)
 	char dev_path[128];
 	uint32_t data_bytes = UBOOT_SIZE;
 	uint32_t leb_size = EXPECTED_LEB;
-	bool is_dynamic = true;
+	char vol_type[32] = "dynamic";
 
 	if (test_file) {
 		snprintf(dev_path, sizeof(dev_path), "%s", test_file);
 	} else {
-		if (!find_uboot_volume(dev_path, sizeof(dev_path), &data_bytes, &leb_size, &is_dynamic)) {
-			fprintf(stderr, "ERROR: uboot_a volume not found on ubi0\n");
+		if (!find_ubi_volume(vol_name, dev_path, sizeof(dev_path),
+				     &data_bytes, &leb_size, vol_type, sizeof(vol_type))) {
+			fprintf(stderr, "ERROR: UBI volume '%s' not found on ubi0\n", vol_name);
 			return 1;
 		}
 		if (data_bytes != UBOOT_SIZE) {
-			fprintf(stderr, "ERROR: unexpected uboot_a size %" PRIu32 " (expected %u)\n",
-				data_bytes, UBOOT_SIZE);
+			fprintf(stderr, "ERROR: unexpected %s size %" PRIu32 " (expected %u)\n",
+				vol_name, data_bytes, UBOOT_SIZE);
 			return 1;
 		}
 		if (leb_size != EXPECTED_LEB) {
@@ -429,6 +443,8 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+
+	bool is_dynamic = (strcmp(vol_type, "dynamic") == 0);
 
 	uint8_t *orig = malloc(UBOOT_SIZE);
 	uint8_t *patched = malloc(UBOOT_SIZE);
@@ -472,25 +488,28 @@ int main(int argc, char **argv)
 			free(orig); free(patched); free(verify);
 			return 1;
 		}
+		if (!is_dynamic && !allow_nonatomic) {
+			fprintf(stderr,
+				"ERROR: %s has UBI volume type '%s' (not dynamic); atomic UBI_IOCEBCH is unavailable.\n"
+				"Refusing non-atomic UBI_IOCVOLUP by default (pass --allow-nonatomic to override).\n",
+				vol_name, vol_type);
+			free(orig); free(patched); free(verify);
+			return 1;
+		}
 	}
 
 	if (!verify_fit_hash(orig, board)) {
-		fprintf(stderr, "ERROR: uboot_a FIT hash-1 at 0x%x does not match payload; refusing to touch uboot_a\n",
-			board->hash_off);
+		fprintf(stderr, "ERROR: %s FIT hash-1 at 0x%x does not match payload; refusing to touch %s\n",
+			vol_name, board->hash_off, vol_name);
 		free(orig); free(patched); free(verify);
 		return 1;
 	}
 
 	if (cur != 'a' && cur != 'b') {
-		fprintf(stderr, "ERROR: unrecognized uboot_a branch pair; refusing to touch uboot_a\n");
+		fprintf(stderr, "ERROR: unrecognized %s branch pair; refusing to touch %s\n",
+			vol_name, vol_name);
 		free(orig); free(patched); free(verify);
 		return 1;
-	}
-
-	if (cur == target) {
-		printf("[ota] uboot_a already defaults to slot %c\n", target);
-		free(orig); free(patched); free(verify);
-		return 0;
 	}
 
 	if (!range_inside_leb(board->i1_off, 4, TARGET_LEB, leb_size) ||
@@ -500,6 +519,21 @@ int main(int argc, char **argv)
 			TARGET_LEB);
 		free(orig); free(patched); free(verify);
 		return 1;
+	}
+
+	if (strcmp(cmd, "check") == 0) {
+		printf("[ota] Preflight OK: %s default=slot %c (board=%s, type=%s)\n",
+		       test_file ? test_file : vol_name, cur, board->name,
+		       test_file ? "file" : vol_type);
+		free(orig); free(patched); free(verify);
+		return 0;
+	}
+
+	if (cur == target) {
+		printf("[ota] %s already defaults to slot %c\n",
+		       test_file ? test_file : vol_name, target);
+		free(orig); free(patched); free(verify);
+		return 0;
 	}
 
 	memcpy(patched, orig, UBOOT_SIZE);
@@ -540,8 +574,9 @@ int main(int argc, char **argv)
 	sha256_bytes(patched, UBOOT_SIZE, exp_full);
 	format_hex(exp_full, 32, exp_hex);
 
-	if (!test_file)
-		save_backup_if_writable(orig);
+	bool backup_saved = false;
+	if (!test_file && strcmp(vol_name, "uboot_a") == 0)
+		backup_saved = save_backup_if_writable(orig);
 
 	mask_termination_signals();
 	bool used_volup = false;
@@ -563,26 +598,30 @@ int main(int argc, char **argv)
 	} else {
 #ifdef __linux__
 		if (is_dynamic) {
-			printf("[ota] Atomic LEB %u update on uboot_a -> slot %c (board=%s, diff=%zuB, sha256=%s)...\n",
-			       TARGET_LEB, target, board->name, diffs, exp_hex);
+			printf("[ota] Atomic LEB %u update on %s -> slot %c (board=%s, diff=%zuB, sha256=%s)...\n",
+			       TARGET_LEB, vol_name, target, board->name, diffs, exp_hex);
 			struct ubi_leb_change_req req = {
 				.lnum = (int32_t)TARGET_LEB,
 				.bytes = (int32_t)leb_size,
 			};
 			if (ioctl(wfd, UBI_IOCEBCH, &req) == 0) {
 				write_ok = write_full(wfd, patched + leb_lo, leb_size);
-			} else if (errno == EROFS) {
+			} else if (errno == EROFS && allow_nonatomic) {
 				is_dynamic = false;
+			} else if (errno == EROFS) {
+				fprintf(stderr,
+					"ERROR: ioctl(UBI_IOCEBCH) returned EROFS (static volume); "
+					"pass --allow-nonatomic to permit non-atomic UBI_IOCVOLUP\n");
 			} else {
 				fprintf(stderr, "ERROR: ioctl(UBI_IOCEBCH, leb=%u) failed: %s\n",
 					TARGET_LEB, strerror(errno));
 			}
 		}
-		if (!is_dynamic) {
-			/* Static UBI volumes do not permit UBI_IOCEBCH; fall back to signal-masked UBI_IOCVOLUP */
+		if (!is_dynamic && allow_nonatomic) {
+			/* Explicit opt-in for static UBI volumes: signal-masked UBI_IOCVOLUP */
 			used_volup = true;
-			printf("[ota] Static volume UBI_IOCVOLUP update on uboot_a -> slot %c (board=%s, diff=%zuB, sha256=%s)...\n",
-			       target, board->name, diffs, exp_hex);
+			printf("[ota] Non-atomic UBI_IOCVOLUP update on %s -> slot %c (board=%s, diff=%zuB, sha256=%s)...\n",
+			       vol_name, target, board->name, diffs, exp_hex);
 			int64_t vol_bytes = (int64_t)UBOOT_SIZE;
 			if (ioctl(wfd, UBI_IOCVOLUP, &vol_bytes) == 0) {
 				write_ok = write_full(wfd, patched, UBOOT_SIZE);
@@ -606,8 +645,8 @@ int main(int argc, char **argv)
 			format_hex(got_full, 32, got_hex);
 			verified = (memcmp(exp_full, got_full, 32) == 0);
 			if (!verified) {
-				fprintf(stderr, "ERROR: uboot_a readback mismatch (exp=%s got=%s)\n",
-					exp_hex, got_hex);
+				fprintf(stderr, "ERROR: %s readback mismatch (exp=%s got=%s)\n",
+					vol_name, exp_hex, got_hex);
 			}
 		} else {
 			fprintf(stderr, "ERROR: failed to read back %s after write: %s\n",
@@ -620,7 +659,7 @@ int main(int argc, char **argv)
 	if (!verified) {
 #ifdef __linux__
 		if (used_volup && !test_file) {
-			fprintf(stderr, "ERROR: rolling back static uboot_a from in-RAM copy...\n");
+			fprintf(stderr, "ERROR: rolling back static %s from in-RAM copy...\n", vol_name);
 			int rbfd = open(dev_path, O_RDWR);
 			if (rbfd >= 0) {
 				int64_t vol_bytes = (int64_t)UBOOT_SIZE;
@@ -628,10 +667,13 @@ int main(int argc, char **argv)
 				    write_full(rbfd, orig, UBOOT_SIZE)) {
 					close(rbfd);
 					sync();
-					fprintf(stderr, "ERROR: rollback complete; original uboot_a restored.\n");
+					fprintf(stderr, "ERROR: rollback complete; original %s restored.\n", vol_name);
 				} else {
 					close(rbfd);
-					fprintf(stderr, "CRITICAL: rollback failed! Backup at /data/uboot_a.bak\n");
+					if (backup_saved)
+						fprintf(stderr, "CRITICAL: rollback failed! Backup at /data/uboot_a.bak\n");
+					else
+						fprintf(stderr, "CRITICAL: rollback failed and no /data backup was written! Do NOT reboot!\n");
 				}
 			}
 		} else {
@@ -642,7 +684,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	printf("[ota] uboot_a updated and verified (%s)! Default boot is now: slot %c\n",
+	printf("[ota] %s updated and verified (%s)! Default boot is now: slot %c\n",
+	       test_file ? test_file : vol_name,
 	       used_volup ? "UBI_IOCVOLUP" : "atomic UBI_IOCEBCH", target);
 	free(orig); free(patched); free(verify);
 	return 0;

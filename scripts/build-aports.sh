@@ -11,7 +11,7 @@
 #   ALPINE_BRANCH        (default: v3.25)
 #   APK_SIGN_KEY         (path to RSA private key; ephemeral dev key generated if omitted)
 #   APK_KEY_NAME         (public key basename, default: echo64-2026.rsa.pub)
-#   KEEP_COMMITTED_KEYS  (set to 1 in CI build job to embed committed keys/*.pub for later re-signing)
+#   ECHO64_DEV_KEYS      (set to 1 for local/PR dev builds without APK_SIGN_KEY to embed ephemeral key)
 #   ECHO64_PKGREL        (override auto-derived git commit count pkgrel)
 #   ECHO64_REPO_URL      (override repo URL written into echo64-keys/echo64.list)
 #   TECHO5_SRC           (path to techo5 checkout when building techo5-echod)
@@ -71,10 +71,17 @@ apk add --cache-dir "${CACHE_DIR}/apk" ${BUILD_TOOLS} >/dev/null
 
 # Derive monotonic pkgrel from git commit count unless explicitly overridden
 if [ -z "${ECHO64_PKGREL:-}" ]; then
-	if [ -d "${WORK_ROOT}/.git" ]; then
-		ECHO64_PKGREL="$(git -C "${WORK_ROOT}" rev-list --count HEAD 2>/dev/null || echo 0)"
+	if [ -e "${WORK_ROOT}/.git" ]; then
+		ECHO64_PKGREL="$(git -c safe.directory="${WORK_ROOT}" -C "${WORK_ROOT}" rev-list --count HEAD)"
+		case "${ECHO64_PKGREL}" in
+			''|*[!0-9]*)
+				echo "ERROR: failed to derive numeric pkgrel from git ('${ECHO64_PKGREL}')" >&2
+				exit 1
+				;;
+		esac
 	else
-		ECHO64_PKGREL="0"
+		echo "ERROR: ${WORK_ROOT} is not a git checkout and ECHO64_PKGREL is not set" >&2
+		exit 1
 	fi
 fi
 echo "[aports] Using pkgrel=${ECHO64_PKGREL}"
@@ -113,16 +120,24 @@ chmod 600 "${KEY_DIR}/${KEY_STEM}"
 chmod 644 "${KEY_DIR}/${APK_KEY_NAME}"
 cp "${KEY_DIR}/${APK_KEY_NAME}" "/etc/apk/keys/${APK_KEY_NAME}"
 
-# Determine which public keys echo64-keys packages into /etc/apk/keys/
+# Determine which public keys echo64-keys packages into /etc/apk/keys/.
+# By default, ONLY committed keys/*.pub are packaged (failing closed if absent) so an
+# unprivileged build job's ephemeral key can never leak into a release echo64-keys package.
+# Pass ECHO64_DEV_KEYS=1 explicitly for PR smoke-tests or local builds without APK_SIGN_KEY.
 mkdir -p "${WORK_DIR}/stage/keys"
-if [ -d "${WORK_ROOT}/keys" ] && ls "${WORK_ROOT}/keys"/*.pub >/dev/null 2>&1; then
-	cp "${WORK_ROOT}/keys"/*.pub "${WORK_DIR}/stage/keys/"
-	if [ -z "${APK_SIGN_KEY:-}" ] && [ "${KEEP_COMMITTED_KEYS:-0}" != "1" ]; then
-		echo "[aports] Note: committed keys/*.pub present without APK_SIGN_KEY; adding ephemeral key for local dev verification."
-		cp "${KEY_DIR}/${APK_KEY_NAME}" "${WORK_DIR}/stage/keys/${APK_KEY_NAME}"
+if [ "${ECHO64_DEV_KEYS:-0}" = "1" ]; then
+	if [ -n "${APK_SIGN_KEY:-}" ]; then
+		echo "ERROR: ECHO64_DEV_KEYS=1 must not be combined with APK_SIGN_KEY" >&2
+		exit 1
 	fi
-else
+	echo "[aports] ECHO64_DEV_KEYS=1: packaging ephemeral dev key (${APK_KEY_NAME}) into echo64-keys."
 	cp "${KEY_DIR}/${APK_KEY_NAME}" "${WORK_DIR}/stage/keys/${APK_KEY_NAME}"
+else
+	if [ ! -d "${WORK_ROOT}/keys" ] || ! ls "${WORK_ROOT}/keys"/*.pub >/dev/null 2>&1; then
+		echo "ERROR: no committed public keys in ${WORK_ROOT}/keys/*.pub (commit keys/${APK_KEY_NAME} or set ECHO64_DEV_KEYS=1 for local dev)" >&2
+		exit 1
+	fi
+	cp "${WORK_ROOT}/keys"/*.pub "${WORK_DIR}/stage/keys/"
 fi
 
 mkdir -p "${WORK_ROOT}/out/apk-repo/keys"
@@ -176,6 +191,9 @@ for pkg in ${PKGS}; do
 done
 
 # Publish flat standard Alpine repo structure: out/apk-repo/<branch>/aarch64/
+if [ "${1:-}" = "all" ]; then
+	rm -f "${REPO_ROOT}/aarch64"/*.apk "${REPO_ROOT}/aarch64/APKINDEX.tar.gz"
+fi
 cp -a "${WORK_DIR}/packages/echo64/aarch64"/*.apk "${REPO_ROOT}/aarch64/"
 python3 "${WORK_ROOT}/scripts/sign-apk-repo.py" \
 	--repo-dir "${REPO_ROOT}/aarch64" \

@@ -13,6 +13,8 @@
 #   ALPINE_BRANCH     default: v3.25
 #   ALPINE_MIRROR     default: https://dl-cdn.alpinelinux.org/alpine
 #   LOCAL_APK_REPO    local repo dir (default: /work/out/apk-repo/<branch>)
+#   TRUST_KEYS_DIR    dir containing echo64 *.pub keys trusted during apk add
+#                     (default: /work/out/apk-repo/keys if present, else /work/keys)
 #   SQFS_OUT          output SquashFS path
 set -eu
 
@@ -23,6 +25,13 @@ ALPINE_BRANCH="${ALPINE_BRANCH:-v3.25}"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 WORK_ROOT="${WORK_ROOT:-/work}"
 LOCAL_APK_REPO="${LOCAL_APK_REPO:-${WORK_ROOT}/out/apk-repo/${ALPINE_BRANCH}}"
+if [ -z "${TRUST_KEYS_DIR:-}" ]; then
+	if [ -d "${WORK_ROOT}/out/apk-repo/keys" ] && ls "${WORK_ROOT}/out/apk-repo/keys"/*.pub >/dev/null 2>&1; then
+		TRUST_KEYS_DIR="${WORK_ROOT}/out/apk-repo/keys"
+	else
+		TRUST_KEYS_DIR="${WORK_ROOT}/keys"
+	fi
+fi
 SQFS_OUT="${SQFS_OUT:-${WORK_ROOT}/out/system-${TARGET_DEVICE}-${PROFILE}.sqfs}"
 ROOTFS_DIR="${ROOTFS_DIR:-/tmp/apk-rootfs-${TARGET_DEVICE}-${PROFILE}}"
 
@@ -60,23 +69,29 @@ case "${PROFILE}" in
 esac
 [ -n "${EXTRA_PACKAGES}" ] && PKGS="${PKGS} ${EXTRA_PACKAGES}"
 
+BUILD_KEYS="/tmp/apk-trust-keys.$$"
+BUILD_REPOS="/tmp/repositories.build.$$"
 cleanup_rootfs() {
 	umount "${ROOTFS_DIR}/dev" 2>/dev/null || true
 	umount "${ROOTFS_DIR}/proc" 2>/dev/null || true
+	rm -rf "${BUILD_KEYS}" "${BUILD_REPOS}"
 }
 trap 'cleanup_rootfs; exit 130' HUP INT TERM
 trap cleanup_rootfs EXIT
 
-rm -rf "${ROOTFS_DIR}"
-mkdir -p "${ROOTFS_DIR}/etc/apk/keys" "${ROOTFS_DIR}/dev" "${ROOTFS_DIR}/proc"
+rm -rf "${ROOTFS_DIR}" "${BUILD_KEYS}"
+mkdir -p "${ROOTFS_DIR}/etc/apk" "${ROOTFS_DIR}/dev" "${ROOTFS_DIR}/proc" "${BUILD_KEYS}"
 
-# Trust official Alpine aarch64 keys + echo64 signing key(s)
-cp -a /etc/apk/keys/* "${ROOTFS_DIR}/etc/apk/keys/"
-for kdir in "${WORK_ROOT}/keys" "${WORK_ROOT}/out/apk-repo/keys"; do
-	[ -d "${kdir}" ] || continue
-	for k in "${kdir}"/*.pub; do
-		[ -f "$k" ] && cp -a "$k" "${ROOTFS_DIR}/etc/apk/keys/"
-	done
+# Trust official Alpine aarch64 keys + echo64 signing key(s) via a temp --keys-dir ONLY.
+# Do NOT pre-populate ${ROOTFS_DIR}/etc/apk/keys/ so every key in the resulting SquashFS is
+# strictly owned and installed by alpine-keys and echo64-keys.
+cp -a /etc/apk/keys/* "${BUILD_KEYS}/"
+if [ ! -d "${TRUST_KEYS_DIR}" ] || ! ls "${TRUST_KEYS_DIR}"/*.pub >/dev/null 2>&1; then
+	echo "ERROR: no *.pub signing keys found in TRUST_KEYS_DIR (${TRUST_KEYS_DIR})" >&2
+	exit 1
+fi
+for k in "${TRUST_KEYS_DIR}"/*.pub; do
+	[ -f "$k" ] && cp -a "$k" "${BUILD_KEYS}/"
 done
 
 # Runtime /etc/apk/repositories contains upstream Alpine; echo64-keys owns /etc/apk/repositories.d/echo64.list
@@ -86,7 +101,6 @@ ${ALPINE_MIRROR}/${ALPINE_BRANCH}/community
 EOF
 
 # Build-time repositories file resolves echo64 packages from LOCAL_APK_REPO without touching remote Pages
-BUILD_REPOS="/tmp/repositories.build.$$"
 cat > "${BUILD_REPOS}" << EOF
 ${ALPINE_MIRROR}/${ALPINE_BRANCH}/main
 ${ALPINE_MIRROR}/${ALPINE_BRANCH}/community
@@ -100,12 +114,17 @@ mount --bind /proc "${ROOTFS_DIR}/proc" 2>/dev/null || true
 apk --root "${ROOTFS_DIR}" --initdb --no-network add >/dev/null
 # shellcheck disable=SC2086
 apk --root "${ROOTFS_DIR}" --no-cache \
-	--keys-dir "${ROOTFS_DIR}/etc/apk/keys" \
+	--keys-dir "${BUILD_KEYS}" \
 	--repositories-file "${BUILD_REPOS}" \
 	add -- ${PKGS}
 
 cleanup_rootfs
-rm -f "${BUILD_REPOS}"
+
+# Verify echo64-keys installed at least one echo64 public key into the rootfs
+if ! ls "${ROOTFS_DIR}/etc/apk/keys"/echo64-*.pub >/dev/null 2>&1; then
+	echo "ERROR: echo64-keys did not install /etc/apk/keys/echo64-*.pub into rootfs!" >&2
+	exit 1
+fi
 
 # Verify init exists and zero secrets leaked
 [ -x "${ROOTFS_DIR}/sbin/echo64-init" ] || {

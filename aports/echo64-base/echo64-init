@@ -12,6 +12,9 @@ shutdown_fs() {
 			[ -x "$hook" ] && "$hook" >/dev/null 2>&1 || true
 		done
 	fi
+	kill -TERM -1 2>/dev/null || true
+	sleep 2
+	kill -KILL -1 2>/dev/null || true
 	sync
 	umount /data 2>/dev/null || mount -o remount,ro /data 2>/dev/null || true
 	sync
@@ -138,9 +141,31 @@ fi
 	fi
 ) &
 
-# Mark this slot healthy once the system stays up past early boot (used by echo64-ota)
+# Mark this slot healthy once early boot settles and configured core services are up (used by echo64-ota)
 (
 	sleep 15
+	if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+		_net_ok=0
+		for _ in $(seq 1 45); do
+			if ip route | grep -q '^default'; then
+				_net_ok=1
+				break
+			fi
+			sleep 1
+		done
+		[ "$_net_ok" = "1" ] || exit 0
+	fi
+	if [ -x /usr/bin/echod ] && [ ! -e /run/techo5/hold ]; then
+		_echod_ok=0
+		for _ in $(seq 1 30); do
+			if pidof echod >/dev/null 2>&1; then
+				_echod_ok=1
+				break
+			fi
+			sleep 1
+		done
+		[ "$_echod_ok" = "1" ] || exit 0
+	fi
 	_slot="$(cat /etc/echo64-slot 2>/dev/null || cat /etc/cannoli-slot 2>/dev/null || true)"
 	case "$_slot" in
 		_a|_b)

@@ -90,6 +90,9 @@ for board, (pay_len, hash_off, i1_off, i2_off) in BOARDS.items():
         out = subprocess.check_output([ctl, "status", "--file", tf.name, "--board", board], text=True)
         assert out.startswith("a "), out
 
+        out = subprocess.check_output([ctl, "check", "--file", tf.name, "--board", board], text=True)
+        assert "Preflight OK" in out and "default=slot a" in out, out
+
         subprocess.check_call([ctl, "set", "b", "--file", tf.name, "--board", board])
         out = subprocess.check_output([ctl, "status", "--file", tf.name, "--board", board], text=True)
         assert out.startswith("b "), out
@@ -102,14 +105,23 @@ for board, (pay_len, hash_off, i1_off, i2_off) in BOARDS.items():
         tf.seek(0)
         assert tf.read() == bytes(img), f"{board} roundtrip mismatch"
 
-        # Corrupt hash-1 and verify set refuses to write
+        # Corrupt hash-1 and verify both check and set refuse
         bad = bytearray(img)
         bad[hash_off] ^= 0xFF
         tf.seek(0)
         tf.write(bad)
         tf.flush()
-        rc = subprocess.run([ctl, "set", "b", "--file", tf.name, "--board", board]).returncode
-        assert rc != 0, f"{board} accepted corrupted hash!"
+        assert subprocess.run([ctl, "check", "--file", tf.name, "--board", board]).returncode != 0
+        assert subprocess.run([ctl, "set", "b", "--file", tf.name, "--board", board]).returncode != 0
+
+        # Corrupt branch pair with valid hash and verify check refuses
+        bad_br = bytearray(img)
+        bad_br[i1_off:i1_off + 4] = b"\x00\x00\x00\x00"
+        bad_br[hash_off:hash_off + 32] = hashlib.sha256(bad_br[PAYLOAD_OFF:PAYLOAD_OFF + pay_len]).digest()
+        tf.seek(0)
+        tf.write(bad_br)
+        tf.flush()
+        assert subprocess.run([ctl, "check", "--file", tf.name, "--board", board]).returncode != 0
 
 print("echo64-slot-ctl unit tests passed for cannoli and churro!")
 PY

@@ -7,29 +7,63 @@ ZSTD_LEVEL="${ECHO64_OTA_ZSTD_LEVEL:-3}"
 MKSQUASHFS_MEM_MIB="${ECHO64_OTA_MKSQUASHFS_MEM_MIB:-64}"
 RAM_MARGIN_MIB="${ECHO64_OTA_RAM_MARGIN_MIB:-48}"
 MIN_TMPFS_MIB=140
+CRITICAL_LOG="/run/echo64-ota.log"
+CRITICAL_MODE=0
 
 usage() {
 	cat << 'EOF'
 Usage:
   echo64-ota status
   echo64-ota flash-slot <a|b> <boot.itb> [system.sqfs] [--force]
-  echo64-ota set-default <a|b>
+  echo64-ota set-default <a|b> [--allow-nonatomic]
   echo64-ota rebuild [--add PKG]... [--del PKG]... [--world-file FILE]
-                     [--with-boot] [--dry-run] [--force] [--reboot]
-  echo64-ota upgrade [--dry-run] [--no-boot] [--force] [--reboot]
-  echo64-ota add <pkg...> [--dry-run] [--force] [--reboot]
-  echo64-ota del <pkg...> [--dry-run] [--force] [--reboot]
+                     [--with-boot] [--no-boot] [--dry-run] [--force]
+                     [--allow-nonatomic] [--reboot]
+  echo64-ota upgrade [--dry-run] [--no-boot] [--force] [--allow-nonatomic] [--reboot]
+  echo64-ota add <pkg...> [--dry-run] [--force] [--allow-nonatomic] [--reboot]
+  echo64-ota del <pkg...> [--dry-run] [--force] [--allow-nonatomic] [--reboot]
 
 Notes:
   - Always resolves UBI volumes by name, verifies image magic & capacity, and
     checks full SHA-256 readback.
   - Slot switches use echo64-slot-ctl (atomic UBI_IOCEBCH on LEB 3 for dynamic
-    volumes; signal-masked UBI_IOCVOLUP + rollback for static volumes).
-  - rebuild/add/del/upgrade stage in a MemAvailable-capped RAM tmpfs, flash the
-    inactive A/B slot, and never write temp files to /data. During an overwrite
-    of the inactive slot, Vol+ fallback is unavailable until the flash verifies.
+    volumes; fails closed on static volumes unless --allow-nonatomic is passed).
+  - rebuild/add/del/upgrade stage in a MemAvailable-capped RAM tmpfs, sync
+    boot_<target> against the staged or active FIT image if needed, flash the
+    inactive A/B slot, and never write temp files to /data.
 EOF
 	exit 1
+}
+
+ota_log() {
+	if [ "$CRITICAL_MODE" = "1" ]; then
+		printf '%s\n' "$*" >> "$CRITICAL_LOG" 2>/dev/null || true
+		printf '%s\n' "$*" >&3 2>/dev/null || true
+	else
+		printf '%s\n' "$*"
+	fi
+}
+
+ota_err() {
+	if [ "$CRITICAL_MODE" = "1" ]; then
+		printf '%s\n' "$*" >> "$CRITICAL_LOG" 2>/dev/null || true
+		printf '%s\n' "$*" >&4 2>/dev/null || true
+	else
+		printf '%s\n' "$*" >&2
+	fi
+}
+
+enter_critical_phase() {
+	if [ "$CRITICAL_MODE" = "1" ]; then
+		return 0
+	fi
+	mkdir -p /run 2>/dev/null || true
+	: > "$CRITICAL_LOG" 2>/dev/null || true
+	trap '' HUP INT TERM PIPE
+	exec 3>&1 4>&2
+	exec >> "$CRITICAL_LOG" 2>&1
+	CRITICAL_MODE=1
+	ota_log "[ota] Entering critical flash phase (log: ${CRITICAL_LOG}; safe against SSH disconnect)..."
 }
 
 find_vol() {
@@ -88,12 +122,31 @@ detect_board() {
 	return 1
 }
 
+# Allow valid apk world entries (cmd:, so:, pc:, pkg@tag, !pkg, constraints) while blocking leading '-'
 validate_pkg_token() {
 	tok="$1"
-	if ! printf '%s\n' "$tok" | grep -Eq '^[a-z0-9][a-z0-9._+-]*([<>=~].+)?$'; then
+	if ! printf '%s\n' "$tok" | grep -Eq '^!?[A-Za-z0-9][A-Za-z0-9._+:@~<>=-]*$'; then
 		echo "ERROR: invalid package name/constraint: '$tok'" >&2
 		exit 1
 	fi
+}
+
+# Read FIT/FDT totalsize (big-endian uint32 at offset 4) and verify 0xd00dfeed magic
+read_fdt_totalsize() {
+	src="$1"
+	hdr="$(dd if="$src" bs=1 count=8 2>/dev/null | hexdump -v -e '8/1 "%02x"')"
+	magic="$(printf '%s' "$hdr" | cut -c1-8)"
+	size_hex="$(printf '%s' "$hdr" | cut -c9-16)"
+	[ "$magic" = "d00dfeed" ] || return 1
+	[ "${#size_hex}" -eq 8 ] || return 1
+	printf '%d\n' "$((0x$size_hex))"
+}
+
+vol_max_bytes() {
+	vol="$1"
+	rebs="$(cat "/sys/class/ubi/ubi0/$vol/reserved_ebs")"
+	ueb="$(cat "/sys/class/ubi/ubi0/$vol/usable_eb_size")"
+	printf '%d\n' "$((rebs * ueb))"
 }
 
 flash_vol_verified() {
@@ -101,37 +154,37 @@ flash_vol_verified() {
 	img="$2"
 	expected_magic="$3"
 
-	[ -f "$img" ] || { echo "ERROR: file not found: $img" >&2; exit 1; }
+	[ -f "$img" ] || { ota_err "ERROR: file not found: $img"; exit 1; }
 	magic="$(dd if="$img" bs=1 count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
 	if [ "$magic" != "$expected_magic" ]; then
-		echo "ERROR: $img magic is 0x$magic (expected 0x$expected_magic for $vname)" >&2
+		ota_err "ERROR: $img magic is 0x$magic (expected 0x$expected_magic for $vname)"
 		exit 1
 	fi
 	vol="$(find_vol "$vname" || true)"
-	[ -n "$vol" ] || { echo "ERROR: UBI volume '$vname' not found" >&2; exit 1; }
-	rebs="$(cat "/sys/class/ubi/ubi0/$vol/reserved_ebs")"
-	ueb="$(cat "/sys/class/ubi/ubi0/$vol/usable_eb_size")"
-	maxb=$((rebs * ueb))
+	[ -n "$vol" ] || { ota_err "ERROR: UBI volume '$vname' not found"; exit 1; }
+	maxb="$(vol_max_bytes "$vol")"
 	sz="$(stat -c '%s' "$img")"
 	if [ "$sz" -le 0 ] || [ "$sz" -gt "$maxb" ]; then
-		echo "ERROR: $img ($sz B) exceeds $vname volume capacity ($maxb B)" >&2
+		ota_err "ERROR: $img ($sz B) exceeds $vname volume capacity ($maxb B)"
 		exit 1
 	fi
 	ro="$(cat /sys/class/ubi/ubi0/ro_mode 2>/dev/null || echo 1)"
-	[ "$ro" = "0" ] || { echo "ERROR: ubi0 is read-only (ro_mode=$ro)" >&2; exit 1; }
+	[ "$ro" = "0" ] || { ota_err "ERROR: ubi0 is read-only (ro_mode=$ro)"; exit 1; }
 
 	exp="$(sha256sum "$img" | awk '{print $1}')"
-	echo "[ota] Writing $img ($sz B) -> /dev/$vol ($vname)..."
-	# Mask interactive/hangup signals so an SSH drop cannot leave a half-written UBI volume
+	ota_log "[ota] Writing $img ($sz B) -> /dev/$vol ($vname)..."
 	trap '' HUP INT TERM PIPE
-	ubiupdatevol "/dev/$vol" "$img"
+	if ! ubiupdatevol "/dev/$vol" "$img"; then
+		ota_err "ERROR: ubiupdatevol failed on $vname (see ${CRITICAL_LOG})"
+		exit 1
+	fi
 	sync
 	got="$(head -c "$sz" "/dev/$vol" | sha256sum | awk '{print $1}')"
 	if [ "$exp" != "$got" ]; then
-		echo "ERROR: SHA-256 readback mismatch on $vname! exp=$exp got=$got" >&2
+		ota_err "ERROR: SHA-256 readback mismatch on $vname! exp=$exp got=$got"
 		exit 1
 	fi
-	echo "[ota] Verified $vname ($vol): sha256=$got"
+	ota_log "[ota] Verified $vname ($vol): sha256=$got"
 }
 
 pause_daemons_for_build() {
@@ -161,19 +214,6 @@ resume_daemons_after_build() {
 	PAUSED_ECHOD=0
 }
 
-# Parse apk --simulate "OK: <N> <B|KiB|MiB|GiB> in <M> packages" into integer MiB (fail closed)
-parse_apk_sim_mib() {
-	awk '
-		/^OK: [0-9]+(\.[0-9]+)? (B|KiB|MiB|GiB) in [0-9]+ packages/ {
-			val=$2; unit=$3;
-			if (unit == "KiB") printf "%d\n", int((val + 1023) / 1024);
-			else if (unit == "MiB") printf "%d\n", int(val + 0.999);
-			else if (unit == "GiB") printf "%d\n", int(val * 1024 + 0.999);
-			else if (unit == "B") printf "%d\n", (val > 0 ? 1 : 0);
-		}
-	'
-}
-
 # Extract sorted pkg-ver lines from apk --simulate "(i/n) Installing pkg (ver)"
 parse_apk_sim_pkgs() {
 	sed -n 's/^([[:space:]]*[0-9]*\/[0-9]*) Installing \([^ ]*\) (\([^)]*\))$/\1-\2/p' | sort
@@ -196,24 +236,38 @@ rebuild_slot() {
 	dry_run="$4"
 	with_boot="$5"
 	force="$6"
-	do_reboot="$7"
+	allow_nonatomic="$7"
+	do_reboot="$8"
 
 	command -v apk >/dev/null 2>&1 || { echo "ERROR: apk not installed" >&2; exit 1; }
 	command -v mksquashfs >/dev/null 2>&1 || { echo "ERROR: mksquashfs (squashfs-tools) not installed" >&2; exit 1; }
 	command -v echo64-slot-ctl >/dev/null 2>&1 || { echo "ERROR: echo64-slot-ctl not installed" >&2; exit 1; }
 
 	board="$(detect_board)" || { echo "ERROR: cannot detect echo64 board" >&2; exit 1; }
-	cur_slot="$(active_slot)"
-	target_slot="$(inactive_slot)"
+	cur_slot="$(active_slot || true)"
+	case "$cur_slot" in
+		_a) cur_letter="a"; target_slot="b" ;;
+		_b) cur_letter="b"; target_slot="a" ;;
+		*) echo "ERROR: could not determine active slot ($cur_slot)" >&2; exit 1 ;;
+	esac
 	echo "[ota] Board=${board}, active=${cur_slot}, target inactive slot=_${target_slot}"
+
+	slot_ctl_opts=""
+	[ "$allow_nonatomic" = "1" ] && slot_ctl_opts="--allow-nonatomic"
 
 	# Trial-boot guard: refuse to flip default again if current slot has not confirmed healthy boot
 	if [ "$dry_run" != "1" ] && [ "$force" != "1" ] && [ -d /data/echo64 ]; then
 		if [ ! -f "/data/echo64/boot-ok-${cur_slot}" ] && \
 		   ls /data/echo64/boot-ok-* >/dev/null 2>&1; then
-			echo "ERROR: current slot ${cur_slot} has not written /data/echo64/boot-ok-${cur_slot} yet; wait 15s after boot or pass --force" >&2
+			echo "ERROR: current slot ${cur_slot} has not written /data/echo64/boot-ok-${cur_slot} yet; wait for health check or pass --force" >&2
 			exit 1
 		fi
+	fi
+
+	# Preflight uboot_a switcher before pausing daemons or touching flash
+	if [ "$dry_run" != "1" ]; then
+		# shellcheck disable=SC2086
+		echo64-slot-ctl check $slot_ctl_opts
 	fi
 
 	# Build desired package list from world file (default /etc/apk/world)
@@ -294,41 +348,46 @@ rebuild_slot() {
 	}
 	echo "$sim_out" | tail -n 5
 
-	sim_mib="$(printf '%s\n' "$sim_out" | parse_apk_sim_mib | tail -n 1)"
-	if [ -z "$sim_mib" ] || [ "$sim_mib" -le 0 ]; then
-		echo "ERROR: could not parse simulated install size from apk output (failing closed)" >&2
-		exit 1
-	fi
-	# Need space in tmpfs for unpacked rootfs + compressed SquashFS (~45% of unpacked) + margin
-	est_total_mib=$((sim_mib + (sim_mib * 50) / 100 + 16))
-	if [ "$est_total_mib" -gt "$tmpfs_cap_mib" ]; then
-		echo "ERROR: estimated staging need (${est_total_mib} MiB for ${sim_mib} MiB unpacked) exceeds safe tmpfs cap (${tmpfs_cap_mib} MiB)" >&2
-		exit 1
-	fi
-
-	# Check whether boot package update is available when --with-boot is set
+	# Stage optional signed echo64-boot-<board> package when --with-boot is requested and present in repo
 	boot_pkg="echo64-boot-${board}"
-	boot_available=""
-	boot_needs_update=0
+	staged_boot_img=""
+	staged_boot_sz=0
+	staged_boot_sha=""
+	boot_is_newer=0
 	if [ "$with_boot" = "1" ]; then
-		boot_available="$(apk search --no-cache --exact "$boot_pkg" 2>&1 | head -n 1 || true)"
-		if [ -n "$boot_available" ]; then
-			cur_boot_ver="$(cat /etc/echo64-boot-version 2>/dev/null || true)"
-			[ "$boot_available" != "$cur_boot_ver" ] && boot_needs_update=1
+		copy_apk_config "$work/boot"
+		apk --root "$work/boot" --initdb --no-network add >/dev/null
+		if apk --root "$work/boot" --no-cache --simulate add -- "$boot_pkg" >/dev/null 2>&1; then
+			echo "[ota] Staging signed ${boot_pkg} for boot comparison..."
+			apk --root "$work/boot" --no-cache add -- "$boot_pkg" >/dev/null
+			staged_boot_img="$work/boot/usr/share/echo64/boot.itb"
+			[ -f "$staged_boot_img" ] || { echo "ERROR: ${boot_pkg} did not contain /usr/share/echo64/boot.itb" >&2; exit 1; }
+			read_fdt_totalsize "$staged_boot_img" >/dev/null || { echo "ERROR: ${staged_boot_img} is not a valid FIT image" >&2; exit 1; }
+			staged_boot_sz="$(stat -c '%s' "$staged_boot_img")"
+			staged_boot_sha="$(sha256sum "$staged_boot_img" | awk '{print $1}')"
+			cur_boot_vol="$(find_vol "boot_${cur_letter}" || true)"
+			if [ -n "$cur_boot_vol" ]; then
+				cur_boot_sha="$(head -c "$staged_boot_sz" "/dev/$cur_boot_vol" | sha256sum | awk '{print $1}')"
+				[ "$staged_boot_sha" != "$cur_boot_sha" ] && boot_is_newer=1
+			else
+				boot_is_newer=1
+			fi
 		fi
 	fi
 
-	# No-op detection: compare resolved package versions against live installed set
+	# No-op detection: compare resolved package versions and (when staged) active boot FIT against live slot
 	printf '%s\n' "$sim_out" | parse_apk_sim_pkgs > "$work/sim.pkgs"
 	apk info -v 2>/dev/null | sort > "$work/live.pkgs" || true
-	if [ "$force" != "1" ] && [ "$boot_needs_update" = "0" ] && \
+	if [ "$force" != "1" ] && [ "$boot_is_newer" = "0" ] && \
 	   [ -s "$work/sim.pkgs" ] && cmp -s "$work/sim.pkgs" "$work/live.pkgs"; then
 		echo "[ota] Already up to date ($(wc -l < "$work/live.pkgs") packages match); no flash writes performed."
 		exit 0
 	fi
 
 	if [ "$dry_run" = "1" ]; then
-		echo "[ota] Dry-run passed (unpacked=${sim_mib} MiB, est_tmpfs=${est_total_mib}/${tmpfs_cap_mib} MiB, boot=${boot_available:-unchanged}, target=_${target_slot})."
+		boot_state="sync-from-active"
+		[ -n "$staged_boot_img" ] && boot_state="staged-${boot_pkg}"
+		echo "[ota] Dry-run passed (tmpfs_cap=${tmpfs_cap_mib} MiB, boot=${boot_state}, target=_${target_slot})."
 		exit 0
 	fi
 
@@ -345,7 +404,6 @@ rebuild_slot() {
 		echo "ERROR: echo64-init missing in staged root!" >&2
 		exit 1
 	}
-	[ -n "$boot_available" ] && printf '%s\n' "$boot_available" > "$work/root/etc/echo64-boot-version"
 	printf 'board=%s\nbuilt=%s\n' "$board" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$work/root/etc/echo64-release"
 
 	rm -f "$work/root/root/.ssh/authorized_keys" \
@@ -359,35 +417,82 @@ rebuild_slot() {
 		-comp zstd -Xcompression-level "$ZSTD_LEVEL" -b 262144 \
 		-mem "${MKSQUASHFS_MEM_MIB}M" -no-exports -noappend
 
-	# Immediately free unpacked rootfs RAM before flashing
+	# Immediately free unpacked rootfs RAM before boot sync & flashing
 	rm -rf "$work/root"
 
-	boot_img=""
-	if [ "$boot_needs_update" = "1" ]; then
-		echo "[ota] Installing signed ${boot_available} into temp boot stage..."
-		copy_apk_config "$work/boot"
-		apk --root "$work/boot" --initdb --no-network add >/dev/null
-		apk --root "$work/boot" --no-cache add -- "$boot_pkg"
-		boot_img="$work/boot/usr/share/echo64/boot.itb"
-		[ -f "$boot_img" ] || { echo "ERROR: ${boot_pkg} did not contain /usr/share/echo64/boot.itb" >&2; exit 1; }
+	# Ensure boot_<target> holds a matching echo64-compatible FIT image (staged boot.itb or active boot_<cur>)
+	tgt_boot_vol="$(find_vol "boot_${target_slot}" || true)"
+	[ -n "$tgt_boot_vol" ] || { echo "ERROR: UBI volume 'boot_${target_slot}' not found" >&2; exit 1; }
+	boot_to_flash=""
+	if [ -n "$staged_boot_img" ]; then
+		tgt_boot_sha="$(head -c "$staged_boot_sz" "/dev/$tgt_boot_vol" | sha256sum | awk '{print $1}')"
+		if [ "$staged_boot_sha" != "$tgt_boot_sha" ]; then
+			boot_to_flash="$staged_boot_img"
+			echo "[ota] boot_${target_slot} differs from staged ${boot_pkg}; will update boot_${target_slot}."
+		else
+			echo "[ota] boot_${target_slot} already matches staged ${boot_pkg}; skipping boot write."
+		fi
+	else
+		cur_boot_vol="$(find_vol "boot_${cur_letter}" || true)"
+		[ -n "$cur_boot_vol" ] || { echo "ERROR: UBI volume 'boot_${cur_letter}' not found" >&2; exit 1; }
+		cur_boot_max="$(vol_max_bytes "$cur_boot_vol")"
+		cur_fit_sz="$(read_fdt_totalsize "/dev/$cur_boot_vol" || echo 0)"
+		if [ "$cur_fit_sz" -le 64 ] || [ "$cur_fit_sz" -gt "$cur_boot_max" ]; then
+			echo "ERROR: active boot_${cur_letter} has invalid FIT header/size (${cur_fit_sz} B)" >&2
+			exit 1
+		fi
+		cur_boot_sha="$(head -c "$cur_fit_sz" "/dev/$cur_boot_vol" | sha256sum | awk '{print $1}')"
+		tgt_boot_sha="$(head -c "$cur_fit_sz" "/dev/$tgt_boot_vol" | sha256sum | awk '{print $1}')"
+		if [ "$cur_boot_sha" != "$tgt_boot_sha" ]; then
+			echo "[ota] boot_${target_slot} differs from active boot_${cur_letter} (${cur_fit_sz} B); syncing active FIT to boot_${target_slot}..."
+			head -c "$cur_fit_sz" "/dev/$cur_boot_vol" > "$work/boot-sync.itb"
+			sync_sha="$(sha256sum "$work/boot-sync.itb" | awk '{print $1}')"
+			[ "$sync_sha" = "$cur_boot_sha" ] || { echo "ERROR: boot_${cur_letter} read verification failed" >&2; exit 1; }
+			boot_to_flash="$work/boot-sync.itb"
+		else
+			echo "[ota] boot_${target_slot} already matches active boot_${cur_letter}; skipping boot write."
+		fi
 	fi
 
-	# Critical flash phase: mask termination signals until flash + atomic slot switch finish
-	trap '' HUP INT TERM PIPE
+	# Critical flash phase: log to /run/echo64-ota.log and mask signals so an SSH drop cannot abort mid-flash
+	enter_critical_phase
+
+	# If booted via Vol+ (default slot == target slot), switch default to active slot FIRST
+	# so a power cut while overwriting target cannot leave the default slot half-written.
+	def_slot="$(echo64-slot-ctl status | awk '{print $1}')"
+	if [ "$def_slot" = "$target_slot" ]; then
+		ota_log "[ota] Default boot currently points to target slot _${target_slot} (Vol+ boot); switching default to active slot _${cur_letter} first..."
+		# shellcheck disable=SC2086
+		if ! echo64-slot-ctl set "$cur_letter" $slot_ctl_opts; then
+			ota_err "ERROR: failed to switch default to active slot _${cur_letter} before flashing (see ${CRITICAL_LOG})"
+			exit 1
+		fi
+	fi
+
 	flash_vol_verified "system_${target_slot}" "$work/system.sqfs" "68737173"
-	if [ -n "$boot_img" ]; then
-		flash_vol_verified "boot_${target_slot}" "$boot_img" "d00dfeed"
+	if [ -n "$boot_to_flash" ]; then
+		flash_vol_verified "boot_${target_slot}" "$boot_to_flash" "d00dfeed"
 	fi
 	rm -f "/data/echo64/boot-ok-_${target_slot}" 2>/dev/null || true
-	echo64-slot-ctl set "$target_slot"
+	# shellcheck disable=SC2086
+	if ! echo64-slot-ctl set "$target_slot" $slot_ctl_opts; then
+		ota_err "ERROR: echo64-slot-ctl set ${target_slot} failed (see ${CRITICAL_LOG})"
+		exit 1
+	fi
 
-	echo "[ota] Slot _${target_slot} rebuilt, verified, and selected as default!"
+	ota_log "[ota] Slot _${target_slot} rebuilt, verified, and selected as default!"
 	if [ "$do_reboot" = "1" ]; then
-		echo "[ota] Rebooting into slot _${target_slot}..."
+		ota_log "[ota] Rebooting into slot _${target_slot}..."
+		# Clean up staging tmpfs and disarm EXIT trap so daemons are NOT resumed during shutdown
+		PAUSED_ECHOD=0
+		PAUSED_MICD=0
+		trap - EXIT HUP INT TERM
+		umount "$work" 2>/dev/null || true
+		rmdir "$work" 2>/dev/null || true
 		sync
 		reboot
 	else
-		echo "[ota] Run 'reboot' when ready (hold Vol+ at power-on to fall back to ${cur_slot})."
+		ota_log "[ota] Run 'reboot' when ready (hold Vol+ at power-on to fall back to ${cur_slot})."
 	fi
 }
 
@@ -429,16 +534,30 @@ case "$cmd" in
 			echo "ERROR: refusing to overwrite active slot _${slot} (pass --force to override)" >&2
 			exit 1
 		fi
+		enter_critical_phase
 		if [ -n "$sys_img" ]; then
 			flash_vol_verified "system_${slot}" "$sys_img" "68737173"
 		fi
 		flash_vol_verified "boot_${slot}" "$boot_img" "d00dfeed"
-		echo "[ota] Slot _${slot} update complete!"
+		rm -f "/data/echo64/boot-ok-_${slot}" 2>/dev/null || true
+		ota_log "[ota] Slot _${slot} update complete!"
 		;;
 	set-default)
-		[ $# -eq 2 ] || usage
+		shift
+		[ $# -ge 1 ] || usage
+		slot="$1"
+		shift
+		allow_nonatomic_opt=""
+		while [ $# -gt 0 ]; do
+			case "$1" in
+				--allow-nonatomic) allow_nonatomic_opt="--allow-nonatomic" ;;
+				*) usage ;;
+			esac
+			shift
+		done
 		trap '' HUP INT TERM PIPE
-		echo64-slot-ctl set "$2"
+		# shellcheck disable=SC2086
+		echo64-slot-ctl set "$slot" $allow_nonatomic_opt
 		;;
 	rebuild|upgrade|add|del)
 		shift
@@ -448,6 +567,7 @@ case "$cmd" in
 		dry_run=0
 		with_boot=0
 		force=0
+		allow_nonatomic=0
 		do_reboot=0
 		[ "$cmd" = "upgrade" ] && with_boot=1
 		while [ $# -gt 0 ]; do
@@ -456,6 +576,7 @@ case "$cmd" in
 				--with-boot) with_boot=1 ;;
 				--no-boot) with_boot=0 ;;
 				--force) force=1 ;;
+				--allow-nonatomic) allow_nonatomic=1 ;;
 				--reboot) do_reboot=1 ;;
 				--add)
 					shift; [ $# -gt 0 ] || usage
@@ -482,7 +603,7 @@ case "$cmd" in
 		done
 		[ "$cmd" = "add" ] && [ -z "$add_pkgs" ] && usage
 		[ "$cmd" = "del" ] && [ -z "$del_pkgs" ] && usage
-		rebuild_slot "$world_file" "$add_pkgs" "$del_pkgs" "$dry_run" "$with_boot" "$force" "$do_reboot"
+		rebuild_slot "$world_file" "$add_pkgs" "$del_pkgs" "$dry_run" "$with_boot" "$force" "$allow_nonatomic" "$do_reboot"
 		;;
 	*)
 		usage
