@@ -5,7 +5,9 @@
 mkdir -p /vendor/etc /usr/local/bin
 ln -sfn /data/techo5-store /store
 ln -sfn /data/techo5-store/techo5/audio-algorithms /vendor/etc/audio-algorithms
-[ -x /usr/bin/echod ] && ln -sfn /usr/bin/echod /usr/local/bin/echod
+for _b in echod echo-dsp-play echo-dsp-ctl echo-micd echo-mic-ctl; do
+	[ -x "/usr/bin/${_b}" ] && ln -sfn "/usr/bin/${_b}" "/usr/local/bin/${_b}"
+done
 
 ECHOD_BIN=""
 for b in /usr/bin/echod /usr/local/bin/echod; do

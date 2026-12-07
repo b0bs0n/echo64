@@ -3,7 +3,9 @@
 # Touch /run/echo-mic/hold to pause auto-respawn during debugging or OTA rebuilds.
 
 [ -x /usr/bin/echo-micd ] || exit 0
-mkdir -p /run/echo-mic
+mkdir -p /run/echo-mic /usr/local/bin
+ln -sfn /usr/bin/echo-micd /usr/local/bin/echo-micd
+[ -x /usr/bin/echo-mic-ctl ] && ln -sfn /usr/bin/echo-mic-ctl /usr/local/bin/echo-mic-ctl
 
 (
 	while true; do
