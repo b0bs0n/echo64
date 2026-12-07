@@ -76,6 +76,18 @@ def resign_apk(apk_path: Path, privkey: str, pubkey_name: str) -> None:
     tmp_out.replace(apk_path)
 
 
+def _reject_apk_scripts(apk_path: Path, ctrl_tar_bytes: bytes) -> None:
+    forbidden = {
+        ".pre-install", ".post-install", ".pre-upgrade",
+        ".post-upgrade", ".pre-deinstall", ".post-deinstall", ".trigger",
+    }
+    with tarfile.open(fileobj=io.BytesIO(ctrl_tar_bytes), mode="r:") as tf:
+        for name in tf.getnames():
+            norm = name.removeprefix("./")
+            if norm in forbidden:
+                raise ValueError(f"{apk_path}: unexpected install script/trigger in control stream: {norm}")
+
+
 def verify_echo64_keys_apk(apks: list[Path], expected_keys_dir: Path) -> None:
     expected: dict[str, bytes] = {}
     for p in sorted(expected_keys_dir.glob("*.pub")):
@@ -97,11 +109,12 @@ def verify_echo64_keys_apk(apks: list[Path], expected_keys_dir: Path) -> None:
         streams = streams[1:]
     if len(streams) != 2:
         raise ValueError(f"{key_apks[0]}: expected control+data streams, got {len(streams)}")
+    _reject_apk_scripts(key_apks[0], streams[0][1])
 
     packaged: dict[str, bytes] = {}
     with tarfile.open(fileobj=io.BytesIO(streams[1][1]), mode="r:") as tf:
         for member in tf.getmembers():
-            norm = member.name.lstrip("./")
+            norm = member.name.removeprefix("./")
             if not norm.startswith("etc/apk/keys/"):
                 continue
             if member.isdir():
@@ -144,16 +157,20 @@ def verify_echo64_boot_apks(apks: list[Path], expected_boot_dir: Path) -> None:
             streams = streams[1:]
         if len(streams) != 2:
             raise ValueError(f"{boot_apks[0]}: expected control+data streams, got {len(streams)}")
+        _reject_apk_scripts(boot_apks[0], streams[0][1])
 
         packaged_fit: bytes | None = None
         with tarfile.open(fileobj=io.BytesIO(streams[1][1]), mode="r:") as tf:
             for member in tf.getmembers():
-                norm = member.name.lstrip("./")
+                norm = member.name.removeprefix("./")
+                if member.isdir():
+                    continue
                 if norm == "usr/share/echo64/boot.itb" and member.isfile():
                     fobj = tf.extractfile(member)
                     assert fobj is not None
                     packaged_fit = fobj.read()
-                    break
+                else:
+                    raise ValueError(f"{boot_apks[0]}: unexpected entry in boot apk: {norm}")
 
         if packaged_fit != expected_bytes:
             raise ValueError(

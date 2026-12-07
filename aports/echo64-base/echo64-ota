@@ -6,7 +6,7 @@ set -eu
 ZSTD_LEVEL="${ECHO64_OTA_ZSTD_LEVEL:-3}"
 MKSQUASHFS_MEM_MIB="${ECHO64_OTA_MKSQUASHFS_MEM_MIB:-64}"
 RAM_MARGIN_MIB="${ECHO64_OTA_RAM_MARGIN_MIB:-48}"
-MIN_TMPFS_MIB=140
+MIN_TMPFS_MIB=156
 CRITICAL_LOG="/run/echo64-ota.log"
 CRITICAL_MODE=0
 
@@ -365,6 +365,7 @@ rebuild_slot() {
 	staged_boot_sz=0
 	staged_boot_sha=""
 	boot_is_newer=0
+	boot_target_matched=0
 	if [ "$with_boot" = "1" ]; then
 		mkdir -p "$work/boot"
 		apk --root "$work/boot" --initdb --no-network add >/dev/null
@@ -376,7 +377,7 @@ rebuild_slot() {
 			apk --root "$work/boot" --no-cache \
 				--keys-dir "$work/apk-cfg/keys" \
 				--repositories-file "$work/apk-cfg/repositories" \
-				add -- "$boot_pkg" >/dev/null
+				add --no-scripts -- "$boot_pkg" >/dev/null
 			staged_boot_img="$work/boot/usr/share/echo64/boot.itb"
 			[ -f "$staged_boot_img" ] || { echo "ERROR: ${boot_pkg} did not contain /usr/share/echo64/boot.itb" >&2; exit 1; }
 			read_fdt_totalsize "$staged_boot_img" >/dev/null || { echo "ERROR: ${staged_boot_img} is not a valid FIT image" >&2; exit 1; }
@@ -388,6 +389,16 @@ rebuild_slot() {
 				[ "$staged_boot_sha" != "$cur_boot_sha" ] && boot_is_newer=1
 			else
 				boot_is_newer=1
+			fi
+			# Free staged boot FIT before mksquashfs if target boot volume already matches it
+			tgt_boot_vol_pre="$(find_vol "boot_${target_slot}" || true)"
+			if [ -n "$tgt_boot_vol_pre" ]; then
+				tgt_boot_sha_pre="$(head -c "$staged_boot_sz" "/dev/$tgt_boot_vol_pre" | sha256sum | awk '{print $1}')"
+				if [ "$staged_boot_sha" = "$tgt_boot_sha_pre" ]; then
+					rm -rf "$work/boot"
+					staged_boot_img=""
+					boot_target_matched=1
+				fi
 			fi
 		fi
 	fi
@@ -450,7 +461,9 @@ rebuild_slot() {
 	tgt_boot_vol="$(find_vol "boot_${target_slot}" || true)"
 	[ -n "$tgt_boot_vol" ] || { echo "ERROR: UBI volume 'boot_${target_slot}' not found" >&2; exit 1; }
 	boot_to_flash=""
-	if [ -n "$staged_boot_img" ]; then
+	if [ "$boot_target_matched" = "1" ]; then
+		echo "[ota] boot_${target_slot} already matches staged ${boot_pkg}; skipping boot write."
+	elif [ -n "$staged_boot_img" ]; then
 		tgt_boot_sha="$(head -c "$staged_boot_sz" "/dev/$tgt_boot_vol" | sha256sum | awk '{print $1}')"
 		if [ "$staged_boot_sha" != "$tgt_boot_sha" ]; then
 			boot_to_flash="$staged_boot_img"

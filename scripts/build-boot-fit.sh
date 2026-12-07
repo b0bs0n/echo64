@@ -11,13 +11,13 @@
 #   - Verifies compiled DTBs keep ubi0 at <0x340000 0x1fac0000> and every other
 #     MTD partition strictly read-only.
 #   - Verifies output FIT magic (0xd00dfeed) and size <= 0xD0B000 (13.04 MiB).
-#   - Pins SOURCE_DATE_EPOCH and KBUILD_BUILD_TIMESTAMP from the latest git
-#     commit touching kernel/boot inputs so unchanged boots keep identical
-#     SHA-256 across userspace-only commits (avoiding redundant NAND writes).
+#   - Pins a constant SOURCE_DATE_EPOCH and KBUILD_BUILD_TIMESTAMP so unchanged
+#     boots keep identical SHA-256 across userspace-only commits and rebases
+#     (avoiding redundant NAND writes).
 #
 # Usage:
 #   scripts/build-boot-fit.sh [all | cannoli | churro]
-set -eu
+set -euo pipefail
 
 LINUX_VER="6.12.120"
 LINUX_URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VER}.tar.xz"
@@ -27,6 +27,9 @@ FW_TAG="20250917"
 FW_BASE="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mediatek"
 FW_PR2H_SHA256="534f2152f9b0f48dfcec9c1727b0bab9a3727a655d76d5ec818cc39a55602336"
 FW_N9_SHA256="d8b8488f37f65e41ded9a911950afb000d236b36e5aa94ad9650ad0c3a86fd45"
+
+# Pinned release epoch for deterministic kernel/initramfs/FIT builds (bump deliberately on kernel releases)
+DEFAULT_BOOT_EPOCH="1765000000"
 
 WORK_ROOT="${ECHO64_SRC:-/work}"
 OUT_DIR="${OUT_DIR:-${WORK_ROOT}/out}"
@@ -56,25 +59,17 @@ mkdir -p "${CACHE_DIR}/apk" "${OUT_DIR}"
 
 echo "[boot] Installing kernel & FIT build toolchain..."
 apk add --cache-dir "${CACHE_DIR}/apk" \
-	bc binutils bison cpio curl dtc elfutils-dev findutils flex gcc git \
+	bc binutils bison cpio curl dtc elfutils-dev findutils flex gcc \
 	linux-headers make mtd-utils-ubi musl-dev openssl-dev patch perl tar \
 	u-boot-tools wireless-regdb xz zstd >/dev/null
+echo "[boot] Toolchain: $(apk info -v gcc binutils mtd-utils-ubi u-boot-tools wireless-regdb | tr '\n' ' ')"
 
-# Derive deterministic timestamp from latest commit touching kernel/DTS/initramfs inputs
-if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
-	if [ -e "${WORK_ROOT}/.git" ]; then
-		SOURCE_DATE_EPOCH="$(git -c safe.directory="${WORK_ROOT}" -C "${WORK_ROOT}" \
-			log -1 --format=%ct -- \
-			patches/mt8519-612 configs dts scripts/stage1-init.sh \
-			scripts/build-boot-fit.sh scripts/reboot-bootloader-arm64.S 2>/dev/null || true)"
-	fi
-	[ -n "${SOURCE_DATE_EPOCH:-}" ] || SOURCE_DATE_EPOCH="1765000000"
-fi
-export SOURCE_DATE_EPOCH
-export KBUILD_BUILD_TIMESTAMP="$(date -u -d "@${SOURCE_DATE_EPOCH}" '+%a %b %d %H:%M:%S UTC %Y')"
-export KBUILD_BUILD_USER="echo64"
-export KBUILD_BUILD_HOST="echo64"
-export KBUILD_BUILD_VERSION="1"
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-${DEFAULT_BOOT_EPOCH}}"
+KBUILD_BUILD_TIMESTAMP="$(date -u -d "@${SOURCE_DATE_EPOCH}" '+%a %b %d %H:%M:%S UTC %Y')"
+KBUILD_BUILD_USER="echo64"
+KBUILD_BUILD_HOST="echo64"
+KBUILD_BUILD_VERSION="1"
+export SOURCE_DATE_EPOCH KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST KBUILD_BUILD_VERSION
 echo "[boot] Deterministic build epoch=${SOURCE_DATE_EPOCH} (${KBUILD_BUILD_TIMESTAMP})"
 
 fetch_verified() {
@@ -84,9 +79,17 @@ fetch_verified() {
 	if [ ! -f "${dest}" ]; then
 		echo "[boot] Downloading $(basename "${dest}")..."
 		curl -fsSL --retry 3 --retry-delay 2 -o "${dest}.tmp" "${url}"
+		if ! printf '%s  %s\n' "${expected_sha}" "${dest}.tmp" | sha256sum -c -; then
+			rm -f "${dest}.tmp"
+			return 1
+		fi
 		mv -f "${dest}.tmp" "${dest}"
+	else
+		if ! printf '%s  %s\n' "${expected_sha}" "${dest}" | sha256sum -c -; then
+			rm -f "${dest}"
+			return 1
+		fi
 	fi
-	printf '%s  %s\n' "${expected_sha}" "${dest}" | sha256sum -c -
 }
 
 # 1. Fetch & SHA-256 verify upstream Linux 6.12 tarball and MT7663 firmware
@@ -173,10 +176,18 @@ install -m 0755 "${WORK_ROOT}/scripts/stage1-init.sh" "${INITRD_DIR}/init"
 find "${INITRD_DIR}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 (
 	cd "${INITRD_DIR}"
-	find . | LC_ALL=C sort | cpio --create --format=newc --owner=0:0 --reproducible 2>/dev/null \
+	find . | LC_ALL=C sort | cpio --create --format=newc --owner=0:0 --reproducible --quiet \
 		| zstd -f -19 -T0 -o "${INITRD_OUT}"
 )
-echo "[boot] Stage-1 initramfs: $(ls -lh "${INITRD_OUT}" | awk '{print $5}')"
+# Verify packed initramfs is non-truncated and contains critical stage-1 entrypoints
+INITRD_LIST="$(zstd -dc "${INITRD_OUT}" | cpio -it --quiet | sed 's|^\./||')"
+for req in init bin/busybox usr/sbin/ubiattach usr/sbin/ubiblock lib/ld-musl-aarch64.so.1; do
+	printf '%s\n' "${INITRD_LIST}" | grep -qx "${req}" || {
+		echo "ERROR: stage-1 initramfs ${INITRD_OUT} is missing required entry '${req}'!" >&2
+		exit 1
+	}
+done
+echo "[boot] Stage-1 initramfs verified: $(ls -lh "${INITRD_OUT}" | awk '{print $5}')"
 
 # 4. Build per-board Kernel Image, DTB, safety pre-flight, and FIT .itb
 MAX_FIT_BYTES=$((0xD0B000))
