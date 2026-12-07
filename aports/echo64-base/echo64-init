@@ -99,6 +99,8 @@ export WIFI_MAC BT_MAC
 # Start system D-Bus centrally whenever installed (needed by both BlueZ and Avahi/AirPlay)
 if [ -x /usr/bin/dbus-daemon ]; then
 	mkdir -p /run/dbus
+	grep -q '^messagebus:' /etc/group 2>/dev/null || addgroup -S messagebus 2>/dev/null || true
+	grep -q '^messagebus:' /etc/passwd 2>/dev/null || adduser -S -D -H -h /dev/null -s /sbin/nologin -G messagebus -g messagebus messagebus 2>/dev/null || true
 	dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
 	dbus-daemon --system --fork >/var/log/dbus.log 2>&1 || true
 fi

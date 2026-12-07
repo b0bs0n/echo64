@@ -112,6 +112,12 @@ mount --bind /dev "${ROOTFS_DIR}/dev" 2>/dev/null || true
 mount --bind /proc "${ROOTFS_DIR}/proc" 2>/dev/null || true
 
 apk --root "${ROOTFS_DIR}" --initdb --no-network add >/dev/null
+# Bootstrap alpine-baselayout + busybox first so /etc/passwd, /etc/group, and adduser/addgroup
+# exist before upstream pre-install hooks (e.g. dbus creating 'messagebus') execute.
+apk --root "${ROOTFS_DIR}" --no-cache \
+	--keys-dir "${BUILD_KEYS}" \
+	--repositories-file "${BUILD_REPOS}" \
+	add -- alpine-baselayout busybox >/dev/null
 # shellcheck disable=SC2086
 apk --root "${ROOTFS_DIR}" --no-cache \
 	--keys-dir "${BUILD_KEYS}" \
@@ -119,6 +125,14 @@ apk --root "${ROOTFS_DIR}" --no-cache \
 	add -- ${PKGS}
 
 cleanup_rootfs
+
+# Verify dbus system user was created whenever dbus-daemon is installed
+if [ -x "${ROOTFS_DIR}/usr/bin/dbus-daemon" ]; then
+	grep -q '^messagebus:' "${ROOTFS_DIR}/etc/passwd" || {
+		echo "ERROR: messagebus user missing from /etc/passwd despite dbus-daemon being installed!" >&2
+		exit 1
+	}
+fi
 
 # Verify echo64-keys installed at least one echo64 public key into the rootfs
 if ! ls "${ROOTFS_DIR}/etc/apk/keys"/echo64-*.pub >/dev/null 2>&1; then

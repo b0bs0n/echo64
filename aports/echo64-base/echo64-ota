@@ -285,7 +285,7 @@ rebuild_slot() {
 
 	for p in $del_pkgs; do
 		case "$p" in
-			echo64-base|echo64-keys|echo64-board|echo64-board-cannoli|echo64-board-churro)
+			alpine-baselayout|busybox|echo64-base|echo64-keys|echo64-board|echo64-board-cannoli|echo64-board-churro)
 				echo "ERROR: refusing to remove core package '$p'" >&2
 				exit 1
 				;;
@@ -395,6 +395,9 @@ rebuild_slot() {
 	mkdir -p "$work/root/dev" "$work/root/proc"
 	mount --bind /dev "$work/root/dev"
 	mount --bind /proc "$work/root/proc"
+	# Bootstrap alpine-baselayout + busybox first so /etc/passwd and /etc/group exist
+	# before upstream pre-install hooks (e.g. dbus creating 'messagebus') run.
+	apk --root "$work/root" --no-cache add -- alpine-baselayout busybox >/dev/null
 	# shellcheck disable=SC2086
 	apk --root "$work/root" --no-cache add -- $desired
 	umount "$work/root/dev"

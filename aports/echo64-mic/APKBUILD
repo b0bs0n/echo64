@@ -7,7 +7,7 @@ url="https://github.com/b0bs0n/echo64"
 arch="aarch64"
 license="GPL-2.0-only"
 depends="echo64-base echo64-dsp"
-makedepends="gcc musl-dev linux-headers alsa-lib-dev binutils make"
+makedepends="gcc musl-dev linux-headers alsa-lib-dev binutils make python3"
 source="
 	20-echo-micd.sh
 	20-echo-micd-stop.sh
@@ -40,6 +40,14 @@ check() {
 		test_echo_mic_ring test_echo_mic_dsp
 	./test_echo_mic_ring
 	./test_echo_mic_dsp
+	# Run full synthetic e2e test against a release-flag musl echo-micd to catch stack overflows
+	cp -a echo-micd echo-micd.alsa
+	cc -mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections \
+		-fno-math-errno -fno-trapping-math -fno-signed-zeros -ffp-contract=fast -fassociative-math -freciprocal-math \
+		-Wno-stringop-overflow -Wno-stringop-overread -DMAX_MICS=3 \
+		echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o echo-micd
+	python3 test_echo_mic_e2e.py
+	mv -f echo-micd.alsa echo-micd
 }
 
 package() {

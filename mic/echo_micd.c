@@ -1393,9 +1393,16 @@ int main(int argc, char **argv)
 	/* Publish initial RUNNING state snapshot before launching worker threads. */
 	state_publish(d, 0, 0.0f, 0.0f, 0.0f, 0, 0, 0.0f, 0.0f, 0, d->active_model_gen, 0);
 
+	/* musl's default pthread stack (128 KiB) is too small for FlushLock DSP frames under GCC -O3. */
+	pthread_attr_t th_attr;
+	pthread_attr_init(&th_attr);
+	pthread_attr_setstacksize(&th_attr, 1024u * 1024u);
+
 	pthread_t th_cap, th_proc;
-	if (pthread_create(&th_proc, NULL, proc_thread_main, d) != 0 ||
-	    pthread_create(&th_cap, NULL, capture_thread_main, d) != 0) {
+	int rc_proc = pthread_create(&th_proc, &th_attr, proc_thread_main, d);
+	int rc_cap = (rc_proc == 0) ? pthread_create(&th_cap, &th_attr, capture_thread_main, d) : -1;
+	pthread_attr_destroy(&th_attr);
+	if (rc_proc != 0 || rc_cap != 0) {
 		perror("pthread_create");
 		return 1;
 	}
