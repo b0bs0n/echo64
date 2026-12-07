@@ -3,20 +3,16 @@
 # Assemble a flashable zstd-19 SquashFS rootfs natively on aarch64 Alpine 3.25
 # directly from upstream Alpine + echo64 apk repositories (no --no-scripts hacks).
 #
-# Example:
-#   podman run --rm --platform linux/arm64 -e TARGET_DEVICE=cannoli -e PROFILE=base \
-#     -v "$PWD":/work docker.io/library/alpine:3.25 \
-#     /work/scripts/build-image-from-apk.sh
+# Uses container-local /tmp for rootfs staging (avoids APFS/virtiofs chown issues on macOS),
+# binds /dev and /proc cleanly during package scripts, and preserves real package UIDs/GIDs.
 #
 # Env vars:
 #   TARGET_DEVICE     cannoli | churro (default: cannoli)
-#   PROFILE           base | full (default: base)
-#   EXTRA_PACKAGES    additional apk packages to include (e.g. "techo5-echod techo5-airplay2")
+#   PROFILE           base | techo5 | full (default: base)
+#   EXTRA_PACKAGES    additional apk packages to include
 #   ALPINE_BRANCH     default: v3.25
 #   ALPINE_MIRROR     default: https://dl-cdn.alpinelinux.org/alpine
 #   LOCAL_APK_REPO    local repo dir (default: /work/out/apk-repo/<branch>)
-#   ECHO64_REPO_URL   runtime repo URL written to /etc/apk/repositories in the image
-#                     (default: https://b0bs0n.github.io/echo64/apk/<branch>)
 #   SQFS_OUT          output SquashFS path
 set -eu
 
@@ -27,9 +23,8 @@ ALPINE_BRANCH="${ALPINE_BRANCH:-v3.25}"
 ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 WORK_ROOT="${WORK_ROOT:-/work}"
 LOCAL_APK_REPO="${LOCAL_APK_REPO:-${WORK_ROOT}/out/apk-repo/${ALPINE_BRANCH}}"
-ECHO64_REPO_URL="${ECHO64_REPO_URL:-https://b0bs0n.github.io/echo64/apk/${ALPINE_BRANCH}}"
 SQFS_OUT="${SQFS_OUT:-${WORK_ROOT}/out/system-${TARGET_DEVICE}-${PROFILE}.sqfs}"
-ROOTFS_DIR="${ROOTFS_DIR:-${WORK_ROOT}/work/apk-rootfs-${TARGET_DEVICE}-${PROFILE}}"
+ROOTFS_DIR="${ROOTFS_DIR:-/tmp/apk-rootfs-${TARGET_DEVICE}-${PROFILE}}"
 
 case "${TARGET_DEVICE}" in
 	cannoli|churro) ;;
@@ -46,7 +41,8 @@ fi
 	exit 1
 }
 
-apk add --no-cache squashfs-tools >/dev/null
+mkdir -p "${WORK_ROOT}/work/aports-cache/apk"
+apk add --cache-dir "${WORK_ROOT}/work/aports-cache/apk" squashfs-tools >/dev/null
 
 PKGS="echo64-board-${TARGET_DEVICE}"
 case "${PROFILE}" in
@@ -64,8 +60,15 @@ case "${PROFILE}" in
 esac
 [ -n "${EXTRA_PACKAGES}" ] && PKGS="${PKGS} ${EXTRA_PACKAGES}"
 
+cleanup_rootfs() {
+	umount "${ROOTFS_DIR}/dev" 2>/dev/null || true
+	umount "${ROOTFS_DIR}/proc" 2>/dev/null || true
+}
+trap 'cleanup_rootfs; exit 130' HUP INT TERM
+trap cleanup_rootfs EXIT
+
 rm -rf "${ROOTFS_DIR}"
-mkdir -p "${ROOTFS_DIR}/etc/apk/keys"
+mkdir -p "${ROOTFS_DIR}/etc/apk/keys" "${ROOTFS_DIR}/dev" "${ROOTFS_DIR}/proc"
 
 # Trust official Alpine aarch64 keys + echo64 signing key(s)
 cp -a /etc/apk/keys/* "${ROOTFS_DIR}/etc/apk/keys/"
@@ -76,28 +79,32 @@ for kdir in "${WORK_ROOT}/keys" "${WORK_ROOT}/out/apk-repo/keys"; do
 	done
 done
 
-# Build-time repositories file points to the local signed apk repo
-BUILD_REPOS="${ROOTFS_DIR}/etc/apk/repositories.build"
+# Runtime /etc/apk/repositories contains upstream Alpine; echo64-keys owns /etc/apk/repositories.d/echo64.list
+cat > "${ROOTFS_DIR}/etc/apk/repositories" << EOF
+${ALPINE_MIRROR}/${ALPINE_BRANCH}/main
+${ALPINE_MIRROR}/${ALPINE_BRANCH}/community
+EOF
+
+# Build-time repositories file resolves echo64 packages from LOCAL_APK_REPO without touching remote Pages
+BUILD_REPOS="/tmp/repositories.build.$$"
 cat > "${BUILD_REPOS}" << EOF
 ${ALPINE_MIRROR}/${ALPINE_BRANCH}/main
 ${ALPINE_MIRROR}/${ALPINE_BRANCH}/community
 ${LOCAL_APK_REPO}
 EOF
 
-# Runtime repositories file inside the SquashFS points to the published repo URL
-cat > "${ROOTFS_DIR}/etc/apk/repositories" << EOF
-${ALPINE_MIRROR}/${ALPINE_BRANCH}/main
-${ALPINE_MIRROR}/${ALPINE_BRANCH}/community
-${ECHO64_REPO_URL}
-EOF
-
 echo "[image] Installing packages natively for ${TARGET_DEVICE} (${PROFILE}): ${PKGS}"
+mount --bind /dev "${ROOTFS_DIR}/dev" 2>/dev/null || true
+mount --bind /proc "${ROOTFS_DIR}/proc" 2>/dev/null || true
+
+apk --root "${ROOTFS_DIR}" --initdb --no-network add >/dev/null
 # shellcheck disable=SC2086
-apk --root "${ROOTFS_DIR}" --initdb --no-cache \
+apk --root "${ROOTFS_DIR}" --no-cache \
 	--keys-dir "${ROOTFS_DIR}/etc/apk/keys" \
 	--repositories-file "${BUILD_REPOS}" \
-	add ${PKGS}
+	add -- ${PKGS}
 
+cleanup_rootfs
 rm -f "${BUILD_REPOS}"
 
 # Verify init exists and zero secrets leaked
@@ -105,6 +112,10 @@ rm -f "${BUILD_REPOS}"
 	echo "ERROR: /sbin/echo64-init missing from rootfs!" >&2
 	exit 1
 }
+printf 'board=%s\nprofile=%s\nbuilt=%s\n' \
+	"${TARGET_DEVICE}" "${PROFILE}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+	> "${ROOTFS_DIR}/etc/echo64-release"
+
 rm -f "${ROOTFS_DIR}/root/.ssh/authorized_keys" \
       "${ROOTFS_DIR}/etc/wpa_supplicant/wpa_supplicant.conf" \
       "${ROOTFS_DIR}/etc/dropbear/dropbear_"*_host_key
@@ -113,12 +124,12 @@ rm -rf "${ROOTFS_DIR}/usr/share/doc" "${ROOTFS_DIR}/usr/share/man" \
 
 UNCOMP_MB="$(du -sm "${ROOTFS_DIR}" | awk '{print $1}')"
 echo "[image] Installed package inventory (uncompressed=${UNCOMP_MB} MiB):"
-apk --root "${ROOTFS_DIR}" info -vv | sort
+apk --root "${ROOTFS_DIR}" --no-network info -vv | sort
 
 mkdir -p "$(dirname "${SQFS_OUT}")"
 rm -f "${SQFS_OUT}"
 mksquashfs "${ROOTFS_DIR}" "${SQFS_OUT}" \
-	-comp zstd -Xcompression-level 19 -b 262144 -no-exports -all-root -noappend
+	-comp zstd -Xcompression-level 19 -b 262144 -no-exports -noappend
 
 if unsquashfs -l "${SQFS_OUT}" | grep -Eq '(/authorized_keys|/etc/wpa_supplicant/wpa_supplicant\.conf|/dropbear_.*_host_key)$'; then
 	echo "ERROR: ${SQFS_OUT} contains baked-in credentials or host keys!" >&2

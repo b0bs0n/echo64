@@ -3,25 +3,29 @@
 # Build echo64 Alpine apk packages natively inside an aarch64 alpine:3.25 container
 # and generate a signed static apk repository under /work/out/apk-repo/<branch>/aarch64.
 #
-# Example (on Apple Silicon Mac or ARM64 Linux / GitHub Actions ubuntu-24.04-arm):
-#   podman run --rm --platform linux/arm64 -v "$PWD":/work docker.io/library/alpine:3.25 \
-#     /work/scripts/build-aports.sh
+# Uses container-local /tmp for abuild staging (avoids APFS/virtiofs chown issues on macOS),
+# installs the union of build dependencies once, and runs `abuild -d` so runtime packages
+# (and their post-install hooks) never execute inside the build container.
 #
-# Optional arguments: package directory names under aports/ (default: core set).
 # Optional env vars:
-#   ALPINE_BRANCH    (default: v3.25)
-#   APK_SIGN_KEY     (path to RSA private key; ephemeral dev key generated if omitted)
-#   ECHO64_REPO_URL  (overrides default repo URL embedded in echo64-base/repo.conf)
-#   TECHO5_SRC       (path to techo5 checkout when building techo5-echod)
-#   ECHO64_BOOT_DIR  (directory containing <board>-612-boot-a.itb when building echo64-boot)
+#   ALPINE_BRANCH        (default: v3.25)
+#   APK_SIGN_KEY         (path to RSA private key; ephemeral dev key generated if omitted)
+#   APK_KEY_NAME         (public key basename, default: echo64-2026.rsa.pub)
+#   KEEP_COMMITTED_KEYS  (set to 1 in CI build job to embed committed keys/*.pub for later re-signing)
+#   ECHO64_PKGREL        (override auto-derived git commit count pkgrel)
+#   ECHO64_REPO_URL      (override repo URL written into echo64-keys/echo64.list)
+#   TECHO5_SRC           (path to techo5 checkout when building techo5-echod)
+#   ECHO64_BOOT_DIR      (dir containing <board>-612-boot-a.itb when building echo64-boot)
 set -eu
 
 ALPINE_BRANCH="${ALPINE_BRANCH:-v3.25}"
 WORK_ROOT="${ECHO64_SRC:-/work}"
 APORTS_DIR="${WORK_ROOT}/aports"
 REPO_ROOT="${REPO_ROOT:-${WORK_ROOT}/out/apk-repo/${ALPINE_BRANCH}}"
-WORK_DIR="${WORK_ROOT}/work/aports-build"
+CACHE_DIR="${WORK_ROOT}/work/aports-cache"
+WORK_DIR="${WORK_DIR:-/tmp/aports-build}"
 KEY_DIR="${WORK_DIR}/keys"
+APK_KEY_NAME="${APK_KEY_NAME:-echo64-2026.rsa.pub}"
 
 CORE_PKGS="echo64-keys echo64-firmware-mt7663 echo64-base echo64-dsp echo64-mic echo64-board echo64-bluetooth echo64-debug"
 
@@ -46,86 +50,109 @@ if [ "$(uname -m)" != "aarch64" ]; then
 	exit 1
 fi
 
-echo "[aports] Installing abuild toolchain..."
-mkdir -p "${WORK_ROOT}/work/apk-cache"
-apk add --cache-dir "${WORK_ROOT}/work/apk-cache" alpine-sdk sudo >/dev/null
+mkdir -p "${CACHE_DIR}/apk" "${CACHE_DIR}/distfiles" "${CACHE_DIR}/go-cache" "${CACHE_DIR}/gomod-cache"
 
-# Prepare unprivileged builder user required by abuild
+# Compute build-time makedepends union for requested packages so abuild -d runs cleanly once
+BUILD_TOOLS="alpine-sdk sudo python3 linux-headers alsa-lib-dev alsa-plugins"
+for pkg in ${PKGS}; do
+	case "$pkg" in
+		techo5-airplay2)
+			BUILD_TOOLS="${BUILD_TOOLS} autoconf automake avahi-dev libconfig-dev libgcrypt-dev libplist-dev libplist-util libsodium-dev libtool openssl-dev pkgconf popt-dev soxr-dev util-linux-dev xxd"
+			;;
+		techo5-echod)
+			BUILD_TOOLS="${BUILD_TOOLS} go"
+			;;
+	esac
+done
+
+echo "[aports] Installing build toolchain..."
+# shellcheck disable=SC2086
+apk add --cache-dir "${CACHE_DIR}/apk" ${BUILD_TOOLS} >/dev/null
+
+# Derive monotonic pkgrel from git commit count unless explicitly overridden
+if [ -z "${ECHO64_PKGREL:-}" ]; then
+	if [ -d "${WORK_ROOT}/.git" ]; then
+		ECHO64_PKGREL="$(git -C "${WORK_ROOT}" rev-list --count HEAD 2>/dev/null || echo 0)"
+	else
+		ECHO64_PKGREL="0"
+	fi
+fi
+echo "[aports] Using pkgrel=${ECHO64_PKGREL}"
+
 if ! id builder >/dev/null 2>&1; then
 	adduser -D -G abuild builder
 	echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
 	chmod 440 /etc/sudoers.d/builder
 fi
 
-mkdir -p "${REPO_ROOT}" "${WORK_DIR}/stage" "${KEY_DIR}"
+rm -rf "${WORK_DIR}"
+mkdir -p "${REPO_ROOT}/aarch64" "${WORK_DIR}/stage/echo64" "${WORK_DIR}/packages/echo64/aarch64" "${KEY_DIR}"
 
-# Configure signing key (supplied or ephemeral dev key)
+# Configure signing key (supplied real key or ephemeral dev key)
+KEY_STEM="${APK_KEY_NAME%.pub}"
 if [ -n "${APK_SIGN_KEY:-}" ]; then
 	[ -r "${APK_SIGN_KEY}" ] || { echo "ERROR: APK_SIGN_KEY not readable: ${APK_SIGN_KEY}" >&2; exit 1; }
-	[ -r "${APK_SIGN_KEY}.pub" ] || { echo "ERROR: public key missing: ${APK_SIGN_KEY}.pub" >&2; exit 1; }
-	cp "${APK_SIGN_KEY}" "${KEY_DIR}/echo64.rsa"
-	cp "${APK_SIGN_KEY}.pub" "${KEY_DIR}/echo64.rsa.pub"
-else
-	if [ ! -f "${KEY_DIR}/echo64.rsa" ]; then
-		echo "[aports] Generating ephemeral dev signing key in ${KEY_DIR}..."
-		openssl genrsa -out "${KEY_DIR}/echo64.rsa" 2048 2>/dev/null
-		openssl rsa -in "${KEY_DIR}/echo64.rsa" -pubout -out "${KEY_DIR}/echo64.rsa.pub" 2>/dev/null
+	cp "${APK_SIGN_KEY}" "${KEY_DIR}/${KEY_STEM}"
+	openssl rsa -in "${KEY_DIR}/${KEY_STEM}" -pubout -out "${KEY_DIR}/${APK_KEY_NAME}" 2>/dev/null
+	if [ -f "${WORK_ROOT}/keys/${APK_KEY_NAME}" ]; then
+		cmp -s "${WORK_ROOT}/keys/${APK_KEY_NAME}" "${KEY_DIR}/${APK_KEY_NAME}" || {
+			echo "ERROR: ${WORK_ROOT}/keys/${APK_KEY_NAME} does not match APK_SIGN_KEY!" >&2
+			exit 1
+		}
 	fi
+else
+	if [ ! -f "${CACHE_DIR}/${KEY_STEM}" ]; then
+		echo "[aports] Generating ephemeral 4096-bit dev key (${APK_KEY_NAME})..."
+		openssl genrsa -out "${CACHE_DIR}/${KEY_STEM}" 4096 2>/dev/null
+		openssl rsa -in "${CACHE_DIR}/${KEY_STEM}" -pubout -out "${CACHE_DIR}/${APK_KEY_NAME}" 2>/dev/null
+	fi
+	cp "${CACHE_DIR}/${KEY_STEM}" "${KEY_DIR}/${KEY_STEM}"
+	cp "${CACHE_DIR}/${APK_KEY_NAME}" "${KEY_DIR}/${APK_KEY_NAME}"
 fi
-chmod 600 "${KEY_DIR}/echo64.rsa"
-chmod 644 "${KEY_DIR}/echo64.rsa.pub"
-cp "${KEY_DIR}/echo64.rsa.pub" /etc/apk/keys/echo64.rsa.pub
+chmod 600 "${KEY_DIR}/${KEY_STEM}"
+chmod 644 "${KEY_DIR}/${APK_KEY_NAME}"
+cp "${KEY_DIR}/${APK_KEY_NAME}" "/etc/apk/keys/${APK_KEY_NAME}"
+
+# Determine which public keys echo64-keys packages into /etc/apk/keys/
+mkdir -p "${WORK_DIR}/stage/keys"
+if [ -d "${WORK_ROOT}/keys" ] && ls "${WORK_ROOT}/keys"/*.pub >/dev/null 2>&1; then
+	cp "${WORK_ROOT}/keys"/*.pub "${WORK_DIR}/stage/keys/"
+	if [ -z "${APK_SIGN_KEY:-}" ] && [ "${KEEP_COMMITTED_KEYS:-0}" != "1" ]; then
+		echo "[aports] Note: committed keys/*.pub present without APK_SIGN_KEY; adding ephemeral key for local dev verification."
+		cp "${KEY_DIR}/${APK_KEY_NAME}" "${WORK_DIR}/stage/keys/${APK_KEY_NAME}"
+	fi
+else
+	cp "${KEY_DIR}/${APK_KEY_NAME}" "${WORK_DIR}/stage/keys/${APK_KEY_NAME}"
+fi
 
 mkdir -p "${WORK_ROOT}/out/apk-repo/keys"
-cp "${KEY_DIR}/echo64.rsa.pub" "${WORK_ROOT}/out/apk-repo/keys/echo64.rsa.pub"
+cp "${KEY_DIR}/${APK_KEY_NAME}" "${WORK_ROOT}/out/apk-repo/keys/${APK_KEY_NAME}"
 
-# Configure abuild for builder user
 mkdir -p /home/builder/.abuild
-cp "${KEY_DIR}/echo64.rsa" /home/builder/.abuild/echo64.rsa
-cp "${KEY_DIR}/echo64.rsa.pub" /home/builder/.abuild/echo64.rsa.pub
+cp "${KEY_DIR}/${KEY_STEM}" "/home/builder/.abuild/${KEY_STEM}"
+cp "${KEY_DIR}/${APK_KEY_NAME}" "/home/builder/.abuild/${APK_KEY_NAME}"
 cat > /home/builder/.abuild/abuild.conf << EOF
 PACKAGER="Louis <louis@dnge.de>"
-PACKAGER_PRIVKEY="/home/builder/.abuild/echo64.rsa"
+PACKAGER_PRIVKEY="/home/builder/.abuild/${KEY_STEM}"
 REPODEST="${WORK_DIR}/packages"
-SRCDEST="${WORK_DIR}/distfiles"
+SRCDEST="${CACHE_DIR}/distfiles"
 JOBS="$(nproc)"
 EOF
 
-mkdir -p "${WORK_DIR}/packages/echo64/aarch64" "${WORK_DIR}/distfiles" \
-	"${WORK_DIR}/go-cache" "${WORK_DIR}/gomod-cache"
-chown -R builder:abuild /home/builder/.abuild "${WORK_DIR}"
-
-# Stage aports into writable directory so abuild checksum never dirties the git working tree
-rm -rf "${WORK_DIR}/stage/echo64"
-mkdir -p "${WORK_DIR}/stage/echo64"
+# Stage aports into container-local /tmp so abuild never mutates /work
 cp -a "${APORTS_DIR}"/. "${WORK_DIR}/stage/echo64/"
-
-# Use repo keys/ if committed, otherwise embed the ephemeral dev pubkey into echo64-base
-if [ -d "${WORK_ROOT}/keys" ] && ls "${WORK_ROOT}/keys"/*.pub >/dev/null 2>&1; then
-	ECHO64_KEY_DIR="${WORK_ROOT}/keys"
-else
-	mkdir -p "${WORK_DIR}/stage/keys"
-	cp "${KEY_DIR}/echo64.rsa.pub" "${WORK_DIR}/stage/keys/echo64.rsa.pub"
-	ECHO64_KEY_DIR="${WORK_DIR}/stage/keys"
-fi
-
 if [ -n "${ECHO64_REPO_URL:-}" ]; then
-	printf 'ECHO64_REPO_URL="%s"\n' "${ECHO64_REPO_URL}" \
-		> "${WORK_DIR}/stage/echo64/echo64-keys/repo.conf"
+	printf '%s\n' "${ECHO64_REPO_URL}" > "${WORK_DIR}/stage/echo64/echo64-keys/echo64.list"
 fi
-chown -R builder:abuild "${WORK_DIR}/stage"
 
-LOCAL_REPO_LINE="${WORK_DIR}/packages/echo64"
-
-# If running an incremental build against an existing local repo, register it and pin echo64-keys
-if [ -f "${LOCAL_REPO_LINE}/aarch64/APKINDEX.tar.gz" ]; then
-	grep -qxF "${LOCAL_REPO_LINE}" /etc/apk/repositories || \
-		printf '%s\n' "${LOCAL_REPO_LINE}" >> /etc/apk/repositories
-	if ls "${WORK_DIR}/packages/echo64/aarch64"/echo64-keys-*.apk >/dev/null 2>&1; then
-		rm -f /etc/apk/keys/echo64.rsa.pub
-		apk add --no-cache --allow-untrusted "${WORK_DIR}/packages/echo64/aarch64"/echo64-keys-*.apk >/dev/null
+# Inject monotonic pkgrel into staged APKBUILDs
+for p in ${PKGS}; do
+	if [ -f "${WORK_DIR}/stage/echo64/${p}/APKBUILD" ]; then
+		sed -i "s/^pkgrel=.*/pkgrel=${ECHO64_PKGREL}/" "${WORK_DIR}/stage/echo64/${p}/APKBUILD"
 	fi
-fi
+done
+
+chown -R builder:abuild /home/builder/.abuild "${WORK_DIR}" "${CACHE_DIR}"
 
 for pkg in ${PKGS}; do
 	pdir="${WORK_DIR}/stage/echo64/${pkg}"
@@ -133,37 +160,27 @@ for pkg in ${PKGS}; do
 		echo "ERROR: APKBUILD not found for package '${pkg}' (${pdir})" >&2
 		exit 1
 	fi
-	echo "[aports] === Building ${pkg} ==="
+	echo "[aports] === Building ${pkg} (pkgrel=${ECHO64_PKGREL}) ==="
 	su -s /bin/sh builder -c "
 		set -eu
 		export ECHO64_SRC='${WORK_ROOT}'
-		export ECHO64_KEY_DIR='${ECHO64_KEY_DIR}'
+		export ECHO64_KEY_DIR='${WORK_DIR}/stage/keys'
 		export TECHO5_SRC='${TECHO5_SRC:-}'
 		export ECHO64_BOOT_DIR='${ECHO64_BOOT_DIR:-${WORK_ROOT}/out}'
-		export GOCACHE='${WORK_DIR}/go-cache'
-		export GOMODCACHE='${WORK_DIR}/gomod-cache'
+		export GOCACHE='${CACHE_DIR}/go-cache'
+		export GOMODCACHE='${CACHE_DIR}/gomod-cache'
 		cd '${pdir}'
 		abuild checksum
-		abuild -r -f
+		abuild -d -f
 	"
-	# Register local repo as soon as the first package creates APKINDEX.tar.gz
-	if [ -f "${LOCAL_REPO_LINE}/aarch64/APKINDEX.tar.gz" ]; then
-		grep -qxF "${LOCAL_REPO_LINE}" /etc/apk/repositories || \
-			printf '%s\n' "${LOCAL_REPO_LINE}" >> /etc/apk/repositories
-	fi
-	# Pin echo64-keys into container world so purging echo64-base never removes the signing pubkey
-	if [ "${pkg}" = "echo64-keys" ]; then
-		rm -f /etc/apk/keys/echo64.rsa.pub
-		apk add --no-cache --allow-untrusted "${WORK_DIR}/packages/echo64/aarch64"/echo64-keys-*.apk >/dev/null
-	fi
 done
 
 # Publish flat standard Alpine repo structure: out/apk-repo/<branch>/aarch64/
-rm -rf "${REPO_ROOT}/aarch64"
-mkdir -p "${REPO_ROOT}/aarch64"
 cp -a "${WORK_DIR}/packages/echo64/aarch64"/*.apk "${REPO_ROOT}/aarch64/"
-apk index --rewrite-arch aarch64 -o "${REPO_ROOT}/aarch64/APKINDEX.tar.gz" "${REPO_ROOT}/aarch64"/*.apk
-abuild-sign -k "${KEY_DIR}/echo64.rsa" "${REPO_ROOT}/aarch64/APKINDEX.tar.gz"
+python3 "${WORK_ROOT}/scripts/sign-apk-repo.py" \
+	--repo-dir "${REPO_ROOT}/aarch64" \
+	--privkey "${KEY_DIR}/${KEY_STEM}" \
+	--pubkey-name "${APK_KEY_NAME}"
 
 echo "[aports] Built signed apk repo at ${REPO_ROOT}/aarch64:"
 ls -lh "${REPO_ROOT}/aarch64/"

@@ -1,11 +1,17 @@
 #!/bin/sh
-# Start D-Bus, BlueZ (with factory BDADDR from BT_MAC), and bluez-alsa.
+# Configure persistent /data BlueZ state & loudspeaker class on overlayfs, then
+# start BlueZ (with factory BDADDR from BT_MAC) and bluez-alsa.
+# System D-Bus is started centrally by echo64-init.
 
-mkdir -p /run/dbus
-if [ -x /usr/bin/dbus-daemon ]; then
-	dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
-	dbus-daemon --system --fork >/var/log/dbus.log 2>&1 || true
+if [ -f /etc/bluetooth/main.conf ]; then
+	sed -i 's/^#Class = .*/Class = 0x000414/' /etc/bluetooth/main.conf 2>/dev/null || true
 fi
+
+mkdir -p /var/lib /usr/var/lib
+rm -rf /var/lib/bluetooth /var/lib/bluealsa /usr/var/lib/bluealsa
+ln -sfn /data/techo5-linux/bluetooth/bluez /var/lib/bluetooth
+ln -sfn /data/techo5-linux/bluetooth/bluealsa /var/lib/bluealsa
+ln -sfn /data/techo5-linux/bluetooth/bluealsa /usr/var/lib/bluealsa
 
 if [ -x /usr/lib/bluetooth/bluetoothd ]; then
 	/usr/lib/bluetooth/bluetoothd -E >/var/log/bluetoothd.log 2>&1 &

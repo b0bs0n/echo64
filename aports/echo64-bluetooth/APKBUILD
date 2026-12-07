@@ -13,7 +13,6 @@ depends="
 	dbus
 	echo64-base
 "
-install="$pkgname.post-install"
 options="!check !tracedeps"
 source="
 	10-bluetooth.sh

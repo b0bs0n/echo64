@@ -2,26 +2,33 @@
 pkgname=echo64-keys
 pkgver=0.1.0
 pkgrel=0
-pkgdesc="Public apk repository signing key and repo config for echo64"
+pkgdesc="Public apk repository signing keys and repository entry for echo64"
 url="https://github.com/b0bs0n/echo64"
 arch="noarch"
 license="GPL-2.0-only"
 options="!check !tracedeps"
-source="repo.conf"
+source="echo64.list"
 
 _src_root() {
 	printf '%s\n' "${ECHO64_SRC:-$startdir/../..}"
 }
 
 package() {
-	install -Dm644 "$srcdir/repo.conf" "$pkgdir/etc/echo64/repo.conf"
+	install -Dm644 "$srcdir/echo64.list" \
+		"$pkgdir/etc/apk/repositories.d/echo64.list"
 
 	local kdir="${ECHO64_KEY_DIR:-$(_src_root)/keys}"
+	local found=0
 	if [ -d "$kdir" ]; then
 		local k
 		for k in "$kdir"/*.pub; do
 			[ -f "$k" ] || continue
 			install -Dm644 "$k" "$pkgdir/etc/apk/keys/$(basename "$k")"
+			found=1
 		done
+	fi
+	if [ "$found" != "1" ]; then
+		error "No *.pub signing key found in $kdir"
+		return 1
 	fi
 }

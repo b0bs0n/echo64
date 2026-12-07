@@ -1,5 +1,11 @@
 #!/bin/sh
-# Supervise 64-bit echod. Touch /run/techo5/hold to pause auto-respawn.
+# Wire runtime /data symlinks on overlayfs and supervise 64-bit echod.
+# Touch /run/techo5/hold to pause auto-respawn.
+
+mkdir -p /vendor/etc /usr/local/bin
+ln -sfn /data/techo5-store /store
+ln -sfn /data/techo5-store/techo5/audio-algorithms /vendor/etc/audio-algorithms
+[ -x /usr/bin/echod ] && ln -sfn /usr/bin/echod /usr/local/bin/echod
 
 ECHOD_BIN=""
 for b in /usr/bin/echod /usr/local/bin/echod; do

@@ -8,7 +8,6 @@ arch="aarch64"
 license="GPL-3.0-only"
 depends="echo64-base"
 makedepends="go"
-install="$pkgname.post-install"
 subpackages="
 	$pkgname-cannoli
 	$pkgname-churro
@@ -27,7 +26,7 @@ build() {
 	mkdir -p "$builddir"
 	(
 		cd "${TECHO5_SRC}/echod"
-		export GOTOOLCHAIN=auto
+		export GOTOOLCHAIN=local
 		CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
 			go build -tags "dot,cannoli" -ldflags "-s -w" \
 			-o "$builddir/echod-cannoli" ./cmd/echod

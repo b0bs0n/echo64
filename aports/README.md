@@ -1,27 +1,27 @@
 # echo64 Alpine `apk` Packages (`aports/`)
 
-Native `aarch64` Alpine Linux 3.25 `APKBUILD` recipes for composing `echo64` SquashFS images and running on-device A/B updates via `echo64-ota` (`upgrade` / `add` / `del` / `rebuild`).
+Native `aarch64` Alpine Linux 3.25 `APKBUILD` recipes for composing `echo64` SquashFS images and running on-device A/B updates via `echo64-ota` (`rebuild` / `upgrade` / `add` / `del`).
 
 ## Packages
 
 | Package | Description |
 |---|---|
-| `echo64-keys` | Public signing key (`/etc/apk/keys/echo64.rsa.pub`) and default repo config (`/etc/echo64/repo.conf`). |
-| `echo64-firmware-mt7663` | Upstream `linux-firmware` `mt7663pr2h.bin` and `mt7663_n9_v3.bin` (SHA-256 verified) under `/lib/firmware/mediatek/`. |
-| `echo64-base` | `/usr/bin/echo64-init` (+ `/sbin/{echo64-init,cannoli-init}` relative symlinks), `echo64-ota`, `echo64-leds`, `echo64-mic-init`, `lsubi`, `wifi-connect`, `reboot-bootloader`, `/etc/echo64/{services.d,shutdown.d}/`, `90-firstboot-ota.sh`, plus `mtd-utils-ubi` and `squashfs-tools`. |
-| `echo64-dsp` (`-cannoli`, `-churro`) | ARMv8 NEON ALSA `extplug` playback DSP plugins, `echo-dsp-ctl`, `echo-dsp-play`, `speexrate`, and `/etc/alsa/conf.d/50-echo-dsp.conf`. Board subpackage is auto-selected via `install_if`. |
-| `echo64-mic` | `echo-micd` (unified UL9 capture + FlushLock v2 NEON AEC/BF), `echo-mic-ctl`, `libasound_module_pcm_echo_mic.so`, `/etc/alsa/conf.d/60-echo-mic.conf` (upgrades `pcm.!default` to `asym`), and service hooks. |
-| `echo64-board` (`-cannoli`, `-churro`) | Mutually exclusive board profiles pulling `echo64-base`, board DSP, and `echo64-mic`. |
-| `echo64-bluetooth` | Optional Bluetooth A2DP speaker stack (`dbus`, `bluez`, `bluez-btmgmt`, `bluez-alsa`) + `/data` persistence symlinks. |
+| `echo64-keys` | Rotatable public signing key(s) under `/etc/apk/keys/` (`echo64-2026.rsa.pub`) and `/etc/apk/repositories.d/echo64.list`. |
+| `echo64-firmware-mt7663` | Tag-pinned (`20250917`) upstream `linux-firmware` `mt7663pr2h.bin` and `mt7663_n9_v3.bin` (SHA-256 verified) under `/lib/firmware/mediatek/`. |
+| `echo64-base` | `/sbin/echo64-init` (+ `/sbin/cannoli-init` symlink), `/sbin/reboot-bootloader`, `/usr/bin/echo64-slot-ctl` (atomic `UBI_IOCEBCH` LEB-3 `uboot_a` switcher), `echo64-ota`, `echo64-leds`, `echo64-mic-init`, `lsubi`, `wifi-connect`, `/etc/echo64/{services.d,shutdown.d}/`, `90-firstboot-ota.sh`, plus `mtd-utils-ubi` and `squashfs-tools`. |
+| `echo64-dsp` (`-cannoli`, `-churro`) | ARMv8 NEON ALSA `extplug` playback DSP plugins, `echo-dsp-ctl`, `echo-dsp-play`, depending on Alpine's `alsa-plugins` (for `speexrate`). |
+| `echo64-mic` | `echo-micd` (unified UL9 capture + FlushLock v2 NEON AEC/BF), `echo-mic-ctl`, `libasound_module_pcm_echo_mic.so`, and service/shutdown hooks. |
+| `echo64-board` (`-cannoli`, `-churro`) | Mutually exclusive board profiles pulling `echo64-base`, board DSP, `echo64-mic`, and installing the single unified `/etc/alsa/conf.d/50-echo64.conf` (from `mic/asound.<board>.mic.conf`). |
+| `echo64-bluetooth` | Optional Bluetooth A2DP speaker stack (`bluez`, `bluez-btmgmt`, `bluez-alsa`, `dbus`) + runtime `/data` persistence hook. |
 | `echo64-debug` | Optional diagnostics metapackage (`htop`, `nano`, `curl`, `less`, `file`, `i2c-tools`, `usbutils`, `fastfetch`). |
-| `techo5-airplay2` | AirPlay 2 `techo5-shairport-sync` 5.6.3 (static minimal FFmpeg ALAC/AAC) + `techo5-nqptp` 1.2.9 (SHM ABI verified) + `streaming`/`inet` user/group + `/usr/local/bin/techo5-*` compat symlinks. |
-| `techo5-echod` (`-cannoli`, `-churro`) | Board-agnostic `techo5-echod` meta + board-specific Go binaries auto-selected via `install_if`, plus service/shutdown hooks. |
-| `echo64-boot` (`-cannoli`, `-churro`) | Signed `boot.itb` FIT packages fetched by `echo64-ota upgrade` via `apk fetch` (never installed into `system_<slot>`). |
+| `techo5-airplay2` | AirPlay 2 `techo5-shairport-sync` 5.6.3 (static minimal FFmpeg ALAC/AAC) + `techo5-nqptp` 1.2.9 (SHM ABI verified) + `dbus`/`avahi` + `streaming`/`inet` user/group + runtime `/usr/local/bin/techo5-*` symlinks. |
+| `techo5-echod` (`-cannoli`, `-churro`) | Board-agnostic `techo5-echod` meta + board-specific Go binaries (`GOTOOLCHAIN=local`) auto-selected via `install_if`, plus service/shutdown hooks. |
+| `echo64-boot` (`-cannoli`, `-churro`) | Signed `boot.itb` FIT packages installed into a temporary staging dir by `echo64-ota rebuild --with-boot` (never baked into `system_<slot>`). |
 
 ## Local Build (`aarch64` container)
 
 ```sh
-# 1. Build core packages (or pass `all` with TECHO5_SRC mounted for AirPlay 2 + echod)
+# 1. Build all packages (including techo5-airplay2 and techo5-echod)
 docker run --rm --platform linux/arm64 \
   -v "$PWD":/work \
   -v /path/to/techo5:/techo5:ro \
@@ -38,19 +38,37 @@ docker run --rm --platform linux/arm64 \
   /work/scripts/build-image-from-apk.sh
 ```
 
-## Signing Key & Publishing to GitHub Pages
+## Signing Key, Key Rotation & Publishing to GitHub Pages
 
-1. Generate a persistent 2048-bit RSA signing key pair locally (keep the private key out of git — `*.rsa` is gitignored):
+1. Generate a persistent 4096-bit RSA signing key pair locally (keep the private key out of git — `*.rsa` is gitignored):
    ```sh
-   openssl genrsa -out echo64.rsa 2048
-   openssl rsa -in echo64.rsa -pubout -out keys/echo64.rsa.pub
+   openssl genrsa -out echo64-2026.rsa 4096
+   openssl rsa -in echo64-2026.rsa -pubout -out keys/echo64-2026.rsa.pub
    ```
-2. Commit `keys/echo64.rsa.pub` to the repository.
-3. Add the contents of `echo64.rsa` as the repository secret **`APK_SIGN_KEY`** and enable **GitHub Pages** (Source: *GitHub Actions*).
-4. Push to `main` (or trigger `.github/workflows/apk-repo.yml` manually). The signed repo publishes at:
+2. Commit `keys/echo64-2026.rsa.pub` to the repository.
+3. Add the contents of `echo64-2026.rsa` as the repository secret **`APK_SIGN_KEY`** and enable **GitHub Pages** (Source: *GitHub Actions*).
+4. Push to `main` (or trigger `.github/workflows/apk-repo.yml` manually). Packages compile in an unprivileged job without `APK_SIGN_KEY`, then a separate isolated signing job re-signs all `.apk`s + `APKINDEX.tar.gz` and publishes at:
    `https://b0bs0n.github.io/echo64/apk/v3.25`
+5. **Key rotation:** Commit the new `keys/echo64-<year>.rsa.pub` alongside the old `.pub` key first so devices receive both keys via `echo64-keys`, then update `APK_KEY_NAME` and `APK_SIGN_KEY` in CI.
 
 ## Switching to a Custom Repo Server Later
 
-- **For new builds:** edit `ECHO64_REPO_URL` in `aports/echo64-keys/repo.conf` (or pass `-e ECHO64_REPO_URL=...` to `build-aports.sh` / `build-image-from-apk.sh`).
-- **On existing devices:** update the `echo64` line in `/etc/apk/repositories` (or publish a redirect/transition `echo64-keys` update).
+- **For new builds and existing devices:** edit `aports/echo64-keys/echo64.list` and publish an updated `echo64-keys` package. Because `apk 3.0+` reads `/etc/apk/repositories.d/echo64.list` directly, updating `echo64-keys` migrates devices cleanly.
+
+## Migrating from Classic `system-alpine-3.25.sqfs`
+
+Units currently running the classic `build-alpine-rootfs.sh` image do not yet have `echo64-ota` or the `echo64` apk key. Migrate once over Wi-Fi into the inactive A/B slot:
+
+```sh
+scp out/cannoli-612-boot-a.itb out/system-cannoli-techo5.sqfs root@<ECHO_IP>:/tmp/
+ssh root@<ECHO_IP> '
+  set -e
+  cannoli-ota status
+  cannoli-ota flash-slot <inactive_a_or_b> /tmp/cannoli-612-boot-a.itb /tmp/system-cannoli-techo5.sqfs
+  rm -f /tmp/cannoli-612-boot-a.itb /tmp/system-cannoli-techo5.sqfs
+  cannoli-ota set-default <inactive_a_or_b>
+  reboot
+'
+```
+
+After rebooting into the apk-built slot, future updates and package changes run directly on the device with `echo64-ota upgrade`, `echo64-ota add <pkg>`, and `echo64-ota del <pkg>`.

@@ -2,7 +2,7 @@
 pkgname=echo64-board
 pkgver=0.1.0
 pkgrel=0
-pkgdesc="Board profiles for echo64 MT8519 smart speakers (cannoli, churro)"
+pkgdesc="Board profiles and unified ALSA routing for echo64 MT8519 smart speakers"
 url="https://github.com/b0bs0n/echo64"
 arch="noarch"
 license="GPL-2.0-only"
@@ -16,6 +16,10 @@ subpackages="
 	$pkgname-churro
 "
 
+_src_root() {
+	printf '%s\n' "${ECHO64_SRC:-$startdir/../..}"
+}
+
 package() {
 	# Meta parent package; install echo64-board-cannoli or echo64-board-churro.
 	mkdir -p "$pkgdir"
@@ -24,10 +28,11 @@ package() {
 cannoli() {
 	pkgdesc="Echo Dot 5th Gen (cannoli) board profile for echo64"
 	depends="echo64-base echo64-dsp-cannoli echo64-mic !echo64-board-churro"
-	provides="echo64-board-target"
 
 	mkdir -p "$subpkgdir/etc" "$subpkgdir/usr/bin"
 	echo "cannoli" > "$subpkgdir/etc/echo64-board"
+	install -Dm644 "$(_src_root)/mic/asound.cannoli.mic.conf" \
+		"$subpkgdir/etc/alsa/conf.d/50-echo64.conf"
 	ln -sf echo64-ota "$subpkgdir/usr/bin/cannoli-ota"
 	ln -sf echo64-leds "$subpkgdir/usr/bin/cannoli-leds"
 	ln -sf echo64-mic-init "$subpkgdir/usr/bin/cannoli-mic-init"
@@ -36,10 +41,11 @@ cannoli() {
 churro() {
 	pkgdesc="Echo Pop 1st Gen (churro) board profile for echo64"
 	depends="echo64-base echo64-dsp-churro echo64-mic !echo64-board-cannoli"
-	provides="echo64-board-target"
 
 	mkdir -p "$subpkgdir/etc" "$subpkgdir/usr/bin"
 	echo "churro" > "$subpkgdir/etc/echo64-board"
+	install -Dm644 "$(_src_root)/mic/asound.churro.mic.conf" \
+		"$subpkgdir/etc/alsa/conf.d/50-echo64.conf"
 	ln -sf echo64-ota "$subpkgdir/usr/bin/churro-ota"
 	ln -sf echo64-ota "$subpkgdir/usr/bin/cannoli-ota"
 	ln -sf echo64-leds "$subpkgdir/usr/bin/churro-leds"

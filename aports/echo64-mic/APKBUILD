@@ -7,9 +7,8 @@ url="https://github.com/b0bs0n/echo64"
 arch="aarch64"
 license="GPL-2.0-only"
 depends="echo64-base echo64-dsp"
-makedepends="gcc musl-dev linux-headers alsa-lib-dev binutils"
+makedepends="gcc musl-dev linux-headers alsa-lib-dev binutils make"
 source="
-	60-echo-mic.conf
 	20-echo-micd.sh
 	20-echo-micd-stop.sh
 "
@@ -24,24 +23,7 @@ prepare() {
 }
 
 build() {
-	cd "$builddir"
-	local common="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections"
-
-	cc $common -static -Wl,--gc-sections -Wl,-s \
-		echo_mic_ctl.c -lm -o echo-mic-ctl
-
-	cc $common \
-		-fno-math-errno -fno-trapping-math -fno-signed-zeros -ffp-contract=fast \
-		-fassociative-math -freciprocal-math \
-		-Wno-stringop-overflow -Wno-stringop-overread \
-		-DECHO_MIC_USE_ALSA -DMAX_MICS=3 \
-		-Wl,--gc-sections -Wl,-s \
-		echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c \
-		-lasound -lm -lpthread -o echo-micd
-
-	cc $common -fPIC -DPIC -fvisibility=hidden -shared \
-		-Wl,--gc-sections -Wl,-s \
-		alsa_ioplug_echo_mic.c -lasound -o libasound_module_pcm_echo_mic.so
+	make -C "$builddir" release
 }
 
 check() {
@@ -53,15 +35,10 @@ check() {
 		error "$so references snd_dlsym_start (missing -DPIC)"
 		return 1
 	fi
-
-	cc -mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 \
-		test_echo_mic_ring.c -lpthread -o test_echo_mic_ring
+	make -C "$builddir" SAN="" \
+		CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 -Wno-stringop-overflow -Wno-stringop-overread" \
+		test_echo_mic_ring test_echo_mic_dsp
 	./test_echo_mic_ring
-
-	cc -mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 \
-		-Wno-stringop-overflow -Wno-stringop-overread -DMAX_MICS=3 \
-		test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_flushlock.c \
-		-lm -lpthread -o test_echo_mic_dsp
 	./test_echo_mic_dsp
 }
 
@@ -71,8 +48,6 @@ package() {
 	install -Dm755 echo-mic-ctl "$pkgdir/usr/bin/echo-mic-ctl"
 	install -Dm755 libasound_module_pcm_echo_mic.so \
 		"$pkgdir/usr/lib/alsa-lib/libasound_module_pcm_echo_mic.so"
-	install -Dm644 "$srcdir/60-echo-mic.conf" \
-		"$pkgdir/etc/alsa/conf.d/60-echo-mic.conf"
 	install -Dm755 "$srcdir/20-echo-micd.sh" \
 		"$pkgdir/etc/echo64/services.d/20-echo-micd.sh"
 	install -Dm755 "$srcdir/20-echo-micd-stop.sh" \

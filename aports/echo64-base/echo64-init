@@ -8,7 +8,7 @@ export TERM=xterm-256color
 
 shutdown_fs() {
 	if [ -d /etc/echo64/shutdown.d ]; then
-		for hook in /etc/echo64/shutdown.d/*.sh; do
+		for hook in $(ls /etc/echo64/shutdown.d/*.sh 2>/dev/null | sort -r); do
 			[ -x "$hook" ] && "$hook" >/dev/null 2>&1 || true
 		done
 	fi
@@ -27,7 +27,7 @@ for _a in $(/bin/busybox --list-full); do
 	[ -e "/$_a" ] || [ -L "/$_a" ] || /bin/busybox ln -s /bin/busybox "/$_a" 2>/dev/null || true
 done
 
-mkdir -p /proc /sys /dev /run /var/log /etc/dropbear /etc/wpa_supplicant /root/.ssh
+mkdir -p /proc /sys /dev /run /var/log /etc/dropbear /etc/wpa_supplicant /root/.ssh /usr/local/bin
 mountpoint -q /proc || mount -t proc proc /proc
 mountpoint -q /sys || mount -t sysfs sysfs /sys
 mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
@@ -37,8 +37,12 @@ mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts
 mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm
 mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
 
+# Runtime writable hosts + userdata-backed timezone symlinks on overlayfs
 _hn="$(cat /etc/hostname 2>/dev/null || echo echo64)"
 [ -e /run/hosts ] || printf '127.0.0.1\tlocalhost localhost.localdomain %s\n::1\t\tlocalhost localhost.localdomain %s\n' "$_hn" "$_hn" > /run/hosts
+ln -sfn /run/hosts /etc/hosts
+ln -sfn /data/misc/echolocal/localtime /etc/localtime
+ln -sfn /data/misc/echolocal/timezone /etc/timezone
 
 hostname -F /etc/hostname
 ip link set lo up
@@ -84,11 +88,17 @@ if [ -d /sys/firmware/devicetree/base/idme ]; then
 	if [ -f /sys/firmware/devicetree/base/idme/bt_mac_addr/value ]; then
 		BT_MAC="$(parse_idme_mac /sys/firmware/devicetree/base/idme/bt_mac_addr/value || true)"
 	fi
-	# Restrict world-readable factory identifiers/secrets in sysfs DT
 	chmod -R go-rwx /sys/firmware/devicetree/base/idme 2>/dev/null || true
 fi
 chmod go-rwx /sys/firmware/devicetree/base/chosen/bootargs 2>/dev/null || true
 export WIFI_MAC BT_MAC
+
+# Start system D-Bus centrally whenever installed (needed by both BlueZ and Avahi/AirPlay)
+if [ -x /usr/bin/dbus-daemon ]; then
+	mkdir -p /run/dbus
+	dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
+	dbus-daemon --system --fork >/var/log/dbus.log 2>&1 || true
+fi
 
 # Start key-only Dropbear SSH immediately (reusing host key copied from /data if present)
 if [ -x /usr/sbin/dropbear ]; then
@@ -126,6 +136,20 @@ fi
 	if ip route | grep -q '^default'; then
 		ntpd -q -n -p pool.ntp.org >/dev/null 2>&1 &
 	fi
+) &
+
+# Mark this slot healthy once the system stays up past early boot (used by echo64-ota)
+(
+	sleep 15
+	_slot="$(cat /etc/echo64-slot 2>/dev/null || cat /etc/cannoli-slot 2>/dev/null || true)"
+	case "$_slot" in
+		_a|_b)
+			if [ -w /data ] && mkdir -p /data/echo64 2>/dev/null; then
+				date -u +%Y-%m-%dT%H:%M:%SZ > "/data/echo64/boot-ok-${_slot}" 2>/dev/null || true
+				sync
+			fi
+			;;
+	esac
 ) &
 
 # Launch pluggable service hooks installed by apk packages

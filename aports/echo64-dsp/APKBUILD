@@ -6,12 +6,9 @@ pkgdesc="ARMv8 NEON ALSA extplug playback DSP tools and plugins for echo64"
 url="https://github.com/b0bs0n/echo64"
 arch="aarch64"
 license="GPL-2.0-only"
-makedepends="gcc musl-dev alsa-lib-dev alsa-plugins binutils"
+depends="alsa-plugins"
+makedepends="gcc musl-dev alsa-lib-dev binutils make"
 subpackages="$pkgname-cannoli $pkgname-churro"
-source="
-	50-echo-dsp-cannoli.conf
-	50-echo-dsp-churro.conf
-"
 
 _src_root() {
 	printf '%s\n' "${ECHO64_SRC:-$startdir/../..}"
@@ -23,22 +20,7 @@ prepare() {
 }
 
 build() {
-	cd "$builddir"
-	local common="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections"
-
-	cc $common -static -Wl,--gc-sections -Wl,-s \
-		echo_dsp_ctl.c -o echo-dsp-ctl
-
-	cc $common -Wl,--gc-sections -Wl,-s \
-		echo_dsp_play.c -lasound -o echo-dsp-play
-
-	local board
-	for board in cannoli churro; do
-		cc $common -fPIC -DPIC -fvisibility=hidden -shared \
-			-Wl,--gc-sections -Wl,-s \
-			"${board}_dsp.c" "alsa_extplug_${board}.c" \
-			-lasound -lm -o "libasound_module_pcm_${board}_dsp.so"
-	done
+	make -C "$builddir" release
 }
 
 check() {
@@ -52,60 +34,28 @@ check() {
 			error "$so references snd_dlsym_start (missing -DPIC)"
 			return 1
 		fi
-
-		cc -mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 \
-			"${board}_dsp.c" "test_${board}_dsp.c" -lm -o "test_${board}_dsp"
-		"./test_${board}_dsp"
-
-		local flag
-		case "$board" in
-			cannoli) flag="-DCANNOLI_DSP_NO_NEON" ;;
-			churro) flag="-DCHURRO_DSP_NO_NEON" ;;
-		esac
-		cc -mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 "$flag" \
-			"${board}_dsp.c" "test_${board}_dsp.c" -lm -o "test_${board}_dsp_scalar"
-		"./test_${board}_dsp_scalar"
 	done
+	make -C "$builddir" SAN="" CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2" test
 }
 
 package() {
 	cd "$builddir"
 	install -Dm755 echo-dsp-ctl "$pkgdir/usr/bin/echo-dsp-ctl"
 	install -Dm755 echo-dsp-play "$pkgdir/usr/bin/echo-dsp-play"
-
-	# Bundle speexrate converter plugin without pulling unrelated alsa-plugins deps
-	if [ -e /usr/lib/alsa-lib/libasound_module_rate_speexrate.so ]; then
-		mkdir -p "$pkgdir/usr/lib/alsa-lib"
-		cp -L /usr/lib/alsa-lib/libasound_module_rate_speexrate.so \
-			"$pkgdir/usr/lib/alsa-lib/libasound_module_rate_speexrate.so"
-		chmod 755 "$pkgdir/usr/lib/alsa-lib/libasound_module_rate_speexrate.so"
-		ln -sf libasound_module_rate_speexrate.so \
-			"$pkgdir/usr/lib/alsa-lib/libasound_module_rate_speexrate_medium.so"
-		ln -sf libasound_module_rate_speexrate.so \
-			"$pkgdir/usr/lib/alsa-lib/libasound_module_rate_speexrate_best.so"
-	fi
 }
 
 cannoli() {
 	pkgdesc="Echo Dot 5th Gen (cannoli) 96 kHz NEON playback DSP plugin"
 	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-churro"
-	provides="echo64-dsp-board"
-	install_if="$pkgname echo64-board-cannoli"
 
 	install -Dm755 "$builddir/libasound_module_pcm_cannoli_dsp.so" \
 		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_cannoli_dsp.so"
-	install -Dm644 "$srcdir/50-echo-dsp-cannoli.conf" \
-		"$subpkgdir/etc/alsa/conf.d/50-echo-dsp.conf"
 }
 
 churro() {
 	pkgdesc="Echo Pop 1st Gen (churro) 48 kHz NEON playback DSP plugin"
 	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-cannoli"
-	provides="echo64-dsp-board"
-	install_if="$pkgname echo64-board-churro"
 
 	install -Dm755 "$builddir/libasound_module_pcm_churro_dsp.so" \
 		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_churro_dsp.so"
-	install -Dm644 "$srcdir/50-echo-dsp-churro.conf" \
-		"$subpkgdir/etc/alsa/conf.d/50-echo-dsp.conf"
 }
