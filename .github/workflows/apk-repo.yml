@@ -29,9 +29,9 @@ on:
   workflow_dispatch:
     inputs:
       techo5_ref:
-        description: "HuskerMinion/techo5 commit SHA to build techo5-echod from"
+        description: "b0bs0n/techo5 commit SHA to build techo5-echod from"
         required: false
-        default: "83527754b5a2edb03588cf2984764620d783f04e"
+        default: "47b866ba3a7ae56388c5dfd3362ab68cb60f0e83"
       repo_url:
         description: "Override runtime ECHO64_REPO_URL embedded in echo64-keys (optional)"
         required: false
@@ -44,7 +44,7 @@ env:
   ALPINE_BRANCH: v3.25
   ALPINE_IMAGE: "docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
   APK_KEY_NAME: echo64-2026.rsa.pub
-  DEFAULT_TECHO5_SHA: "83527754b5a2edb03588cf2984764620d783f04e"
+  DEFAULT_TECHO5_SHA: "47b866ba3a7ae56388c5dfd3362ab68cb60f0e83"
 
 jobs:
   # Job 1: Compile all packages in an isolated job with ZERO access to APK_SIGN_KEY.
@@ -59,10 +59,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Checkout pinned HuskerMinion/techo5 (for techo5-echod)
+      - name: Checkout pinned b0bs0n/techo5 (for techo5-echod)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: HuskerMinion/techo5
+          repository: b0bs0n/techo5
           ref: ${{ inputs.techo5_ref || env.DEFAULT_TECHO5_SHA }}
           path: techo5-src
 
