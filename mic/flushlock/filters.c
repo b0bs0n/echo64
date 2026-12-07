@@ -150,7 +150,7 @@ static void agc_init(CausalAGC *a, AGCConfig cfg) {
     agc_reset(a);
 }
 
-static void agc_process_block_scaled(CausalAGC *a, const double *x, float *out, int n, double ref_n) {
+static void agc_process_block_ex(CausalAGC *a, const double *x, float *out, int n, double ref_n, double floor_hr_override) {
     if (n <= 0) return;
     double sum2 = 0.0;
     for (int i = 0; i < n; i++) sum2 += x[i] * x[i];
@@ -161,6 +161,7 @@ static void agc_process_block_scaled(CausalAGC *a, const double *x, float *out, 
     double g_alpha;
 
     if (a->cfg.noise_gated) {
+        double eff_hr = (floor_hr_override > 0.0) ? floor_hr_override : a->cfg.floor_headroom;
         if (!a->nf_init && blk_rms > 1e-7) {
             a->nf_rms = blk_rms;
             a->nf_init = true;
@@ -183,10 +184,10 @@ static void agc_process_block_scaled(CausalAGC *a, const double *x, float *out, 
         } else {
             double bg_tau = (a->env_rms > 8.0 * a->nf_rms) ? 2.0 : a->cfg.bg_release_s;
             double a_bg = exp(-dt / bg_tau);
-            a->env_rms = a_bg * a->env_rms + (1.0 - a_bg) * (a->cfg.floor_headroom * a->nf_rms);
+            a->env_rms = a_bg * a->env_rms + (1.0 - a_bg) * (eff_hr * a->nf_rms);
         }
         denom = a->env_rms;
-        double nf_cap = a->cfg.floor_headroom * a->nf_rms;
+        double nf_cap = eff_hr * a->nf_rms;
         if (nf_cap > denom) denom = nf_cap;
         if (a->cfg.noise_floor_rms > denom) denom = a->cfg.noise_floor_rms;
         double gs = (a->cfg.g_smooth > 0.0 && a->cfg.g_smooth < 1.0) ? a->cfg.g_smooth : 0.84;
@@ -225,8 +226,12 @@ static void agc_process_block_scaled(CausalAGC *a, const double *x, float *out, 
     }
 }
 
+static void agc_process_block_scaled(CausalAGC *a, const double *x, float *out, int n, double ref_n) {
+    agc_process_block_ex(a, x, out, n, ref_n, 0.0);
+}
+
 static void agc_process_block(CausalAGC *a, const double *x, float *out, int n) {
-    agc_process_block_scaled(a, x, out, n, (double)n);
+    agc_process_block_ex(a, x, out, n, (double)n, 0.0);
 }
 
 #endif /* ECHO_FILTERS_C */

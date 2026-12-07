@@ -207,7 +207,9 @@ static void *async_ww_thread_main(void *arg) {
     bool lww_was_active = false;
     bool rww_was_active = false;
     int ww_handoff_hops = 0;
+    int playback_nm_streak = 0;
     int64_t ww_last_ref_wake_sample = -(int64_t)10 * p->sr;
+    int64_t ww_last_ref_near_sample = -(int64_t)10 * p->sr;
 
     while (1) {
         pthread_mutex_lock(&ctx->q12_mu);
@@ -368,20 +370,57 @@ static void *async_ww_thread_main(void *arg) {
             if (rww_rc == 2 || rscore >= 0.65 || p->ref_wakeword.last_p_mean[0] >= 0.65) {
                 ww_last_ref_wake_sample = ctx->ww_pkt_scratch.sample_cursor;
             }
+            if (rww_rc == 2 || rscore >= 0.45 || p->ref_wakeword.last_p_mean[0] >= 0.45) {
+                ww_last_ref_near_sample = ctx->ww_pkt_scratch.sample_cursor;
+            }
             rww_was_active = true;
         } else {
             rww_was_active = false;
         }
 
         {
-            /* Report genuine sliding-window p_mean (excluding speculative zero-tail flush probes)
-             * so sub-threshold flush spikes over music/podcasts do not falsely trigger near-miss ducking. */
+            /* Report genuine sliding-window p_mean (excluding speculative zero-tail flush probes).
+             * During active playback (ref_peak_rms > 0.04, > -28 dBFS), require spatial
+             * corroboration across two adjacent scan beams (or locked beam + scan support) and
+             * two consecutive hops while suppressing reference-channel wake echoes, so single-beam
+             * shelf/wall music reflections do not falsely trip near-miss volume ducking. */
             double peak_s = 0.0;
+            bool loud_playback = (ctx->ww_pkt_scratch.ref_peak_rms > 0.04);
+            bool ref_near_veto = loud_playback &&
+                ((ctx->ww_pkt_scratch.sample_cursor - ww_last_ref_near_sample) <= (int64_t)(0.65 * (double)p->sr));
             if (ctx->ww_pkt_scratch.quiet_idle) {
+                playback_nm_streak = 0;
                 if (run_lww) {
                     peak_s = p->locked_wakeword.last_p_mean[0];
                 }
+            } else if (ref_near_veto) {
+                playback_nm_streak = 0;
+                peak_s = 0.0;
+            } else if (loud_playback) {
+                double best_scan = 0.0;
+                for (int b = 0; b < B; b++) {
+                    double pb = p->wakeword.last_p_mean[b];
+                    if (pb > best_scan) best_scan = pb;
+                    double padj = p->wakeword.last_p_mean[(b + 1) % B];
+                    double pm = (pb < padj) ? pb : padj;
+                    if (pm > peak_s) peak_s = pm;
+                }
+                if (run_lww) {
+                    double lp = p->locked_wakeword.last_p_mean[0];
+                    if (best_scan >= 0.35 && lp > peak_s) {
+                        peak_s = lp;
+                    }
+                }
+                if (peak_s >= 0.45) {
+                    playback_nm_streak++;
+                    if (playback_nm_streak < 2) {
+                        peak_s = 0.0;
+                    }
+                } else {
+                    playback_nm_streak = 0;
+                }
             } else {
+                playback_nm_streak = 0;
                 for (int b = 0; b < B; b++) {
                     if (p->wakeword.last_p_mean[b] > peak_s) peak_s = p->wakeword.last_p_mean[b];
                 }
@@ -1017,11 +1056,17 @@ static bool async_pipeline_process_hop(
         }
     }
 
-    /* 6. Stage 6: Causal output 115 Hz sub-bass HPF + AGC */
+    /* 6. Stage 6: Causal output 115 Hz sub-bass HPF + AGC.
+     * During idle playback without active wake/on-axis speech, widen floor_headroom so
+     * nonlinear cabinet/shelf residual echo stays ~-40 dBFS instead of being boosted to
+     * -24 dBFS (which trips downstream stop/VAD detectors), while full gain engages
+     * immediately on wake or on-axis speech. */
     double target_clean[STFT_H];
     hpf2_process_interleaved(&p->out_hp, target_raw, target_clean, STFT_H);
     if (p->cfg.enable_output_agc) {
-        agc_process_block(&p->out_agc, target_clean, iso_agc_out, STFT_H);
+        bool echo_idle_agc = (p->ref_peak_rms > 0.025) && !freeze_bg && (s->on_axis_hangover == 0);
+        agc_process_block_ex(&p->out_agc, target_clean, iso_agc_out, STFT_H, (double)STFT_H,
+                             echo_idle_agc ? 10.0 : 0.0);
     } else {
         for (int i = 0; i < STFT_H; i++) iso_agc_out[i] = (float)target_clean[i];
     }
