@@ -5,26 +5,36 @@ on:
     branches: [main]
     paths:
       - "aports/**"
+      - "configs/**"
       - "dsp/**"
+      - "dts/**"
+      - "keys/**"
       - "mic/**"
       - "patches/airplay2/**"
-      - "keys/**"
+      - "patches/mt8519-612/**"
       - "scripts/build-aports.sh"
+      - "scripts/build-boot-fit.sh"
       - "scripts/build-image-from-apk.sh"
-      - "scripts/sign-apk-repo.py"
       - "scripts/reboot-bootloader-arm64.S"
+      - "scripts/sign-apk-repo.py"
+      - "scripts/stage1-init.sh"
       - ".github/workflows/apk-repo.yml"
   pull_request:
     paths:
       - "aports/**"
+      - "configs/**"
       - "dsp/**"
+      - "dts/**"
+      - "keys/**"
       - "mic/**"
       - "patches/airplay2/**"
-      - "keys/**"
+      - "patches/mt8519-612/**"
       - "scripts/build-aports.sh"
+      - "scripts/build-boot-fit.sh"
       - "scripts/build-image-from-apk.sh"
-      - "scripts/sign-apk-repo.py"
       - "scripts/reboot-bootloader-arm64.S"
+      - "scripts/sign-apk-repo.py"
+      - "scripts/stage1-init.sh"
       - ".github/workflows/apk-repo.yml"
   workflow_dispatch:
     inputs:
@@ -40,31 +50,102 @@ on:
 permissions:
   contents: read
 
+# Serialize full publish runs on main (prevents out-of-order Pages/Release regressions); cancel stale PR runs.
+concurrency:
+  group: "apk-repo-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   ALPINE_BRANCH: v3.25
   ALPINE_IMAGE: "docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
   APK_KEY_NAME: echo64-2026.rsa.pub
+  BOOT_CACHE_REV: v1
   DEFAULT_TECHO5_SHA: "47b866ba3a7ae56388c5dfd3362ab68cb60f0e83"
 
 jobs:
-  # Job 1: Compile all packages in an isolated job with ZERO access to APK_SIGN_KEY.
-  build:
+  # Job 1: Build reproducible Linux 6.12 boot FIT images (cannoli & churro), ZERO access to secrets.
+  build-boot:
     runs-on: ubuntu-24.04-arm
-    concurrency:
-      group: "apk-build-${{ github.ref }}"
-      cancel-in-progress: true
     steps:
       - name: Checkout echo64
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Cache built boot FIT images for unchanged kernel/DTS/initramfs
+        id: boot-cache
+        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: |
+            out/cannoli-612-boot-a.itb
+            out/churro-612-boot-a.itb
+          key: boot-fits-${{ env.BOOT_CACHE_REV }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ALPINE_IMAGE }}-${{ hashFiles('patches/mt8519-612/**', 'configs/*-612-*', 'dts/**', 'scripts/build-boot-fit.sh', 'scripts/stage1-init.sh', 'scripts/reboot-bootloader-arm64.S') }}
+
+      - name: Cache upstream kernel tarball & MT7663 firmware (only on FIT cache miss; SHA-256 verified)
+        if: steps.boot-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: |
+            work/boot-cache/linux-6.12.120.tar.xz
+            work/boot-cache/mt7663pr2h-20250917.bin
+            work/boot-cache/mt7663_n9_v3-20250917.bin
+          key: boot-sources-6.12.120-fw20250917-v1
+
+      - name: Build Linux 6.12 boot FIT images natively on aarch64
+        if: steps.boot-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD":/work \
+            "${ALPINE_IMAGE}" \
+            /work/scripts/build-boot-fit.sh all
+
+      - name: Verify boot FIT magic and capacity
+        run: |
+          set -euo pipefail
+          MAX_BYTES=$((0xD0B000))
+          for board in cannoli churro; do
+            img="out/${board}-612-boot-a.itb"
+            [ -f "$img" ] || { echo "ERROR: missing $img" >&2; exit 1; }
+            magic="$(dd if="$img" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+            [ "$magic" = "d00dfeed" ] || { echo "ERROR: $img bad magic 0x$magic" >&2; exit 1; }
+            sz="$(stat -c '%s' "$img")"
+            [ "$sz" -gt 64 ] && [ "$sz" -le "$MAX_BYTES" ] || {
+              echo "ERROR: $img size $sz outside valid FIT range (<= $MAX_BYTES)" >&2
+              exit 1
+            }
+          done
+          sha256sum out/cannoli-612-boot-a.itb out/churro-612-boot-a.itb
+
+      - name: Upload built boot FIT images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: boot-fits
+          path: |
+            out/cannoli-612-boot-a.itb
+            out/churro-612-boot-a.itb
+          retention-days: 1
+
+  # Job 2: Compile all apk packages (including echo64-boot) with ZERO access to APK_SIGN_KEY.
+  build:
+    needs: build-boot
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout echo64
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
       - name: Checkout pinned b0bs0n/techo5 (for techo5-echod)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: b0bs0n/techo5
           ref: ${{ inputs.techo5_ref || env.DEFAULT_TECHO5_SHA }}
           path: techo5-src
+
+      - name: Download built boot FIT images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: boot-fits
+          path: out
 
       - name: Build all echo64 & TECHO5 apk packages natively on aarch64
         env:
@@ -80,7 +161,7 @@ jobs:
             DOCKER_ENV_ARGS+=(-e "ECHO64_REPO_URL=${INPUT_REPO_URL}")
           fi
           # Only PR smoke builds embed the ephemeral key inside echo64-keys; main builds
-          # strictly embed committed keys/*.pub and are verified + re-signed in Job 2.
+          # strictly embed committed keys/*.pub and are verified + re-signed in Job 3.
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             DOCKER_ENV_ARGS+=(-e "ECHO64_DEV_KEYS=1")
           fi
@@ -90,6 +171,13 @@ jobs:
             "${DOCKER_ENV_ARGS[@]}" \
             "${ALPINE_IMAGE}" \
             /work/scripts/build-aports.sh all
+
+          for pkg in echo64-boot-cannoli echo64-boot-churro; do
+            ls "out/apk-repo/${ALPINE_BRANCH}/aarch64/${pkg}-"*.apk >/dev/null || {
+              echo "ERROR: expected ${pkg} package was not built!" >&2
+              exit 1
+            }
+          done
 
       - name: Smoke-test SquashFS assembly on PRs (ephemeral key)
         if: github.event_name == 'pull_request'
@@ -113,15 +201,15 @@ jobs:
 
       - name: Upload built apk packages for isolated signing
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: built-apks
           path: out/apk-repo/${{ env.ALPINE_BRANCH }}/aarch64/*.apk
           retention-days: 1
 
-  # Job 2: Isolated signing + SquashFS verification + Pages staging (main-only, zero third-party build code).
+  # Job 3: Isolated signing + SquashFS verification + Pages & Release staging (main-only, zero build code).
   sign-and-stage:
-    needs: build
+    needs: [build-boot, build]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     environment: apk-signing
     runs-on: ubuntu-24.04-arm
@@ -129,15 +217,21 @@ jobs:
       signed: ${{ steps.sign.outputs.signed }}
     steps:
       - name: Checkout echo64 signing scripts & committed public keys
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Download built apk packages
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: built-apks
           path: out/apk-repo/${{ env.ALPINE_BRANCH }}/aarch64
 
-      - name: Verify echo64-keys & re-sign packages/index in isolated container
+      - name: Download built boot FIT images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: boot-fits
+          path: out
+
+      - name: Verify echo64-keys & echo64-boot and re-sign apk repo
         id: sign
         env:
           APK_SIGN_KEY_SECRET: ${{ secrets.APK_SIGN_KEY }}
@@ -149,7 +243,7 @@ jobs:
           trap cleanup_keys EXIT
 
           if [ -z "${APK_SIGN_KEY_SECRET}" ]; then
-            echo "No APK_SIGN_KEY secret configured in 'apk-signing' environment; skipping signing and Pages publish."
+            echo "No APK_SIGN_KEY secret configured in 'apk-signing' environment; skipping signing and publish."
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -187,7 +281,8 @@ jobs:
                 --repo-dir '/work/out/apk-repo/${ALPINE_BRANCH}/aarch64' \
                 --privkey '/sign-keys/${KEY_STEM}' \
                 --pubkey-name '${APK_KEY_NAME}' \
-                --verify-keys-dir '/work/keys'
+                --verify-keys-dir '/work/keys' \
+                --verify-boot-dir '/work/out'
             "
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
@@ -211,11 +306,18 @@ jobs:
           done
           ls -lh out/system-*.sqfs
 
-      - name: Stage GitHub Pages site
+      - name: Stage GitHub Pages site, Release assets, and sign SHA256SUMS
         if: steps.sign.outputs.signed == 'true'
+        env:
+          APK_SIGN_KEY_SECRET: ${{ secrets.APK_SIGN_KEY }}
         run: |
           set -euo pipefail
-          mkdir -p _site/apk
+          cleanup_keys() {
+            rm -rf "$RUNNER_TEMP/sign-keys"
+          }
+          trap cleanup_keys EXIT
+
+          mkdir -p _site/apk release-assets
           cp -a out/apk-repo/* _site/apk/
           touch _site/.nojekyll
           (
@@ -231,26 +333,63 @@ jobs:
           <p>Repository URL: <code>https://b0bs0n.github.io/echo64/apk/${ALPINE_BRANCH}</code></p>
           <p>Public key: <a href="apk/keys/${APK_KEY_NAME}">apk/keys/${APK_KEY_NAME}</a></p>
           <p>Checksums: <a href="apk/${ALPINE_BRANCH}/aarch64/SHA256SUMS">SHA256SUMS</a></p>
+          <p>Prebuilt images: <a href="https://github.com/b0bs0n/echo64/releases/tag/rolling">GitHub Releases (rolling)</a></p>
           </body>
           </html>
           EOF
 
+          cp \
+            out/system-cannoli-base.sqfs \
+            out/system-cannoli-techo5.sqfs \
+            out/system-churro-base.sqfs \
+            out/system-churro-techo5.sqfs \
+            out/cannoli-612-boot-a.itb \
+            out/churro-612-boot-a.itb \
+            release-assets/
+          (
+            cd release-assets
+            sha256sum \
+              system-cannoli-base.sqfs \
+              system-cannoli-techo5.sqfs \
+              system-churro-base.sqfs \
+              system-churro-techo5.sqfs \
+              cannoli-612-boot-a.itb \
+              churro-612-boot-a.itb > SHA256SUMS
+          )
+
+          # Sign release SHA256SUMS with the release key (verifiable against keys/echo64-2026.rsa.pub in git)
+          mkdir -p "$RUNNER_TEMP/sign-keys"
+          chmod 700 "$RUNNER_TEMP/sign-keys"
+          KEY_STEM="${APK_KEY_NAME%.pub}"
+          printf '%s\n' "${APK_SIGN_KEY_SECRET}" > "$RUNNER_TEMP/sign-keys/${KEY_STEM}"
+          chmod 600 "$RUNNER_TEMP/sign-keys/${KEY_STEM}"
+          openssl dgst -sha256 -sign "$RUNNER_TEMP/sign-keys/${KEY_STEM}" \
+            -out release-assets/SHA256SUMS.sig release-assets/SHA256SUMS
+          openssl dgst -sha256 -verify "keys/${APK_KEY_NAME}" \
+            -signature release-assets/SHA256SUMS.sig release-assets/SHA256SUMS
+          ls -lh release-assets/
+
       - name: Upload GitHub Pages artifact
         if: steps.sign.outputs.signed == 'true'
-        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: _site
 
-  # Job 3: Deploy to GitHub Pages (only job granted pages/id-token write permissions).
+      - name: Upload verified Release assets
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: release-assets/*
+          retention-days: 1
+
+  # Job 4: Deploy to GitHub Pages (only job granted pages/id-token write permissions).
   deploy:
     needs: sign-and-stage
     if: needs.sign-and-stage.outputs.signed == 'true'
     permissions:
       pages: write
       id-token: write
-    concurrency:
-      group: "apk-pages"
-      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -258,4 +397,53 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  # Job 5: Update rolling GitHub Release with prebuilt SquashFS + boot FIT images (only job with contents: write).
+  publish-release:
+    needs: [sign-and-stage, deploy]
+    if: needs.sign-and-stage.outputs.signed == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified Release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Publish rolling GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="rolling"
+          NOTES="$(printf '%s\n\n%s\n%s\n%s\n%s\n' \
+            "Rolling prebuilt echo64 Alpine ${ALPINE_BRANCH} (aarch64) SquashFS rootfs images and Linux 6.12.120 boot FIT images built from \`${GITHUB_SHA}\`." \
+            "- Signed \`apk\` repository: https://b0bs0n.github.io/echo64/apk/${ALPINE_BRANCH}" \
+            "- Verify \`SHA256SUMS.sig\` against \`keys/${APK_KEY_NAME}\` committed in git:" \
+            "  \`openssl dgst -sha256 -verify keys/${APK_KEY_NAME} -signature SHA256SUMS.sig SHA256SUMS && sha256sum -c SHA256SUMS\`" \
+            "- Existing echo64 devices update wirelessly via \`echo64-ota upgrade --reboot\`.")"
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # Move rolling tag ref so GitHub's auto-generated GPL source archives match GITHUB_SHA
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+              -f "sha=${GITHUB_SHA}" -F "force=true" >/dev/null
+            # Upload binary images first, then SHA256SUMS + SHA256SUMS.sig last
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
+              release-assets/*.sqfs release-assets/*.itb
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
+              release-assets/SHA256SUMS release-assets/SHA256SUMS.sig
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --title "echo64 Rolling Build (${ALPINE_BRANCH})" \
+              --notes "${NOTES}"
+          else
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --prerelease \
+              --title "echo64 Rolling Build (${ALPINE_BRANCH})" \
+              --notes "${NOTES}" \
+              release-assets/*.sqfs release-assets/*.itb \
+              release-assets/SHA256SUMS release-assets/SHA256SUMS.sig
+          fi

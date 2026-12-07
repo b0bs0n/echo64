@@ -2,7 +2,7 @@
 pkgname=echo64-boot
 pkgver=6.12.120
 pkgrel=0
-pkgdesc="Signed Linux 6.12 boot FIT images for echo64-ota (fetched via apk fetch, not installed in rootfs)"
+pkgdesc="Signed Linux 6.12 boot FIT images for echo64-ota (staged by --with-boot, not installed in rootfs)"
 url="https://github.com/b0bs0n/echo64"
 arch="aarch64"
 license="GPL-2.0-only"

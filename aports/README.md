@@ -16,13 +16,20 @@ Native `aarch64` Alpine Linux 3.25 `APKBUILD` recipes for composing `echo64` Squ
 | `echo64-debug` | Optional diagnostics metapackage (`htop`, `nano`, `curl`, `less`, `file`, `i2c-tools`, `usbutils`, `fastfetch`). |
 | `techo5-airplay2` | AirPlay 2 `techo5-shairport-sync` 5.6.3 (static minimal FFmpeg ALAC/AAC) + `techo5-nqptp` 1.2.9 (SHM ABI verified) + `dbus`/`avahi` + `streaming`/`inet` user/group + runtime `/usr/local/bin/techo5-*` symlinks. |
 | `techo5-echod` (`-cannoli`, `-churro`) | Board-agnostic `techo5-echod` meta + board-specific Go binaries (`GOTOOLCHAIN=local`) auto-selected via `install_if`, plus service/shutdown hooks. |
-| `echo64-boot` (`-cannoli`, `-churro`) | Signed `boot.itb` FIT packages installed into a temporary staging dir by `echo64-ota rebuild --with-boot` (never baked into `system_<slot>`). |
+| `echo64-boot` (`-cannoli`, `-churro`) | Signed Linux 6.12.120 `boot.itb` FIT packages built by `scripts/build-boot-fit.sh` and staged into a temp dir by `echo64-ota upgrade` / `--with-boot` (never installed into `system_<slot>`). |
 
 ## Local Build (`aarch64` container)
 
 ```sh
-# 1. Build all packages (use ECHO64_DEV_KEYS=1 for ephemeral local dev signing,
-#    or pass -v /path/to/echo64-2026.rsa:/key.rsa:ro -e APK_SIGN_KEY=/key.rsa for release signing)
+# 0. (Optional) Build reproducible Linux 6.12 boot FIT images (cannoli & churro)
+docker run --rm --platform linux/arm64 \
+  -v "$PWD":/work \
+  docker.io/library/alpine:3.25 \
+  /work/scripts/build-boot-fit.sh all
+
+# 1. Build all packages (includes echo64-boot when out/*-612-boot-a.itb exist;
+#    use ECHO64_DEV_KEYS=1 for ephemeral local dev signing, or pass
+#    -v /path/to/echo64-2026.rsa:/key.rsa:ro -e APK_SIGN_KEY=/key.rsa for release signing)
 docker run --rm --platform linux/arm64 \
   -v "$PWD":/work \
   -v /path/to/techo5:/techo5:ro \
@@ -47,8 +54,7 @@ docker run --rm --platform linux/arm64 \
 
 1. `keys/echo64-2026.rsa.pub` is committed in git; keep its 4096-bit private key (`echo64-2026.rsa`, gitignored via `*.rsa`) strictly offline / in GitHub Actions.
 2. Create a GitHub Environment named **`apk-signing`** restricted to the **`main`** branch, add the private key as the environment secret **`APK_SIGN_KEY`**, and enable **GitHub Pages** (Source: *GitHub Actions*).
-3. Push to `main` (or trigger `.github/workflows/apk-repo.yml` on `main`). Packages compile in an unprivileged job without `APK_SIGN_KEY`, then the isolated `sign-and-stage` job verifies `echo64-keys` matches `keys/*.pub` byte-for-byte, re-signs all `.apk`s + `APKINDEX.tar.gz`, smoke-tests all 4 SquashFS images against the read-only signed repo, and publishes at:
-   `https://b0bs0n.github.io/echo64/apk/v3.25`
+3. Push to `main` (or trigger `.github/workflows/apk-repo.yml` on `main`). `build-boot` compiles reproducible Linux 6.12 FIT images, `build` compiles all `.apk`s (including `echo64-boot`) without `APK_SIGN_KEY`, `sign-and-stage` verifies `echo64-keys` matches `keys/*.pub` byte-for-byte, re-signs all `.apk`s + `APKINDEX.tar.gz`, and verifies all 4 SquashFS images against the read-only signed repo, `deploy` publishes the `apk` repo at `https://b0bs0n.github.io/echo64/apk/v3.25`, and `publish-release` updates the `rolling` GitHub Release with prebuilt `system-*.sqfs`, `*-612-boot-a.itb`, `echo64-2026.rsa.pub`, and `SHA256SUMS`.
 4. **Key rotation:** Commit the new `keys/echo64-<year>.rsa.pub` alongside the old `.pub` key first so devices receive both keys via `echo64-keys`, then update `APK_KEY_NAME` and `APK_SIGN_KEY` in CI.
 
 ## Switching to a Custom Repo Server Later
