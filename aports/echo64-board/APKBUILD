@@ -1,0 +1,47 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=echo64-board
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="Board profiles for echo64 MT8519 smart speakers (cannoli, churro)"
+url="https://github.com/b0bs0n/echo64"
+arch="noarch"
+license="GPL-2.0-only"
+options="!check !tracedeps"
+install="
+	$pkgname-cannoli.post-install
+	$pkgname-churro.post-install
+"
+subpackages="
+	$pkgname-cannoli
+	$pkgname-churro
+"
+
+package() {
+	# Meta parent package; install echo64-board-cannoli or echo64-board-churro.
+	mkdir -p "$pkgdir"
+}
+
+cannoli() {
+	pkgdesc="Echo Dot 5th Gen (cannoli) board profile for echo64"
+	depends="echo64-base echo64-dsp-cannoli echo64-mic !echo64-board-churro"
+	provides="echo64-board-target"
+
+	mkdir -p "$subpkgdir/etc" "$subpkgdir/usr/bin"
+	echo "cannoli" > "$subpkgdir/etc/echo64-board"
+	ln -sf echo64-ota "$subpkgdir/usr/bin/cannoli-ota"
+	ln -sf echo64-leds "$subpkgdir/usr/bin/cannoli-leds"
+	ln -sf echo64-mic-init "$subpkgdir/usr/bin/cannoli-mic-init"
+}
+
+churro() {
+	pkgdesc="Echo Pop 1st Gen (churro) board profile for echo64"
+	depends="echo64-base echo64-dsp-churro echo64-mic !echo64-board-cannoli"
+	provides="echo64-board-target"
+
+	mkdir -p "$subpkgdir/etc" "$subpkgdir/usr/bin"
+	echo "churro" > "$subpkgdir/etc/echo64-board"
+	ln -sf echo64-ota "$subpkgdir/usr/bin/churro-ota"
+	ln -sf echo64-ota "$subpkgdir/usr/bin/cannoli-ota"
+	ln -sf echo64-leds "$subpkgdir/usr/bin/churro-leds"
+	ln -sf echo64-mic-init "$subpkgdir/usr/bin/churro-mic-init"
+}

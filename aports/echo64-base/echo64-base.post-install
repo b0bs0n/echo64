@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e
+
+# Set root login shell to /bin/bash and lock password login (key-only SSH)
+if [ -f /etc/passwd ]; then
+	sed -i 's|^root:.*|root:x:0:0:root:/root:/bin/bash|' /etc/passwd
+fi
+if [ -f /etc/shadow ]; then
+	sed -i 's|^root::|root:*:|' /etc/shadow || true
+fi
+grep -qx '/bin/bash' /etc/shells 2>/dev/null || echo '/bin/bash' >> /etc/shells
+
+# Runtime writable hosts + userdata-backed timezone symlinks
+if ! mountpoint -q /etc/hosts 2>/dev/null; then
+	rm -f /etc/hosts 2>/dev/null || true
+	ln -sfn /run/hosts /etc/hosts 2>/dev/null || true
+fi
+rm -f /etc/localtime /etc/timezone
+ln -sfn /data/misc/echolocal/localtime /etc/localtime
+ln -sfn /data/misc/echolocal/timezone /etc/timezone
+
+# Relative /sbin symlinks work both before switch_root (/newroot/sbin/...) and after
+mkdir -p /sbin
+ln -sfn ../usr/bin/echo64-init /sbin/echo64-init
+ln -sfn ../usr/bin/echo64-init /sbin/cannoli-init
+ln -sfn ../usr/bin/reboot-bootloader /sbin/reboot-bootloader

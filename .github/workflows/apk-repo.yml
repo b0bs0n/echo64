@@ -1,0 +1,168 @@
+name: Build & Publish Alpine apk Repository
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "aports/**"
+      - "dsp/**"
+      - "mic/**"
+      - "patches/airplay2/**"
+      - "keys/**"
+      - "scripts/build-aports.sh"
+      - "scripts/build-image-from-apk.sh"
+      - "scripts/reboot-bootloader-arm64.S"
+      - ".github/workflows/apk-repo.yml"
+  pull_request:
+    paths:
+      - "aports/**"
+      - "dsp/**"
+      - "mic/**"
+      - "patches/airplay2/**"
+      - "keys/**"
+      - "scripts/build-aports.sh"
+      - "scripts/build-image-from-apk.sh"
+      - "scripts/reboot-bootloader-arm64.S"
+      - ".github/workflows/apk-repo.yml"
+  workflow_dispatch:
+    inputs:
+      techo5_ref:
+        description: "HuskerMinion/techo5 git ref to build techo5-echod from"
+        required: false
+        default: "main"
+      repo_url:
+        description: "Override runtime ECHO64_REPO_URL embedded in echo64-keys (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "apk-pages"
+  cancel-in-progress: false
+
+env:
+  ALPINE_BRANCH: v3.25
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      has_signing_key: ${{ steps.key.outputs.has_signing_key }}
+    steps:
+      - name: Checkout echo64
+        uses: actions/checkout@v4
+
+      - name: Checkout HuskerMinion/techo5 (for techo5-echod)
+        uses: actions/checkout@v4
+        with:
+          repository: HuskerMinion/techo5
+          ref: ${{ inputs.techo5_ref || 'main' }}
+          path: techo5-src
+
+      - name: Prepare apk signing key
+        id: key
+        env:
+          APK_SIGN_KEY_SECRET: ${{ secrets.APK_SIGN_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APK_SIGN_KEY_SECRET}" ]; then
+            mkdir -p "$RUNNER_TEMP/apk-keys"
+            chmod 700 "$RUNNER_TEMP/apk-keys"
+            printf '%s\n' "${APK_SIGN_KEY_SECRET}" > "$RUNNER_TEMP/apk-keys/echo64.rsa"
+            chmod 600 "$RUNNER_TEMP/apk-keys/echo64.rsa"
+            openssl rsa -in "$RUNNER_TEMP/apk-keys/echo64.rsa" -pubout \
+              -out "$RUNNER_TEMP/apk-keys/echo64.rsa.pub" 2>/dev/null
+            if [ -f keys/echo64.rsa.pub ]; then
+              cmp -s keys/echo64.rsa.pub "$RUNNER_TEMP/apk-keys/echo64.rsa.pub" || {
+                echo "ERROR: keys/echo64.rsa.pub does not match secrets.APK_SIGN_KEY!" >&2
+                exit 1
+              }
+            fi
+            echo "has_signing_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No APK_SIGN_KEY secret configured; building with ephemeral verification key (Pages publish skipped)."
+            echo "has_signing_key=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build all echo64 & TECHO5 apk packages natively on aarch64
+        run: |
+          set -euo pipefail
+          KEY_ARGS=""
+          if [ "${{ steps.key.outputs.has_signing_key }}" = "true" ]; then
+            KEY_ARGS="-v $RUNNER_TEMP/apk-keys:/sign-keys:ro -e APK_SIGN_KEY=/sign-keys/echo64.rsa"
+          fi
+          REPO_ENV=""
+          if [ -n "${{ inputs.repo_url }}" ]; then
+            REPO_ENV="-e ECHO64_REPO_URL=${{ inputs.repo_url }}"
+          fi
+          # shellcheck disable=SC2086
+          docker run --rm \
+            -v "$PWD":/work \
+            -v "$PWD/techo5-src":/techo5:ro \
+            -e TECHO5_SRC=/techo5 \
+            -e ALPINE_BRANCH="$ALPINE_BRANCH" \
+            $KEY_ARGS $REPO_ENV \
+            docker.io/library/alpine:3.25 \
+            /work/scripts/build-aports.sh all
+
+      - name: Smoke-test SquashFS assembly for cannoli and churro (base + techo5)
+        run: |
+          set -euo pipefail
+          for board in cannoli churro; do
+            for profile in base techo5; do
+              docker run --rm \
+                -v "$PWD":/work \
+                -e TARGET_DEVICE="$board" \
+                -e PROFILE="$profile" \
+                -e ALPINE_BRANCH="$ALPINE_BRANCH" \
+                docker.io/library/alpine:3.25 \
+                /work/scripts/build-image-from-apk.sh
+            done
+          done
+          ls -lh out/system-*.sqfs
+
+      - name: Stage GitHub Pages site (apk/<branch>/aarch64)
+        if: github.event_name != 'pull_request' && steps.key.outputs.has_signing_key == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p _site/apk
+          cp -a out/apk-repo/* _site/apk/
+          touch _site/.nojekyll
+          (
+            cd "_site/apk/${ALPINE_BRANCH}/aarch64"
+            sha256sum *.apk APKINDEX.tar.gz > SHA256SUMS
+          )
+          cat > _site/index.html << EOF
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>echo64 Alpine apk Repository</title></head>
+          <body>
+          <h1>echo64 Alpine ${ALPINE_BRANCH} (aarch64) apk Repository</h1>
+          <p>Repository URL: <code>https://b0bs0n.github.io/echo64/apk/${ALPINE_BRANCH}</code></p>
+          <p>Public key: <a href="apk/keys/echo64.rsa.pub">apk/keys/echo64.rsa.pub</a></p>
+          <p>Checksums: <a href="apk/${ALPINE_BRANCH}/aarch64/SHA256SUMS">SHA256SUMS</a></p>
+          </body>
+          </html>
+          EOF
+
+      - name: Upload GitHub Pages artifact
+        if: github.event_name != 'pull_request' && steps.key.outputs.has_signing_key == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && needs.build.outputs.has_signing_key == 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Multicolor RGB LED ring/bar control (IS31FL3246, LP5036, AW21018, or LP5018)
+# Usage: echo64-leds <r> <g> <b> [brightness]  |  echo64-leds off
+if [ "${1:-off}" = "off" ]; then
+	for d in /sys/class/leds/*:ledmod_*; do
+		[ -e "$d/brightness" ] && echo 0 > "$d/brightness" 2>/dev/null || true
+	done
+	exit 0
+fi
+R="${1:-0}" G="${2:-64}" B="${3:-128}" BR="${4:-80}"
+for d in /sys/class/leds/*:ledmod_*; do
+	[ -e "$d/multi_intensity" ] && echo "$R $G $B" > "$d/multi_intensity" 2>/dev/null || true
+	[ -e "$d/brightness" ] && echo "$BR" > "$d/brightness" 2>/dev/null || true
+done

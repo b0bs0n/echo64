@@ -472,11 +472,14 @@ mkdir -p /mnt/overlay/upper /mnt/overlay/work
 mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work /newroot || rescue_shell "overlayfs mount failed"
 
 # Verify stage-2 init exists before moving /proc /sys /dev
-[ -x /newroot/sbin/cannoli-init ] || rescue_shell "/newroot/sbin/cannoli-init missing or not executable"
+STAGE2_INIT="/sbin/echo64-init"
+[ -x "/newroot${STAGE2_INIT}" ] || STAGE2_INIT="/sbin/cannoli-init"
+[ -x "/newroot${STAGE2_INIT}" ] || rescue_shell "/newroot/sbin/echo64-init missing or not executable"
 
 # Mount userdata at /newroot/data (RW when ubi0 is writable, with RO fallback)
 mkdir -p /newroot/data
-echo "$SLOT_SUFFIX" > /newroot/etc/cannoli-slot
+echo "$SLOT_SUFFIX" > /newroot/etc/echo64-slot
+ln -sfn echo64-slot /newroot/etc/cannoli-slot
 DATA_MODE="rw,noatime"
 [ "$(cat /sys/class/ubi/ubi0/ro_mode 2>/dev/null || echo 1)" = "1" ] && DATA_MODE="ro"
 if mount -t ubifs -o "$DATA_MODE" ubi0:userdata /newroot/data >/dev/kmsg 2>&1 || \
@@ -516,7 +519,7 @@ mount --move /proc /newroot/proc 2>/dev/null || umount /proc
 mount --move /sys /newroot/sys 2>/dev/null || umount /sys
 mount --move /dev /newroot/dev 2>/dev/null || umount /dev
 
-exec switch_root /newroot /sbin/cannoli-init
+exec switch_root /newroot "$STAGE2_INIT"
 STAGE1
 chmod 0755 "${INITRD_DIR}/init"
 

@@ -1,0 +1,535 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Native Linux-side A/B OTA updater and on-device Alpine apk SquashFS builder for echo64.
+set -eu
+
+MAX_UNPACKED_MIB="${ECHO64_OTA_MAX_UNPACKED_MIB:-200}"
+TMPFS_SIZE_MIB="${ECHO64_OTA_TMPFS_MIB:-320}"
+ZSTD_LEVEL="${ECHO64_OTA_ZSTD_LEVEL:-3}"
+MKSQUASHFS_MEM="${ECHO64_OTA_MKSQUASHFS_MEM:-64M}"
+
+usage() {
+	cat << 'EOF'
+Usage:
+  echo64-ota status
+  echo64-ota flash-slot <a|b> <boot.itb> [system.sqfs] [--force]
+  echo64-ota set-default <a|b>
+  echo64-ota upgrade [--dry-run] [--with-boot] [--reboot]
+  echo64-ota add <pkg...> [--dry-run] [--reboot]
+  echo64-ota del <pkg...> [--dry-run] [--reboot]
+  echo64-ota rebuild [--world-file FILE] [--dry-run] [--with-boot] [--reboot]
+
+Notes:
+  - Always resolves UBI volumes by name, checks image magic & volume size, and
+    verifies full SHA-256 readback.
+  - Never overwrites the active slot unless --force is passed to flash-slot.
+  - rebuild/add/del/upgrade build a new immutable zstd SquashFS natively in RAM
+    using apk + mksquashfs and flash the inactive A/B slot (zero /data temp writes).
+EOF
+	exit 1
+}
+
+find_vol() {
+	for v in /sys/class/ubi/ubi0/ubi0_*; do
+		[ -f "$v/name" ] || continue
+		if [ "$(cat "$v/name")" = "$1" ]; then
+			echo "${v##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+active_slot() {
+	for sf in /etc/echo64-slot /etc/cannoli-slot; do
+		if [ -f "$sf" ]; then
+			s="$(cat "$sf")"
+			case "$s" in
+				_a|_b) echo "$s"; return 0 ;;
+			esac
+		fi
+	done
+	if [ -r /sys/firmware/devicetree/base/chosen/bootargs ]; then
+		s="$(tr '\0' '\n' < /sys/firmware/devicetree/base/chosen/bootargs | tr ' ' '\n' | sed -n 's/^androidboot\.slot_suffix=//p' | head -n 1)"
+		case "$s" in
+			_a|_b) echo "$s"; return 0 ;;
+		esac
+	fi
+	echo "unknown"
+	return 1
+}
+
+inactive_slot() {
+	cur="$(active_slot || true)"
+	case "$cur" in
+		_a) echo "b" ;;
+		_b) echo "a" ;;
+		*) echo "ERROR: could not determine active slot ($cur)" >&2; return 1 ;;
+	esac
+}
+
+detect_board() {
+	if [ -r /etc/echo64-board ]; then
+		b="$(tr -d ' \t\r\n' < /etc/echo64-board)"
+		case "$b" in
+			cannoli|churro) echo "$b"; return 0 ;;
+		esac
+	fi
+	if [ -r /proc/device-tree/compatible ]; then
+		if tr '\0' '\n' < /proc/device-tree/compatible | grep -qx 'amazon,churro'; then
+			echo "churro"; return 0
+		elif tr '\0' '\n' < /proc/device-tree/compatible | grep -qx 'amazon,cannoli'; then
+			echo "cannoli"; return 0
+		fi
+	fi
+	return 1
+}
+
+uboot_layout() {
+	board="$(detect_board)" || return 1
+	case "$board" in
+		churro)
+			UBOOT_HASH_OFF=$((0xEFDC4))
+			UBOOT_PAY_LEN=982128
+			UBOOT_I1_OFF=$((0xCC + 0xD5254))
+			UBOOT_I2_OFF=$((0xCC + 0xD5264))
+			;;
+		cannoli)
+			UBOOT_HASH_OFF=$((0xF16BC))
+			UBOOT_PAY_LEN=988520
+			UBOOT_I1_OFF=$((0xCC + 0xD5634))
+			UBOOT_I2_OFF=$((0xCC + 0xD5644))
+			;;
+		*) return 1 ;;
+	esac
+}
+
+uboot_default_slot() {
+	uvol="$(find_vol uboot_a || true)"
+	[ -n "$uvol" ] || { echo "unknown"; return 0; }
+	usize="$(cat "/sys/class/ubi/ubi0/$uvol/data_bytes" 2>/dev/null || echo 0)"
+	[ "$usize" -eq 1032192 ] || { echo "n/a (size=$usize)"; return 0; }
+	uboot_layout || { echo "unknown board"; return 0; }
+	i1="$(dd if="/dev/$uvol" bs=1 skip="$UBOOT_I1_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+	i2="$(dd if="/dev/$uvol" bs=1 skip="$UBOOT_I2_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+	case "${i1}:${i2}" in
+		01020054:81010054) echo "a (boot_a default, Vol+ = boot_b)" ;;
+		a1000054:80010054) echo "b (boot_b default, Vol+ = boot_a)" ;;
+		*) echo "custom (${i1}:${i2})" ;;
+	esac
+}
+
+flash_vol_verified() {
+	vname="$1"
+	img="$2"
+	expected_magic="$3"
+
+	[ -f "$img" ] || { echo "ERROR: file not found: $img" >&2; exit 1; }
+	magic="$(dd if="$img" bs=1 count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+	if [ "$magic" != "$expected_magic" ]; then
+		echo "ERROR: $img magic is 0x$magic (expected 0x$expected_magic for $vname)" >&2
+		exit 1
+	fi
+	vol="$(find_vol "$vname" || true)"
+	[ -n "$vol" ] || { echo "ERROR: UBI volume '$vname' not found" >&2; exit 1; }
+	rebs="$(cat "/sys/class/ubi/ubi0/$vol/reserved_ebs")"
+	ueb="$(cat "/sys/class/ubi/ubi0/$vol/usable_eb_size")"
+	maxb=$((rebs * ueb))
+	sz="$(stat -c '%s' "$img")"
+	if [ "$sz" -le 0 ] || [ "$sz" -gt "$maxb" ]; then
+		echo "ERROR: $img ($sz B) exceeds $vname volume capacity ($maxb B)" >&2
+		exit 1
+	fi
+	ro="$(cat /sys/class/ubi/ubi0/ro_mode 2>/dev/null || echo 1)"
+	[ "$ro" = "0" ] || { echo "ERROR: ubi0 is read-only (ro_mode=$ro)" >&2; exit 1; }
+
+	exp="$(sha256sum "$img" | awk '{print $1}')"
+	echo "[ota] Writing $img ($sz B) -> /dev/$vol ($vname)..."
+	ubiupdatevol "/dev/$vol" "$img"
+	sync
+	got="$(head -c "$sz" "/dev/$vol" | sha256sum | awk '{print $1}')"
+	if [ "$exp" != "$got" ]; then
+		echo "ERROR: SHA-256 readback mismatch on $vname! exp=$exp got=$got" >&2
+		exit 1
+	fi
+	echo "[ota] Verified $vname ($vol): sha256=$got"
+}
+
+set_default_slot() {
+	target="$1"
+	case "$target" in
+		a|b) ;;
+		*) echo "ERROR: target must be 'a' or 'b'" >&2; exit 1 ;;
+	esac
+	uvol="$(find_vol uboot_a || true)"
+	[ -n "$uvol" ] || { echo "ERROR: uboot_a volume not found" >&2; exit 1; }
+	ro="$(cat /sys/class/ubi/ubi0/ro_mode 2>/dev/null || echo 1)"
+	[ "$ro" = "0" ] || { echo "ERROR: ubi0 is read-only" >&2; exit 1; }
+
+	usize="$(cat "/sys/class/ubi/ubi0/$uvol/data_bytes")"
+	[ "$usize" -eq 1032192 ] || { echo "ERROR: unexpected uboot_a size $usize (expected 1032192)" >&2; exit 1; }
+
+	tmp_orig="/tmp/uboot_a.orig.$$"
+	tmp_new="/tmp/uboot_a.new.$$"
+	head -c "$usize" "/dev/$uvol" > "$tmp_orig"
+	orig_sha="$(sha256sum "$tmp_orig" | awk '{print $1}')"
+	uboot_layout || { rm -f "$tmp_orig"; echo "ERROR: unsupported board compatible; refusing to touch uboot_a" >&2; exit 1; }
+
+	stored_hash="$(dd if="$tmp_orig" bs=1 skip="$UBOOT_HASH_OFF" count=32 2>/dev/null | hexdump -v -e '32/1 "%02x"')"
+	calc_orig_hash="$(dd if="$tmp_orig" bs=1 skip=$((0xCC)) count="$UBOOT_PAY_LEN" 2>/dev/null | sha256sum | awk '{print $1}')"
+	if [ "$stored_hash" != "$calc_orig_hash" ]; then
+		rm -f "$tmp_orig"
+		printf 'ERROR: uboot_a FIT hash-1 at 0x%x does not match payload; refusing to touch uboot_a\n' "$UBOOT_HASH_OFF" >&2
+		exit 1
+	fi
+
+	i1="$(dd if="$tmp_orig" bs=1 skip="$UBOOT_I1_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+	i2="$(dd if="$tmp_orig" bs=1 skip="$UBOOT_I2_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+	case "${i1}:${i2}" in
+		01020054:81010054) cur_def="a" ;;
+		a1000054:80010054) cur_def="b" ;;
+		*)
+			rm -f "$tmp_orig"
+			echo "ERROR: unrecognized uboot_a branch pair (${i1}:${i2}); refusing to touch uboot_a" >&2
+			exit 1
+			;;
+	esac
+	if [ "$cur_def" = "$target" ]; then
+		rm -f "$tmp_orig"
+		echo "[ota] uboot_a already defaults to slot $target"
+		return 0
+	fi
+
+	if [ -d /data ] && [ -w /data ]; then
+		cp "$tmp_orig" /data/uboot_a.bak
+		sync
+	fi
+
+	cp "$tmp_orig" "$tmp_new"
+	if [ "$target" = "a" ]; then
+		exp_i1="01020054"; exp_i2="81010054"
+		printf '\x01\x02\x00\x54' | dd of="$tmp_new" bs=1 seek="$UBOOT_I1_OFF" count=4 conv=notrunc 2>/dev/null
+		printf '\x81\x01\x00\x54' | dd of="$tmp_new" bs=1 seek="$UBOOT_I2_OFF" count=4 conv=notrunc 2>/dev/null
+	else
+		exp_i1="a1000054"; exp_i2="80010054"
+		printf '\xa1\x00\x00\x54' | dd of="$tmp_new" bs=1 seek="$UBOOT_I1_OFF" count=4 conv=notrunc 2>/dev/null
+		printf '\x80\x01\x00\x54' | dd of="$tmp_new" bs=1 seek="$UBOOT_I2_OFF" count=4 conv=notrunc 2>/dev/null
+	fi
+
+	hash_hex="$(dd if="$tmp_new" bs=1 skip=$((0xCC)) count="$UBOOT_PAY_LEN" 2>/dev/null | sha256sum | awk '{print $1}')"
+	printf "$(echo "$hash_hex" | sed 's/../\\x&/g')" | dd of="$tmp_new" bs=1 seek="$UBOOT_HASH_OFF" count=32 conv=notrunc 2>/dev/null
+
+	chk_i1="$(dd if="$tmp_new" bs=1 skip="$UBOOT_I1_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+	chk_i2="$(dd if="$tmp_new" bs=1 skip="$UBOOT_I2_OFF" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+	chk_hash="$(dd if="$tmp_new" bs=1 skip="$UBOOT_HASH_OFF" count=32 2>/dev/null | hexdump -v -e '32/1 "%02x"')"
+	chk_sz="$(stat -c '%s' "$tmp_new")"
+	diff_cnt="$(cmp -l "$tmp_orig" "$tmp_new" | wc -l)"
+	if [ "$chk_sz" -ne "$usize" ] || [ "$chk_i1" != "$exp_i1" ] || [ "$chk_i2" != "$exp_i2" ] || \
+	   [ "$chk_hash" != "$hash_hex" ] || [ "$diff_cnt" -le 0 ] || [ "$diff_cnt" -gt 40 ]; then
+		rm -f "$tmp_orig" "$tmp_new"
+		echo "ERROR: pre-write validation failed (sz=$chk_sz i1=$chk_i1 i2=$chk_i2 diff=$diff_cnt); uboot_a untouched!" >&2
+		exit 1
+	fi
+
+	exp="$(sha256sum "$tmp_new" | awk '{print $1}')"
+	echo "[ota] Updating uboot_a default -> slot $target (diff=${diff_cnt}B, sha256=$exp)..."
+	write_ok=0
+	if ubiupdatevol "/dev/$uvol" "$tmp_new"; then
+		sync
+		got="$(head -c "$usize" "/dev/$uvol" | sha256sum | awk '{print $1}')"
+		[ "$exp" = "$got" ] && write_ok=1
+	fi
+
+	if [ "$write_ok" != "1" ]; then
+		echo "ERROR: uboot_a write/readback failed! Rolling back immediately (keeping $tmp_orig)..." >&2
+		if ubiupdatevol "/dev/$uvol" "$tmp_orig"; then
+			sync
+			rb_got="$(head -c "$usize" "/dev/$uvol" | sha256sum | awk '{print $1}')"
+			if [ "$rb_got" = "$orig_sha" ]; then
+				echo "ERROR: rollback verified OK (sha256=$rb_got); original uboot_a restored." >&2
+			else
+				echo "CRITICAL: rollback readback mismatch (exp=$orig_sha got=$rb_got)! Backup kept at $tmp_orig and /data/uboot_a.bak" >&2
+			fi
+		else
+			echo "CRITICAL: rollback ubiupdatevol failed! Do NOT reboot! Backup kept at $tmp_orig and /data/uboot_a.bak" >&2
+		fi
+		rm -f "$tmp_new"
+		exit 1
+	fi
+
+	rm -f "$tmp_orig" "$tmp_new"
+	echo "[ota] uboot_a updated and verified! Default boot is now: $(uboot_default_slot)"
+}
+
+# Pause heavy audio daemons briefly if free RAM is tight during RAM-based SquashFS rebuild
+pause_daemons_for_build() {
+	PAUSED_ECHOD=0
+	PAUSED_MICD=0
+	if [ ! -e /run/techo5/hold ] && pidof echod >/dev/null 2>&1; then
+		mkdir -p /run/techo5
+		: > /run/techo5/hold
+		killall -TERM echod 2>/dev/null || true
+		PAUSED_ECHOD=1
+	fi
+	if [ ! -e /run/echo-mic/hold ] && pidof echo-micd >/dev/null 2>&1; then
+		mkdir -p /run/echo-mic
+		: > /run/echo-mic/hold
+		killall -TERM echo-micd 2>/dev/null || true
+		PAUSED_MICD=1
+	fi
+	[ "$PAUSED_ECHOD" = "1" ] || [ "$PAUSED_MICD" = "1" ] && sleep 1 || true
+}
+
+resume_daemons_after_build() {
+	[ "${PAUSED_MICD:-0}" = "1" ] && rm -f /run/echo-mic/hold || true
+	[ "${PAUSED_ECHOD:-0}" = "1" ] && rm -f /run/techo5/hold || true
+}
+
+# Parse apk --simulate "OK: N MiB in M packages" into integer MiB (rounded up)
+parse_apk_sim_mib() {
+	awk '
+		/^OK: / {
+			val=$2; unit=$3;
+			if (unit == "KiB") printf "%d\n", int((val + 1023) / 1024);
+			else if (unit == "MiB") printf "%d\n", int(val + 0.999);
+			else if (unit == "GiB") printf "%d\n", int(val * 1024 + 0.999);
+			else if (unit == "B") print 1;
+		}
+	'
+}
+
+rebuild_slot() {
+	world_file="$1"
+	add_pkgs="$2"
+	del_pkgs="$3"
+	dry_run="$4"
+	with_boot="$5"
+	do_reboot="$6"
+
+	command -v apk >/dev/null 2>&1 || { echo "ERROR: apk not installed" >&2; exit 1; }
+	command -v mksquashfs >/dev/null 2>&1 || { echo "ERROR: mksquashfs (squashfs-tools) not installed" >&2; exit 1; }
+
+	board="$(detect_board)" || { echo "ERROR: cannot detect echo64 board" >&2; exit 1; }
+	target_slot="$(inactive_slot)"
+	echo "[ota] Board=${board}, active=$(active_slot), target inactive slot=_${target_slot}"
+
+	# Build desired package list from world file (default /etc/apk/world)
+	if [ -n "$world_file" ]; then
+		[ -r "$world_file" ] || { echo "ERROR: world file not readable: $world_file" >&2; exit 1; }
+		base_world="$(grep -v '^[[:space:]]*#' "$world_file" | tr '\n' ' ')"
+	else
+		[ -r /etc/apk/world ] || { echo "ERROR: /etc/apk/world not found" >&2; exit 1; }
+		base_world="$(tr '\n' ' ' < /etc/apk/world)"
+	fi
+
+	# Protect core board & base packages from accidental removal
+	for p in $del_pkgs; do
+		case "$p" in
+			echo64-base|echo64-board|echo64-board-cannoli|echo64-board-churro)
+				echo "ERROR: refusing to remove core package '$p'" >&2
+				exit 1
+				;;
+		esac
+	done
+
+	desired=""
+	for p in $base_world $add_pkgs; do
+		skip=0
+		for d in $del_pkgs; do
+			[ "$p" = "$d" ] && skip=1 && break
+		done
+		[ "$skip" = "1" ] && continue
+		case " $desired " in
+			*" $p "*) ;;
+			*) desired="$desired $p" ;;
+		esac
+	done
+	# Ensure board package is always present
+	case " $desired " in
+		*" echo64-board-${board} "*) ;;
+		*) desired="echo64-board-${board} $desired" ;;
+	esac
+	echo "[ota] Desired world:$desired"
+
+	work="/tmp/echo64-ota-build.$$"
+	mkdir -p "$work"
+	cleanup_work() {
+		umount "$work" 2>/dev/null || true
+		rmdir "$work" 2>/dev/null || true
+		resume_daemons_after_build
+	}
+	trap cleanup_work EXIT
+
+	mount -t tmpfs -o "size=${TMPFS_SIZE_MIB}M,mode=0755" tmpfs "$work"
+	mkdir -p "$work/root/etc/apk"
+	cp -a /etc/apk/keys "$work/root/etc/apk/"
+	cp -a /etc/apk/repositories "$work/root/etc/apk/"
+
+	echo "[ota] Simulating apk dependency resolution..."
+	# shellcheck disable=SC2086
+	sim_out="$(apk --root "$work/root" --initdb --no-cache --simulate \
+		--keys-dir "$work/root/etc/apk/keys" \
+		--repositories-file "$work/root/etc/apk/repositories" \
+		add $desired 2>&1)" || {
+		echo "$sim_out" >&2
+		echo "ERROR: apk simulation failed" >&2
+		exit 1
+	}
+	echo "$sim_out" | tail -n 5
+	sim_mib="$(printf '%s\n' "$sim_out" | parse_apk_sim_mib | tail -n 1)"
+	if [ -n "$sim_mib" ] && [ "$sim_mib" -gt "$MAX_UNPACKED_MIB" ]; then
+		echo "ERROR: simulated rootfs (${sim_mib} MiB) exceeds safe RAM limit (${MAX_UNPACKED_MIB} MiB); set ECHO64_OTA_MAX_UNPACKED_MIB to override" >&2
+		exit 1
+	fi
+
+	if [ "$dry_run" = "1" ]; then
+		echo "[ota] Dry-run passed (estimated unpacked=${sim_mib:-?} MiB, target slot=_${target_slot})."
+		exit 0
+	fi
+
+	avail_mib="$(awk '/MemAvailable:/{printf "%d\n", int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+	if [ "$avail_mib" -lt 260 ]; then
+		echo "[ota] MemAvailable=${avail_mib} MiB; temporarily pausing audio daemons for build..."
+		pause_daemons_for_build
+	fi
+
+	echo "[ota] Installing packages natively into RAM staging root..."
+	# shellcheck disable=SC2086
+	apk --root "$work/root" --initdb --no-cache \
+		--keys-dir "$work/root/etc/apk/keys" \
+		--repositories-file "$work/root/etc/apk/repositories" \
+		add $desired
+
+	# Sanity & secret-free checks before packing SquashFS
+	[ -x "$work/root/sbin/echo64-init" ] || { echo "ERROR: /sbin/echo64-init missing in staged root!" >&2; exit 1; }
+	rm -f "$work/root/root/.ssh/authorized_keys" \
+	      "$work/root/etc/wpa_supplicant/wpa_supplicant.conf" \
+	      "$work/root/etc/dropbear/dropbear_"*_host_key
+	rm -rf "$work/root/usr/share/doc" "$work/root/usr/share/man" \
+	       "$work/root/usr/share/info" "$work/root/usr/share/gtk-doc"
+
+	echo "[ota] Packing SquashFS (zstd level ${ZSTD_LEVEL}, -mem ${MKSQUASHFS_MEM})..."
+	mksquashfs "$work/root" "$work/system.sqfs" \
+		-comp zstd -Xcompression-level "$ZSTD_LEVEL" -b 262144 \
+		-mem "$MKSQUASHFS_MEM" -no-exports -all-root -noappend
+
+	# Immediately free unpacked rootfs RAM before flashing
+	rm -rf "$work/root"
+
+	boot_img=""
+	if [ "$with_boot" = "1" ]; then
+		boot_pkg="echo64-boot-${board}"
+		echo "[ota] Fetching signed ${boot_pkg}..."
+		if apk fetch --no-cache --stdout "$boot_pkg" > "$work/boot.apk" 2>/dev/null; then
+			tar -xzOf "$work/boot.apk" usr/share/echo64/boot.itb > "$work/boot.itb"
+			rm -f "$work/boot.apk"
+			boot_img="$work/boot.itb"
+		else
+			rm -f "$work/boot.apk"
+			echo "[ota] Note: ${boot_pkg} not found in configured repositories; keeping existing boot_${target_slot}."
+		fi
+	fi
+
+	flash_vol_verified "system_${target_slot}" "$work/system.sqfs" "68737173"
+	if [ -n "$boot_img" ]; then
+		flash_vol_verified "boot_${target_slot}" "$boot_img" "d00dfeed"
+	fi
+	set_default_slot "$target_slot"
+
+	echo "[ota] Slot _${target_slot} rebuilt, verified, and selected as default!"
+	if [ "$do_reboot" = "1" ]; then
+		echo "[ota] Rebooting into slot _${target_slot}..."
+		sync
+		reboot
+	else
+		echo "[ota] Run 'reboot' when ready (hold Vol+ at power-on to fall back to $(active_slot))."
+	fi
+}
+
+cmd="${1:-}"
+case "$cmd" in
+	status)
+		echo "Board:         $(detect_board || echo unknown)"
+		echo "Active slot:   $(active_slot || true)"
+		echo "Default boot:  $(uboot_default_slot)"
+		echo ""
+		lsubi
+		;;
+	flash-slot)
+		[ $# -ge 3 ] || usage
+		slot="$2"
+		boot_img="$3"
+		sys_img=""
+		force=0
+		shift 3
+		for arg in "$@"; do
+			if [ "$arg" = "--force" ]; then
+				force=1
+			elif [ -z "$sys_img" ]; then
+				sys_img="$arg"
+			else
+				usage
+			fi
+		done
+		case "$slot" in
+			a|b) ;;
+			*) echo "ERROR: slot must be 'a' or 'b'" >&2; exit 1 ;;
+		esac
+		cur="$(active_slot || true)"
+		if [ "$cur" = "unknown" ] && [ "$force" != "1" ]; then
+			echo "ERROR: could not determine active slot (pass --force only if you are sure slot _${slot} is inactive)" >&2
+			exit 1
+		fi
+		if [ "_$slot" = "$cur" ] && [ "$force" != "1" ]; then
+			echo "ERROR: refusing to overwrite active slot _${slot} (pass --force to override)" >&2
+			exit 1
+		fi
+		if [ -n "$sys_img" ]; then
+			flash_vol_verified "system_${slot}" "$sys_img" "68737173"
+		fi
+		flash_vol_verified "boot_${slot}" "$boot_img" "d00dfeed"
+		echo "[ota] Slot _${slot} update complete!"
+		;;
+	set-default)
+		[ $# -eq 2 ] || usage
+		set_default_slot "$2"
+		;;
+	upgrade|rebuild|add|del)
+		shift
+		world_file=""
+		add_pkgs=""
+		del_pkgs=""
+		dry_run=0
+		with_boot=0
+		do_reboot=0
+		[ "$cmd" = "upgrade" ] && with_boot=1
+		while [ $# -gt 0 ]; do
+			case "$1" in
+				--dry-run) dry_run=1 ;;
+				--with-boot) with_boot=1 ;;
+				--no-boot) with_boot=0 ;;
+				--reboot) do_reboot=1 ;;
+				--world-file)
+					shift
+					[ $# -gt 0 ] || usage
+					world_file="$1"
+					;;
+				-*) usage ;;
+				*)
+					case "$cmd" in
+						add) add_pkgs="$add_pkgs $1" ;;
+						del) del_pkgs="$del_pkgs $1" ;;
+						*) usage ;;
+					esac
+					;;
+			esac
+			shift
+		done
+		[ "$cmd" = "add" ] && [ -z "$add_pkgs" ] && usage
+		[ "$cmd" = "del" ] && [ -z "$del_pkgs" ] && usage
+		rebuild_slot "$world_file" "$add_pkgs" "$del_pkgs" "$dry_run" "$with_boot" "$do_reboot"
+		;;
+	*)
+		usage
+		;;
+esac

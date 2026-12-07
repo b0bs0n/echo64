@@ -1,0 +1,27 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=echo64-keys
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="Public apk repository signing key and repo config for echo64"
+url="https://github.com/b0bs0n/echo64"
+arch="noarch"
+license="GPL-2.0-only"
+options="!check !tracedeps"
+source="repo.conf"
+
+_src_root() {
+	printf '%s\n' "${ECHO64_SRC:-$startdir/../..}"
+}
+
+package() {
+	install -Dm644 "$srcdir/repo.conf" "$pkgdir/etc/echo64/repo.conf"
+
+	local kdir="${ECHO64_KEY_DIR:-$(_src_root)/keys}"
+	if [ -d "$kdir" ]; then
+		local k
+		for k in "$kdir"/*.pub; do
+			[ -f "$k" ] || continue
+			install -Dm644 "$k" "$pkgdir/etc/apk/keys/$(basename "$k")"
+		done
+	fi
+}

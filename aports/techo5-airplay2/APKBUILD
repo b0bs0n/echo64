@@ -1,0 +1,109 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=techo5-airplay2
+pkgver=5.6.3
+pkgrel=0
+_nqptp_ver=1.2.9
+_ffmpeg_ver=8.1.2
+pkgdesc="AirPlay 2 shairport-sync and nqptp (SHM ABI locked) for TECHO5 on echo64"
+url="https://github.com/mikebrady/shairport-sync"
+arch="aarch64"
+license="MIT AND GPL-2.0-only"
+depends="avahi shairport-sync"
+makedepends="
+	autoconf
+	automake
+	avahi-dev
+	libconfig-dev
+	libgcrypt-dev
+	libplist-dev
+	libplist-util
+	libsodium-dev
+	libtool
+	make
+	musl-dev
+	openssl-dev
+	patch
+	pkgconf
+	popt-dev
+	soxr-dev
+	util-linux-dev
+	xxd
+"
+install="$pkgname.pre-install $pkgname.post-install"
+
+_sha256_sps="670f9cefdb9c2d70f7df71890e63ab0a31d08a815dd0734245d935bfd01e766e"
+_sha256_nqptp="6aa1d73b8ee760bf19378c319db0d0537a867ff961764b150e19f87d96a02210"
+_sha256_ff="464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
+
+source="
+	shairport-sync-$pkgver.tar.gz::https://github.com/mikebrady/shairport-sync/archive/refs/tags/$pkgver.tar.gz
+	nqptp-$_nqptp_ver.tar.gz::https://github.com/mikebrady/nqptp/archive/refs/tags/$_nqptp_ver.tar.gz
+	ffmpeg-$_ffmpeg_ver.tar.xz::https://ffmpeg.org/releases/ffmpeg-$_ffmpeg_ver.tar.xz
+"
+
+_src_root() {
+	printf '%s\n' "${ECHO64_SRC:-$startdir/../..}"
+}
+
+prepare() {
+	printf '%s  %s\n' "$_sha256_sps" "$srcdir/shairport-sync-$pkgver.tar.gz" | sha256sum -c -
+	printf '%s  %s\n' "$_sha256_nqptp" "$srcdir/nqptp-$_nqptp_ver.tar.gz" | sha256sum -c -
+	printf '%s  %s\n' "$_sha256_ff" "$srcdir/ffmpeg-$_ffmpeg_ver.tar.xz" | sha256sum -c -
+
+	local patch_dir="$(_src_root)/patches/airplay2"
+	cd "$srcdir/nqptp-$_nqptp_ver"
+	patch -p1 < "$patch_dir/nqptp-run-as-user.patch"
+
+	cd "$srcdir/shairport-sync-$pkgver"
+	local p
+	for p in shairport-sync-stdout-delay shairport-sync-ssrc0-fallback shairport-sync-ma-format; do
+		patch -p1 < "$patch_dir/$p.patch"
+	done
+}
+
+build() {
+	export CFLAGS="${CFLAGS:-} -mcpu=cortex-a55 -O2"
+	export CXXFLAGS="${CXXFLAGS:-} -mcpu=cortex-a55 -O2"
+
+	local ff_out="$srcdir/ffmpeg-out"
+	cd "$srcdir/ffmpeg-$_ffmpeg_ver"
+	./configure --prefix="$ff_out" \
+		--enable-neon \
+		--disable-autodetect --disable-everything --disable-doc --disable-debug --disable-programs \
+		--disable-avdevice --disable-avfilter --disable-swscale --disable-network \
+		--enable-static --disable-shared --enable-pthreads \
+		--enable-avcodec --enable-avformat --enable-avutil --enable-swresample \
+		--enable-decoder=alac,aac
+	make -j"${JOBS:-4}"
+	make install
+
+	cd "$srcdir/nqptp-$_nqptp_ver"
+	autoreconf -fi
+	./configure --prefix=/usr
+	make -j"${JOBS:-4}"
+
+	cd "$srcdir/shairport-sync-$pkgver"
+	export PKG_CONFIG_PATH="$ff_out/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+	autoreconf -fi
+	./configure --prefix=/usr --sysconfdir=/etc \
+		--with-airplay-2 --with-avahi --with-ssl=openssl --with-soxr --with-stdout --with-metadata
+	make -j"${JOBS:-4}"
+}
+
+check() {
+	local sps_dir="$srcdir/shairport-sync-$pkgver"
+	local nq_dir="$srcdir/nqptp-$_nqptp_ver"
+
+	grep -q '^#define CONFIG_AIRPLAY_2 1' "$sps_dir/config.h"
+	local sv nv
+	sv="$(grep -o 'NQPTP_SHM_STRUCTURES_VERSION [0-9]*' "$sps_dir/nqptp-shm-structures.h" | cut -d' ' -f2)"
+	nv="$(grep -o 'NQPTP_SHM_STRUCTURES_VERSION [0-9]*' "$nq_dir/nqptp-shm-structures.h" | cut -d' ' -f2)"
+	[ -n "$sv" ] && [ "$sv" = "$nv" ]
+}
+
+package() {
+	install -Dm755 "$srcdir/shairport-sync-$pkgver/shairport-sync" \
+		"$pkgdir/usr/bin/techo5-shairport-sync"
+	install -Dm755 "$srcdir/nqptp-$_nqptp_ver/nqptp" \
+		"$pkgdir/usr/bin/techo5-nqptp"
+}

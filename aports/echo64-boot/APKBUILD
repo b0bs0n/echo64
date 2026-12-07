@@ -1,0 +1,49 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=echo64-boot
+pkgver=6.12.120
+pkgrel=0
+pkgdesc="Signed Linux 6.12 boot FIT images for echo64-ota (fetched via apk fetch, not installed in rootfs)"
+url="https://github.com/b0bs0n/echo64"
+arch="aarch64"
+license="GPL-2.0-only"
+subpackages="
+	$pkgname-cannoli
+	$pkgname-churro
+"
+options="!check !strip !tracedeps"
+
+_boot_dir() {
+	printf '%s\n' "${ECHO64_BOOT_DIR:-${ECHO64_SRC:-$startdir/../..}/out}"
+}
+
+_verify_fit() {
+	local img="$1"
+	local max_bytes=$((0xD0B000))
+	[ -f "$img" ] || { error "missing FIT image: $img"; return 1; }
+	local magic sz
+	magic="$(dd if="$img" bs=1 count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+	[ "$magic" = "d00dfeed" ] || { error "$img has bad FIT magic 0x$magic"; return 1; }
+	sz="$(stat -c '%s' "$img")"
+	[ "$sz" -gt 0 ] && [ "$sz" -le "$max_bytes" ] || {
+		error "$img ($sz B) exceeds boot_a/boot_b limit ($max_bytes B)"
+		return 1
+	}
+}
+
+package() {
+	mkdir -p "$pkgdir"
+}
+
+cannoli() {
+	pkgdesc="Echo Dot 5th Gen (cannoli) Linux 6.12 boot FIT image"
+	local img="$(_boot_dir)/cannoli-612-boot-a.itb"
+	_verify_fit "$img"
+	install -Dm644 "$img" "$subpkgdir/usr/share/echo64/boot.itb"
+}
+
+churro() {
+	pkgdesc="Echo Pop 1st Gen (churro) Linux 6.12 boot FIT image"
+	local img="$(_boot_dir)/churro-612-boot-a.itb"
+	_verify_fit "$img"
+	install -Dm644 "$img" "$subpkgdir/usr/share/echo64/boot.itb"
+}

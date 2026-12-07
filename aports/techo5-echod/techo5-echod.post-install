@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+mkdir -p /vendor/etc /usr/local/bin
+ln -sfn /data/techo5-store /store
+ln -sfn /data/techo5-store/techo5/audio-algorithms /vendor/etc/audio-algorithms
+ln -sfn /usr/bin/echod /usr/local/bin/echod

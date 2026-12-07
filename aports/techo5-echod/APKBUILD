@@ -1,0 +1,61 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=techo5-echod
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="TECHO5 64-bit echod daemon for echo64 (board-selected via install_if)"
+url="https://github.com/HuskerMinion/techo5"
+arch="aarch64"
+license="GPL-3.0-only"
+depends="echo64-base"
+makedepends="go"
+install="$pkgname.post-install"
+subpackages="
+	$pkgname-cannoli
+	$pkgname-churro
+"
+options="!check !strip"
+source="
+	30-echod.sh
+	30-echod-stop.sh
+"
+
+build() {
+	if [ -z "${TECHO5_SRC:-}" ] || [ ! -d "${TECHO5_SRC}/echod" ]; then
+		error "Set TECHO5_SRC=/path/to/techo5 checkout when building techo5-echod"
+		return 1
+	fi
+	mkdir -p "$builddir"
+	(
+		cd "${TECHO5_SRC}/echod"
+		export GOTOOLCHAIN=auto
+		CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+			go build -tags "dot,cannoli" -ldflags "-s -w" \
+			-o "$builddir/echod-cannoli" ./cmd/echod
+		CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+			go build -tags "dot,cannoli,churro" -ldflags "-s -w" \
+			-o "$builddir/echod-churro" ./cmd/echod
+	)
+}
+
+package() {
+	install -Dm755 "$srcdir/30-echod.sh" \
+		"$pkgdir/etc/echo64/services.d/30-echod.sh"
+	install -Dm755 "$srcdir/30-echod-stop.sh" \
+		"$pkgdir/etc/echo64/shutdown.d/30-echod.sh"
+}
+
+cannoli() {
+	pkgdesc="TECHO5 echod binary for Echo Dot 5th Gen (cannoli)"
+	depends="$pkgname=$pkgver-r$pkgrel !techo5-echod-churro"
+	install_if="$pkgname echo64-board-cannoli"
+
+	install -Dm755 "$builddir/echod-cannoli" "$subpkgdir/usr/bin/echod"
+}
+
+churro() {
+	pkgdesc="TECHO5 echod binary for Echo Pop 1st Gen (churro)"
+	depends="$pkgname=$pkgver-r$pkgrel !techo5-echod-cannoli"
+	install_if="$pkgname echo64-board-churro"
+
+	install -Dm755 "$builddir/echod-churro" "$subpkgdir/usr/bin/echod"
+}

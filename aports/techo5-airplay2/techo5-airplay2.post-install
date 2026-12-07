@@ -1,0 +1,8 @@
+#!/bin/sh
+# Remove default Avahi SSH/SFTP static service advertisements; echod publishes its own mDNS records.
+rm -f /etc/avahi/services/*.service 2>/dev/null || true
+
+# echod hardcodes /usr/local/bin/techo5-* paths
+mkdir -p /usr/local/bin
+ln -sf /usr/bin/techo5-shairport-sync /usr/local/bin/techo5-shairport-sync
+ln -sf /usr/bin/techo5-nqptp /usr/local/bin/techo5-nqptp

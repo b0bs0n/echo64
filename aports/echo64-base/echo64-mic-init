@@ -1,0 +1,34 @@
+#!/bin/sh
+# Mic ADC + UL9 4-ch capture mixer setup (AK5704, TLV320ADC5120, or ES7243L)
+set -e
+ctls="$(amixer -D hw:0 controls 2>/dev/null || true)"
+if printf '%s\n' "$ctls" | grep -q 'AK5704 Clock Mode Select'; then
+	for kv in \
+		"AK5704 Pull-down Disable bits PSW0N=1" \
+		"AK5704 Pull-down Disable bits PSW1N=1" \
+		"AK5704 Pull-down Disable bits PSW2N=1" \
+		"AK5704 Clock Mode Select=2" \
+		"AK5704 SDTO Data Length=2" \
+		"AK5704 TDM Mode Select=1" \
+		"AK5704 ADC1A Enable=1" \
+		"AK5704 ADC1B Enable=1" \
+		"AK5704 ADC2A Enable=1" \
+		"AK5704 ADC2B Enable=1" \
+		"AK5704 SDTO1 MUX=0" \
+		"AK5704 SDTO2 MUX=0"
+	do
+		amixer -D hw:0 cset name="${kv%=*}" "${kv#*=}" >/dev/null
+	done
+	rate=96000
+else
+	rate=48000
+fi
+for kv in \
+	"O26 I45 Switch=1" \
+	"O27 I44 Switch=1" \
+	"O28 I43 Switch=1" \
+	"O29 I42 Switch=1"
+do
+	amixer -D hw:0 cset name="${kv%=*}" "${kv#*=}" >/dev/null
+done
+echo "UL9 4-ch ${rate}Hz capture route initialized (use: arecord -D hw:0,9 -f S32_LE -r ${rate} -c 4 -d 2 /tmp/mic.wav)"
