@@ -15,3 +15,18 @@ build/
 __pycache__/
 *.pyc
 .DS_Store
+
+# DSP and mic build/test binaries (sources share the test_* prefix)
+dsp/test_*
+!dsp/test_*.c
+!dsp/test_*.h
+dsp/echo-dsp-ctl
+dsp/echo-dsp-play
+dsp/*.so
+mic/echo-micd
+mic/echo-mic-ctl
+mic/test_echo_mic_*
+!mic/test_echo_mic_*.c
+!mic/test_echo_mic_*.py
+mic/*.so
+*.dSYM/

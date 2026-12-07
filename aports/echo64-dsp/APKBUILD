@@ -35,7 +35,8 @@ check() {
 			return 1
 		fi
 	done
-	make -C "$builddir" SAN="" CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2" test
+	# FP_POLICY (-ffp-contract=off) is forced by the Makefile; golden asserts NEON == scalar.
+	make -C "$builddir" SAN="" CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2" test golden
 }
 
 package() {

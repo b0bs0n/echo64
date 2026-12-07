@@ -14,6 +14,12 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+/* FL_LOCKSTEP: test-only single-threaded mode. No worker threads are spawned; each
+ * async_pipeline_process_hop drains the BG and WW queues inline for bit-exact replay. */
+#if defined(FL_LOCKSTEP) && defined(ECHO_MIC_USE_ALSA)
+#error "FL_LOCKSTEP is test-only and forbidden in ALSA release builds"
+#endif
+
 #define ASYNC_RING_N 8
 
 typedef struct {
@@ -138,6 +144,15 @@ typedef struct {
     AsyncHopPacket bg_pkt_scratch;
     AsyncWWPacket ww_pkt_scratch;
     SpatialLockPayload bg_lock_scratch;
+
+    /* Thread 2 local stream state (persists across hops) */
+    bool ww_was_quiet;
+    bool lww_was_active;
+    bool rww_was_active;
+    int ww_handoff_hops;
+    int playback_nm_streak;
+    int64_t ww_last_ref_wake_sample;
+    int64_t ww_last_ref_near_sample;
 } AsyncPipelineContext;
 
 static inline float async_pipeline_latest_ww_score(const AsyncPipelineContext *ctx) {
@@ -195,21 +210,256 @@ static void async_pipeline_set_model_error(AsyncPipelineContext *ctx, bool err) 
     }
 }
 
-static void *async_ww_thread_main(void *arg) {
-    AsyncPipelineContext *ctx = (AsyncPipelineContext *)arg;
+/* Thread 2 per-packet body: microWakeWord on scan/locked/ref beams, trigger post to Thread 1. */
+static void async_ww_handle(AsyncPipelineContext *ctx, const AsyncWWPacket *pkt) {
     VoiceIsolationPipeline *p = ctx->pipe;
     int B = p->cfg.beamformer.num_scan_beams;
 
     double scan_hop_d[STFT_H * MAX_SCAN_BEAMS];
     double target_raw_d[STFT_H];
     double ref_hp_d[STFT_H];
-    bool ww_was_quiet = false;
-    bool lww_was_active = false;
-    bool rww_was_active = false;
-    int ww_handoff_hops = 0;
-    int playback_nm_streak = 0;
-    int64_t ww_last_ref_wake_sample = -(int64_t)10 * p->sr;
-    int64_t ww_last_ref_near_sample = -(int64_t)10 * p->sr;
+
+    if (!atomic_load_explicit(&ctx->ctrl_enable_wake, memory_order_relaxed) ||
+        atomic_load_explicit(&ctx->ctrl_model_error, memory_order_relaxed)) {
+        atomic_store_explicit(&ctx->latest_ww_score_bits, 0u, memory_order_relaxed);
+        return;
+    }
+
+    /* Apply any pending hot-swapped MWWModel & FA refractory resets */
+    MWWModel *swap_m = NULL;
+    int swap_sw = 0;
+    pthread_mutex_lock(&ctx->m21_mu);
+    if (ctx->pending_model) {
+        swap_m = ctx->pending_model;
+        swap_sw = ctx->pending_model_sw;
+        ctx->pending_model = NULL;
+        ctx->pending_model_sw = 0;
+    }
+    if (ctx->reset_ww_refractory) {
+        p->wakeword.last_trigger_sample = -(int64_t)10 * p->sr;
+        ctx->reset_ww_refractory = false;
+    }
+    if (ctx->reset_lww_refractory) {
+        p->locked_wakeword.last_trigger_sample = -(int64_t)10 * p->sr;
+        ctx->reset_lww_refractory = false;
+    }
+    pthread_mutex_unlock(&ctx->m21_mu);
+
+    if (swap_m) {
+        int ok_swap = (wakeword_swap_model(&p->wakeword, swap_m, swap_sw) == 0);
+        if (ok_swap && p->cfg.enable_locked_wakeword) {
+            ok_swap = (wakeword_swap_model(&p->locked_wakeword, swap_m, swap_sw) == 0);
+        }
+        if (ok_swap) {
+            ok_swap = (wakeword_swap_model(&p->ref_wakeword, swap_m, swap_sw) == 0);
+        }
+        if (!ok_swap) {
+            /* Roll back detectors so none point at freed swap_m. */
+            if (ctx->dyn_model) {
+                (void)wakeword_swap_model(&p->wakeword, ctx->dyn_model, 0);
+                if (p->cfg.enable_locked_wakeword)
+                    (void)wakeword_swap_model(&p->locked_wakeword, ctx->dyn_model, 0);
+                (void)wakeword_swap_model(&p->ref_wakeword, ctx->dyn_model, 0);
+            } else {
+                p->wakeword.model = NULL;
+                p->locked_wakeword.model = NULL;
+                p->ref_wakeword.model = NULL;
+            }
+        }
+        if (ok_swap) {
+            if (ctx->dyn_model) {
+                mww_model_free(ctx->dyn_model);
+                free(ctx->dyn_model);
+            }
+            ctx->dyn_model = swap_m;
+        } else {
+            mww_model_free(swap_m);
+            free(swap_m);
+            /* Only latch ctrl_model_error if no newer model is already queued. */
+            pthread_mutex_lock(&ctx->m21_mu);
+            if (!ctx->pending_model) {
+                atomic_store_explicit(&ctx->ctrl_model_error, true, memory_order_release);
+            }
+            pthread_mutex_unlock(&ctx->m21_mu);
+            atomic_store_explicit(&ctx->latest_ww_score_bits, 0u, memory_order_relaxed);
+            return;
+        }
+    }
+    if (!p->wakeword.model || !p->wakeword.model->valid) {
+        atomic_store_explicit(&ctx->latest_ww_score_bits, 0u, memory_order_relaxed);
+        return;
+    }
+    {
+        uint32_t th_bits = atomic_load_explicit(&ctx->ctrl_wake_th_bits, memory_order_relaxed);
+        float live_th = 0.0f;
+        memcpy(&live_th, &th_bits, sizeof(live_th));
+        pipeline_apply_wake_threshold(p, live_th);
+    }
+
+    for (int i = 0; i < STFT_H; i++) target_raw_d[i] = (double)pkt->target_raw[i];
+
+    double scores[MAX_SCAN_BEAMS];
+    memset(scores, 0, sizeof(scores));
+    WakeWordTrigger ww_trig;
+    memset(&ww_trig, 0, sizeof(ww_trig));
+    int ww_rc = 0;
+
+    int lww_rc = 0;
+    double lscore = 0.0;
+    WakeWordTrigger l_ww_trig;
+    memset(&l_ww_trig, 0, sizeof(l_ww_trig));
+
+    bool run_lww = false;
+    int64_t hop_start_cursor = pkt->sample_cursor - STFT_H;
+    if (hop_start_cursor < 0) hop_start_cursor = 0;
+
+    if (pkt->quiet_idle) {
+        if (!ctx->ww_was_quiet) {
+            /* Wipe scan CNN/frontend/flush/AGC state completely so resumed scan beams
+             * never splice pre-idle audio or leak cached flush scores. */
+            wakeword_reset_stream(&p->wakeword, pkt->sample_cursor);
+            ctx->ww_was_quiet = true;
+            ctx->ww_handoff_hops = 0;
+        }
+        p->wakeword.sample_cursor = pkt->sample_cursor;
+        if (p->cfg.enable_locked_wakeword) {
+            if (!ctx->lww_was_active) {
+                wakeword_reset_stream(&p->locked_wakeword, hop_start_cursor);
+            }
+            lww_rc = wakeword_feed_hop(&p->locked_wakeword, target_raw_d, STFT_H, &lscore, &l_ww_trig);
+            run_lww = true;
+        }
+    } else {
+        if (ctx->ww_was_quiet) {
+            ctx->ww_was_quiet = false;
+            p->wakeword.sample_cursor = hop_start_cursor;
+            /* Keep warm 1-beam detector overlapping ~1.5 s while 8 scan beams initialize. */
+            ctx->ww_handoff_hops = 96;
+        }
+        for (int i = 0; i < STFT_H * B; i++) scan_hop_d[i] = (double)pkt->scan_hop[i];
+        ww_rc = wakeword_feed_hop(&p->wakeword, scan_hop_d, STFT_H, scores, &ww_trig);
+        if (p->cfg.enable_locked_wakeword && (pkt->is_locked || ctx->ww_handoff_hops > 0)) {
+            if (!ctx->lww_was_active) {
+                wakeword_reset_stream(&p->locked_wakeword, hop_start_cursor);
+            }
+            lww_rc = wakeword_feed_hop(&p->locked_wakeword, target_raw_d, STFT_H, &lscore, &l_ww_trig);
+            run_lww = true;
+        }
+        if (ctx->ww_handoff_hops > 0) ctx->ww_handoff_hops--;
+    }
+    ctx->lww_was_active = run_lww;
+
+    /* Playback-only reference-channel MWW veto (~0% CPU in quiet, ~3% during playback):
+     * flags device-played wake words (podcasts/TV/self-replies) so Guard 1 can retire its
+     * blind -10.5 dBFS barge-in veto safely. */
+    if (pkt->ref_peak_rms > 0.01 && p->ref_wakeword.model && p->ref_wakeword.model->valid) {
+        if (!ctx->rww_was_active) {
+            wakeword_reset_stream(&p->ref_wakeword, hop_start_cursor);
+        }
+        for (int i = 0; i < STFT_H; i++) ref_hp_d[i] = (double)pkt->ref_hp[i];
+        double rscore = 0.0;
+        WakeWordTrigger r_trig;
+        memset(&r_trig, 0, sizeof(r_trig));
+        int rww_rc = wakeword_feed_hop(&p->ref_wakeword, ref_hp_d, STFT_H, &rscore, &r_trig);
+        if (rww_rc == 2 || rscore >= 0.65 || p->ref_wakeword.last_p_mean[0] >= 0.65) {
+            ctx->ww_last_ref_wake_sample = pkt->sample_cursor;
+        }
+        if (rww_rc == 2 || rscore >= 0.45 || p->ref_wakeword.last_p_mean[0] >= 0.45) {
+            ctx->ww_last_ref_near_sample = pkt->sample_cursor;
+        }
+        ctx->rww_was_active = true;
+    } else {
+        ctx->rww_was_active = false;
+    }
+
+    {
+        /* Report genuine sliding-window p_mean (excluding speculative zero-tail flush probes).
+         * During active playback (ref_peak_rms > 0.04, > -28 dBFS), require spatial
+         * corroboration across two adjacent scan beams (or locked beam + scan support) and
+         * two consecutive hops while suppressing reference-channel wake echoes, so single-beam
+         * shelf/wall music reflections do not falsely trip near-miss volume ducking. */
+        double peak_s = 0.0;
+        bool loud_playback = (pkt->ref_peak_rms > 0.04);
+        bool ref_near_veto = loud_playback &&
+            ((pkt->sample_cursor - ctx->ww_last_ref_near_sample) <= (int64_t)(0.65 * (double)p->sr));
+        if (pkt->quiet_idle) {
+            ctx->playback_nm_streak = 0;
+            if (run_lww) {
+                peak_s = p->locked_wakeword.last_p_mean[0];
+            }
+        } else if (ref_near_veto) {
+            ctx->playback_nm_streak = 0;
+            peak_s = 0.0;
+        } else if (loud_playback) {
+            double best_scan = 0.0;
+            for (int b = 0; b < B; b++) {
+                double pb = p->wakeword.last_p_mean[b];
+                if (pb > best_scan) best_scan = pb;
+                double padj = p->wakeword.last_p_mean[(b + 1) % B];
+                double pm = (pb < padj) ? pb : padj;
+                if (pm > peak_s) peak_s = pm;
+            }
+            if (run_lww) {
+                double lp = p->locked_wakeword.last_p_mean[0];
+                if (best_scan >= 0.35 && lp > peak_s) {
+                    peak_s = lp;
+                }
+            }
+            if (peak_s >= 0.45) {
+                ctx->playback_nm_streak++;
+                if (ctx->playback_nm_streak < 2) {
+                    peak_s = 0.0;
+                }
+            } else {
+                ctx->playback_nm_streak = 0;
+            }
+        } else {
+            ctx->playback_nm_streak = 0;
+            for (int b = 0; b < B; b++) {
+                if (p->wakeword.last_p_mean[b] > peak_s) peak_s = p->wakeword.last_p_mean[b];
+            }
+            if (run_lww && p->locked_wakeword.last_p_mean[0] > peak_s) {
+                peak_s = p->locked_wakeword.last_p_mean[0];
+            }
+        }
+        float pf = (float)peak_s;
+        uint32_t bits = 0;
+        memcpy(&bits, &pf, sizeof(bits));
+        atomic_store_explicit(&ctx->latest_ww_score_bits, bits, memory_order_relaxed);
+    }
+
+    if (ww_rc == 2 || lww_rc == 2) {
+        pthread_mutex_lock(&ctx->m21_mu);
+        bool prev = ctx->m21_trig.valid;
+        ctx->m21_trig.valid = true;
+        if (!prev || ww_rc == 2) {
+            ctx->m21_trig.has_ww = (prev ? ctx->m21_trig.has_ww : false) || (ww_rc == 2);
+            if (ww_rc == 2) {
+                ctx->m21_trig.ww_trig = ww_trig;
+                for (int b = 0; b < B; b++) ctx->m21_trig.scores[b] = scores[b];
+            }
+        }
+        if (!prev || lww_rc == 2) {
+            ctx->m21_trig.has_lww = (prev ? ctx->m21_trig.has_lww : false) || (lww_rc == 2);
+            if (lww_rc == 2) {
+                ctx->m21_trig.l_ww_trig = l_ww_trig;
+            }
+        }
+        ctx->m21_trig.sample_cursor = pkt->sample_cursor;
+        ctx->m21_trig.ref_peak_rms = pkt->ref_peak_rms;
+        ctx->m21_trig.bg_frame_count = pkt->bg_frame_count;
+        ctx->m21_trig.ww_sw = p->wakeword.cfg.mww_sliding_window_size;
+        ctx->m21_trig.ww_stride = (p->wakeword.model && p->wakeword.model->input_stride > 0)
+            ? p->wakeword.model->input_stride : 3;
+        ctx->m21_trig.ww_th = p->wakeword.cfg.threshold;
+        ctx->m21_trig.last_ref_wake_sample = ctx->ww_last_ref_wake_sample;
+        pthread_mutex_unlock(&ctx->m21_mu);
+    }
+}
+
+#ifndef FL_LOCKSTEP
+static void *async_ww_thread_main(void *arg) {
+    AsyncPipelineContext *ctx = (AsyncPipelineContext *)arg;
 
     while (1) {
         pthread_mutex_lock(&ctx->q12_mu);
@@ -225,245 +475,11 @@ static void *async_ww_thread_main(void *arg) {
         ctx->q12_count--;
         pthread_mutex_unlock(&ctx->q12_mu);
 
-        if (!atomic_load_explicit(&ctx->ctrl_enable_wake, memory_order_relaxed) ||
-            atomic_load_explicit(&ctx->ctrl_model_error, memory_order_relaxed)) {
-            atomic_store_explicit(&ctx->latest_ww_score_bits, 0u, memory_order_relaxed);
-            continue;
-        }
-
-        /* Apply any pending hot-swapped MWWModel & FA refractory resets */
-        MWWModel *swap_m = NULL;
-        int swap_sw = 0;
-        pthread_mutex_lock(&ctx->m21_mu);
-        if (ctx->pending_model) {
-            swap_m = ctx->pending_model;
-            swap_sw = ctx->pending_model_sw;
-            ctx->pending_model = NULL;
-            ctx->pending_model_sw = 0;
-        }
-        if (ctx->reset_ww_refractory) {
-            p->wakeword.last_trigger_sample = -(int64_t)10 * p->sr;
-            ctx->reset_ww_refractory = false;
-        }
-        if (ctx->reset_lww_refractory) {
-            p->locked_wakeword.last_trigger_sample = -(int64_t)10 * p->sr;
-            ctx->reset_lww_refractory = false;
-        }
-        pthread_mutex_unlock(&ctx->m21_mu);
-
-        if (swap_m) {
-            int ok_swap = (wakeword_swap_model(&p->wakeword, swap_m, swap_sw) == 0);
-            if (ok_swap && p->cfg.enable_locked_wakeword) {
-                ok_swap = (wakeword_swap_model(&p->locked_wakeword, swap_m, swap_sw) == 0);
-            }
-            if (ok_swap) {
-                ok_swap = (wakeword_swap_model(&p->ref_wakeword, swap_m, swap_sw) == 0);
-            }
-            if (!ok_swap) {
-                /* Roll back detectors so none point at freed swap_m. */
-                if (ctx->dyn_model) {
-                    (void)wakeword_swap_model(&p->wakeword, ctx->dyn_model, 0);
-                    if (p->cfg.enable_locked_wakeword)
-                        (void)wakeword_swap_model(&p->locked_wakeword, ctx->dyn_model, 0);
-                    (void)wakeword_swap_model(&p->ref_wakeword, ctx->dyn_model, 0);
-                } else {
-                    p->wakeword.model = NULL;
-                    p->locked_wakeword.model = NULL;
-                    p->ref_wakeword.model = NULL;
-                }
-            }
-            if (ok_swap) {
-                if (ctx->dyn_model) {
-                    mww_model_free(ctx->dyn_model);
-                    free(ctx->dyn_model);
-                }
-                ctx->dyn_model = swap_m;
-            } else {
-                mww_model_free(swap_m);
-                free(swap_m);
-                /* Only latch ctrl_model_error if no newer model is already queued. */
-                pthread_mutex_lock(&ctx->m21_mu);
-                if (!ctx->pending_model) {
-                    atomic_store_explicit(&ctx->ctrl_model_error, true, memory_order_release);
-                }
-                pthread_mutex_unlock(&ctx->m21_mu);
-                atomic_store_explicit(&ctx->latest_ww_score_bits, 0u, memory_order_relaxed);
-                continue;
-            }
-        }
-        if (!p->wakeword.model || !p->wakeword.model->valid) {
-            atomic_store_explicit(&ctx->latest_ww_score_bits, 0u, memory_order_relaxed);
-            continue;
-        }
-        {
-            uint32_t th_bits = atomic_load_explicit(&ctx->ctrl_wake_th_bits, memory_order_relaxed);
-            float live_th = 0.0f;
-            memcpy(&live_th, &th_bits, sizeof(live_th));
-            pipeline_apply_wake_threshold(p, live_th);
-        }
-
-        for (int i = 0; i < STFT_H; i++) target_raw_d[i] = (double)ctx->ww_pkt_scratch.target_raw[i];
-
-        double scores[MAX_SCAN_BEAMS];
-        memset(scores, 0, sizeof(scores));
-        WakeWordTrigger ww_trig;
-        memset(&ww_trig, 0, sizeof(ww_trig));
-        int ww_rc = 0;
-
-        int lww_rc = 0;
-        double lscore = 0.0;
-        WakeWordTrigger l_ww_trig;
-        memset(&l_ww_trig, 0, sizeof(l_ww_trig));
-
-        bool run_lww = false;
-        int64_t hop_start_cursor = ctx->ww_pkt_scratch.sample_cursor - STFT_H;
-        if (hop_start_cursor < 0) hop_start_cursor = 0;
-
-        if (ctx->ww_pkt_scratch.quiet_idle) {
-            if (!ww_was_quiet) {
-                /* Wipe scan CNN/frontend/flush/AGC state completely so resumed scan beams
-                 * never splice pre-idle audio or leak cached flush scores. */
-                wakeword_reset_stream(&p->wakeword, ctx->ww_pkt_scratch.sample_cursor);
-                ww_was_quiet = true;
-                ww_handoff_hops = 0;
-            }
-            p->wakeword.sample_cursor = ctx->ww_pkt_scratch.sample_cursor;
-            if (p->cfg.enable_locked_wakeword) {
-                if (!lww_was_active) {
-                    wakeword_reset_stream(&p->locked_wakeword, hop_start_cursor);
-                }
-                lww_rc = wakeword_feed_hop(&p->locked_wakeword, target_raw_d, STFT_H, &lscore, &l_ww_trig);
-                run_lww = true;
-            }
-        } else {
-            if (ww_was_quiet) {
-                ww_was_quiet = false;
-                p->wakeword.sample_cursor = hop_start_cursor;
-                /* Keep warm 1-beam detector overlapping ~1.5 s while 8 scan beams initialize. */
-                ww_handoff_hops = 96;
-            }
-            for (int i = 0; i < STFT_H * B; i++) scan_hop_d[i] = (double)ctx->ww_pkt_scratch.scan_hop[i];
-            ww_rc = wakeword_feed_hop(&p->wakeword, scan_hop_d, STFT_H, scores, &ww_trig);
-            if (p->cfg.enable_locked_wakeword && (ctx->ww_pkt_scratch.is_locked || ww_handoff_hops > 0)) {
-                if (!lww_was_active) {
-                    wakeword_reset_stream(&p->locked_wakeword, hop_start_cursor);
-                }
-                lww_rc = wakeword_feed_hop(&p->locked_wakeword, target_raw_d, STFT_H, &lscore, &l_ww_trig);
-                run_lww = true;
-            }
-            if (ww_handoff_hops > 0) ww_handoff_hops--;
-        }
-        lww_was_active = run_lww;
-
-        /* Playback-only reference-channel MWW veto (~0% CPU in quiet, ~3% during playback):
-         * flags device-played wake words (podcasts/TV/self-replies) so Guard 1 can retire its
-         * blind -10.5 dBFS barge-in veto safely. */
-        if (ctx->ww_pkt_scratch.ref_peak_rms > 0.01 && p->ref_wakeword.model && p->ref_wakeword.model->valid) {
-            if (!rww_was_active) {
-                wakeword_reset_stream(&p->ref_wakeword, hop_start_cursor);
-            }
-            for (int i = 0; i < STFT_H; i++) ref_hp_d[i] = (double)ctx->ww_pkt_scratch.ref_hp[i];
-            double rscore = 0.0;
-            WakeWordTrigger r_trig;
-            memset(&r_trig, 0, sizeof(r_trig));
-            int rww_rc = wakeword_feed_hop(&p->ref_wakeword, ref_hp_d, STFT_H, &rscore, &r_trig);
-            if (rww_rc == 2 || rscore >= 0.65 || p->ref_wakeword.last_p_mean[0] >= 0.65) {
-                ww_last_ref_wake_sample = ctx->ww_pkt_scratch.sample_cursor;
-            }
-            if (rww_rc == 2 || rscore >= 0.45 || p->ref_wakeword.last_p_mean[0] >= 0.45) {
-                ww_last_ref_near_sample = ctx->ww_pkt_scratch.sample_cursor;
-            }
-            rww_was_active = true;
-        } else {
-            rww_was_active = false;
-        }
-
-        {
-            /* Report genuine sliding-window p_mean (excluding speculative zero-tail flush probes).
-             * During active playback (ref_peak_rms > 0.04, > -28 dBFS), require spatial
-             * corroboration across two adjacent scan beams (or locked beam + scan support) and
-             * two consecutive hops while suppressing reference-channel wake echoes, so single-beam
-             * shelf/wall music reflections do not falsely trip near-miss volume ducking. */
-            double peak_s = 0.0;
-            bool loud_playback = (ctx->ww_pkt_scratch.ref_peak_rms > 0.04);
-            bool ref_near_veto = loud_playback &&
-                ((ctx->ww_pkt_scratch.sample_cursor - ww_last_ref_near_sample) <= (int64_t)(0.65 * (double)p->sr));
-            if (ctx->ww_pkt_scratch.quiet_idle) {
-                playback_nm_streak = 0;
-                if (run_lww) {
-                    peak_s = p->locked_wakeword.last_p_mean[0];
-                }
-            } else if (ref_near_veto) {
-                playback_nm_streak = 0;
-                peak_s = 0.0;
-            } else if (loud_playback) {
-                double best_scan = 0.0;
-                for (int b = 0; b < B; b++) {
-                    double pb = p->wakeword.last_p_mean[b];
-                    if (pb > best_scan) best_scan = pb;
-                    double padj = p->wakeword.last_p_mean[(b + 1) % B];
-                    double pm = (pb < padj) ? pb : padj;
-                    if (pm > peak_s) peak_s = pm;
-                }
-                if (run_lww) {
-                    double lp = p->locked_wakeword.last_p_mean[0];
-                    if (best_scan >= 0.35 && lp > peak_s) {
-                        peak_s = lp;
-                    }
-                }
-                if (peak_s >= 0.45) {
-                    playback_nm_streak++;
-                    if (playback_nm_streak < 2) {
-                        peak_s = 0.0;
-                    }
-                } else {
-                    playback_nm_streak = 0;
-                }
-            } else {
-                playback_nm_streak = 0;
-                for (int b = 0; b < B; b++) {
-                    if (p->wakeword.last_p_mean[b] > peak_s) peak_s = p->wakeword.last_p_mean[b];
-                }
-                if (run_lww && p->locked_wakeword.last_p_mean[0] > peak_s) {
-                    peak_s = p->locked_wakeword.last_p_mean[0];
-                }
-            }
-            float pf = (float)peak_s;
-            uint32_t bits = 0;
-            memcpy(&bits, &pf, sizeof(bits));
-            atomic_store_explicit(&ctx->latest_ww_score_bits, bits, memory_order_relaxed);
-        }
-
-        if (ww_rc == 2 || lww_rc == 2) {
-            pthread_mutex_lock(&ctx->m21_mu);
-            bool prev = ctx->m21_trig.valid;
-            ctx->m21_trig.valid = true;
-            if (!prev || ww_rc == 2) {
-                ctx->m21_trig.has_ww = (prev ? ctx->m21_trig.has_ww : false) || (ww_rc == 2);
-                if (ww_rc == 2) {
-                    ctx->m21_trig.ww_trig = ww_trig;
-                    for (int b = 0; b < B; b++) ctx->m21_trig.scores[b] = scores[b];
-                }
-            }
-            if (!prev || lww_rc == 2) {
-                ctx->m21_trig.has_lww = (prev ? ctx->m21_trig.has_lww : false) || (lww_rc == 2);
-                if (lww_rc == 2) {
-                    ctx->m21_trig.l_ww_trig = l_ww_trig;
-                }
-            }
-            ctx->m21_trig.sample_cursor = ctx->ww_pkt_scratch.sample_cursor;
-            ctx->m21_trig.ref_peak_rms = ctx->ww_pkt_scratch.ref_peak_rms;
-            ctx->m21_trig.bg_frame_count = ctx->ww_pkt_scratch.bg_frame_count;
-            ctx->m21_trig.ww_sw = p->wakeword.cfg.mww_sliding_window_size;
-            ctx->m21_trig.ww_stride = (p->wakeword.model && p->wakeword.model->input_stride > 0)
-                ? p->wakeword.model->input_stride : 3;
-            ctx->m21_trig.ww_th = p->wakeword.cfg.threshold;
-            ctx->m21_trig.last_ref_wake_sample = ww_last_ref_wake_sample;
-            pthread_mutex_unlock(&ctx->m21_mu);
-        }
+        async_ww_handle(ctx, &ctx->ww_pkt_scratch);
     }
     return NULL;
 }
+#endif
 
 static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrigMsg *msg) {
     VoiceIsolationPipeline *p = ctx->pipe;
@@ -629,14 +645,145 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
     }
 }
 
-static void *async_bg_thread_main(void *arg) {
-    AsyncPipelineContext *ctx = (AsyncPipelineContext *)arg;
+/* Thread 1 per-packet body: R_bg/scan beams/DOA, lock commits, push to Thread 2, trigger intake. */
+static void async_bg_handle(AsyncPipelineContext *ctx, const AsyncHopPacket *pkt) {
     VoiceIsolationPipeline *p = ctx->pipe;
     SpatialFrontEnd *s = &p->spatial;
     int B = p->cfg.beamformer.num_scan_beams;
 
     double echo_pwr_d[STFT_F];
     double scan_hop_d[STFT_H * MAX_SCAN_BEAMS];
+
+    for (int f = 0; f < STFT_F; f++) echo_pwr_d[f] = (double)pkt->echo_pwr[f];
+
+    bool w_omni_upd = false;
+    double tr_bg_sb = 1e-18;
+    double passive_doa_deg = 0.0;
+    bool passive_doa_valid = false;
+
+    spatial_bg_step(s, pkt->Y, pkt->Y_wpe, echo_pwr_d,
+                    pkt->freeze_bg, pkt->quiet_idle,
+                    pkt->is_locked, pkt->on_axis_hangover,
+                    scan_hop_d, &w_omni_upd, &tr_bg_sb,
+                    &passive_doa_deg, &passive_doa_valid);
+
+    /* Handle Thread 0 regime-shift covariance bootstrap or external force-lock pulse off RT thread */
+    int boot_req = pkt->boot_req;
+    bool prep_boot_lock = false;
+    bool prep_force_lock = false;
+    bool expire_lock = false;
+    if (ctx->bg_is_locked && pkt->on_axis_hangover > 0) {
+        ctx->bg_last_lock_activity_sample = pkt->sample_cursor;
+    }
+    if (pkt->force_lock) {
+        DOAEstimate fdoa = spatial_lock_from_external_trigger(s);
+        if (fdoa.confidence >= 0.16) {
+            ctx->bg_is_locked = true;
+            ctx->bg_last_doa = fdoa;
+            ctx->bg_last_lock_activity_sample = pkt->sample_cursor;
+            spatial_prepare_lock_payload(s, &fdoa, &ctx->bg_lock_scratch);
+            prep_force_lock = true;
+            fprintf(stderr, "[LOCK-EXT] doa=%.1f conf=%.3f\n", fdoa.azimuth_deg, fdoa.confidence);
+        }
+    } else if (ctx->bg_is_locked && pkt->quiet_idle &&
+               pkt->ref_peak_rms < 0.01 &&
+               (pkt->sample_cursor - ctx->bg_last_lock_activity_sample) >= (int64_t)15 * p->sr) {
+        /* Expire stale spatial lock after 15 s without wake/on-axis speech once the room
+         * is quiet (never mid-playback or mid-interferer where dropping w_locked loses
+         * the active spatial null and RES postfilter). */
+        ctx->bg_is_locked = false;
+        expire_lock = true;
+    } else if (boot_req == 1 && ctx->bg_is_locked) {
+        spatial_prepare_lock_payload(s, &ctx->bg_last_doa, &ctx->bg_lock_scratch);
+        prep_boot_lock = true;
+    }
+
+    /* Publish BG scalars (& w_omni / boot / force-lock payloads) to Thread 0 */
+    pthread_mutex_lock(&ctx->m10_mu);
+    ctx->bg_updates_snap = s->bg_updates;
+    ctx->echo_resid_updates_snap = s->echo_resid_updates;
+    ctx->tr_bg_sb_snap = tr_bg_sb;
+    ctx->passive_doa_deg_snap = passive_doa_deg;
+    ctx->passive_doa_valid_snap = passive_doa_valid;
+    if (w_omni_upd) {
+        memcpy(ctx->w_omni_snap, s->w_omni, sizeof(ctx->w_omni_snap));
+        ctx->w_omni_gen++;
+    }
+    if (prep_force_lock) {
+        ctx->pending_lock = ctx->bg_lock_scratch;
+        ctx->has_pending_lock = true;
+        ctx->has_pending_unlock = false;
+        ctx->pending_lock_keep_pf = false;
+        ctx->has_pending_boot_blend = false;
+        ctx->bg_freeze_until_sample = pkt->sample_cursor
+            + (int64_t)(p->cfg.freeze_bg_after_wake_s * (double)p->sr);
+    } else if (expire_lock && !ctx->has_pending_lock) {
+        ctx->has_pending_unlock = true;
+        ctx->has_pending_boot_blend = false;
+    } else if (prep_boot_lock && !ctx->has_pending_lock) {
+        ctx->pending_lock = ctx->bg_lock_scratch;
+        ctx->has_pending_lock = true;
+        ctx->pending_lock_keep_pf = true;
+        ctx->has_pending_boot_blend = false;
+    } else if (boot_req == 2 && ctx->bg_is_locked && !ctx->has_pending_lock) {
+        int M = s->M, Kl = s->K_locked;
+        size_t kl2 = (size_t)Kl * (size_t)Kl;
+        memcpy(ctx->boot_bg_wpd, s->R_bg_wpd_locked, (size_t)STFT_F * kl2 * sizeof(c64));
+        for (int f = 0; f < STFT_F; f++) {
+            memcpy(ctx->boot_bg_1[f], s->R_bg_wpe_1[f], (size_t)(M * M) * sizeof(c64));
+        }
+        ctx->has_pending_boot_blend = true;
+    }
+    pthread_mutex_unlock(&ctx->m10_mu);
+
+    /* Push 8 scan beams + target_raw to Thread 2 (microWakeWord) only when wake detection is enabled */
+    if (atomic_load_explicit(&ctx->ctrl_enable_wake, memory_order_relaxed) &&
+        !atomic_load_explicit(&ctx->ctrl_model_error, memory_order_relaxed)) {
+        pthread_mutex_lock(&ctx->q12_mu);
+        if (ctx->q12_count == ASYNC_RING_N) {
+            ctx->q12_head = (ctx->q12_head + 1) % ASYNC_RING_N;
+            ctx->q12_count--;
+            ctx->q12_drops++;
+        }
+        AsyncWWPacket *wp = &ctx->q12[ctx->q12_tail];
+        wp->quiet_idle = pkt->quiet_idle;
+        wp->is_locked = ctx->bg_is_locked;
+        if (!wp->quiet_idle) {
+            for (int i = 0; i < STFT_H * B; i++) wp->scan_hop[i] = (float)scan_hop_d[i];
+        }
+        memcpy(wp->target_raw, pkt->target_raw, STFT_H * sizeof(float));
+        memcpy(wp->ref_hp, pkt->ref_hp, STFT_H * sizeof(float));
+        wp->sample_cursor = pkt->sample_cursor;
+        wp->ref_peak_rms = pkt->ref_peak_rms;
+        wp->bg_frame_count = s->frame_count;
+        ctx->q12_tail = (ctx->q12_tail + 1) % ASYNC_RING_N;
+        ctx->q12_count++;
+        pthread_cond_signal(&ctx->q12_cond);
+        pthread_mutex_unlock(&ctx->q12_mu);
+    } else {
+        atomic_store_explicit(&ctx->latest_ww_score_bits, 0u, memory_order_relaxed);
+    }
+
+    /* Check if Thread 2 posted a wake-word trigger */
+    AsyncWWTrigMsg tmsg;
+    tmsg.valid = false;
+    pthread_mutex_lock(&ctx->m21_mu);
+    if (ctx->m21_trig.valid) {
+        tmsg = ctx->m21_trig;
+        ctx->m21_trig.valid = false;
+    }
+    pthread_mutex_unlock(&ctx->m21_mu);
+
+    if (tmsg.valid &&
+        atomic_load_explicit(&ctx->ctrl_enable_wake, memory_order_relaxed) &&
+        !atomic_load_explicit(&ctx->ctrl_model_error, memory_order_relaxed)) {
+        async_bg_handle_trigger(ctx, &tmsg);
+    }
+}
+
+#ifndef FL_LOCKSTEP
+static void *async_bg_thread_main(void *arg) {
+    AsyncPipelineContext *ctx = (AsyncPipelineContext *)arg;
 
     while (1) {
         pthread_mutex_lock(&ctx->q01_mu);
@@ -652,131 +799,7 @@ static void *async_bg_thread_main(void *arg) {
         ctx->q01_count--;
         pthread_mutex_unlock(&ctx->q01_mu);
 
-        for (int f = 0; f < STFT_F; f++) echo_pwr_d[f] = (double)ctx->bg_pkt_scratch.echo_pwr[f];
-
-        bool w_omni_upd = false;
-        double tr_bg_sb = 1e-18;
-        double passive_doa_deg = 0.0;
-        bool passive_doa_valid = false;
-
-        spatial_bg_step(s, ctx->bg_pkt_scratch.Y, ctx->bg_pkt_scratch.Y_wpe, echo_pwr_d,
-                        ctx->bg_pkt_scratch.freeze_bg, ctx->bg_pkt_scratch.quiet_idle,
-                        ctx->bg_pkt_scratch.is_locked, ctx->bg_pkt_scratch.on_axis_hangover,
-                        scan_hop_d, &w_omni_upd, &tr_bg_sb,
-                        &passive_doa_deg, &passive_doa_valid);
-
-        /* Handle Thread 0 regime-shift covariance bootstrap or external force-lock pulse off RT thread */
-        int boot_req = ctx->bg_pkt_scratch.boot_req;
-        bool prep_boot_lock = false;
-        bool prep_force_lock = false;
-        bool expire_lock = false;
-        if (ctx->bg_is_locked && ctx->bg_pkt_scratch.on_axis_hangover > 0) {
-            ctx->bg_last_lock_activity_sample = ctx->bg_pkt_scratch.sample_cursor;
-        }
-        if (ctx->bg_pkt_scratch.force_lock) {
-            DOAEstimate fdoa = spatial_lock_from_external_trigger(s);
-            if (fdoa.confidence >= 0.16) {
-                ctx->bg_is_locked = true;
-                ctx->bg_last_doa = fdoa;
-                ctx->bg_last_lock_activity_sample = ctx->bg_pkt_scratch.sample_cursor;
-                spatial_prepare_lock_payload(s, &fdoa, &ctx->bg_lock_scratch);
-                prep_force_lock = true;
-                fprintf(stderr, "[LOCK-EXT] doa=%.1f conf=%.3f\n", fdoa.azimuth_deg, fdoa.confidence);
-            }
-        } else if (ctx->bg_is_locked && ctx->bg_pkt_scratch.quiet_idle &&
-                   ctx->bg_pkt_scratch.ref_peak_rms < 0.01 &&
-                   (ctx->bg_pkt_scratch.sample_cursor - ctx->bg_last_lock_activity_sample) >= (int64_t)15 * p->sr) {
-            /* Expire stale spatial lock after 15 s without wake/on-axis speech once the room
-             * is quiet (never mid-playback or mid-interferer where dropping w_locked loses
-             * the active spatial null and RES postfilter). */
-            ctx->bg_is_locked = false;
-            expire_lock = true;
-        } else if (boot_req == 1 && ctx->bg_is_locked) {
-            spatial_prepare_lock_payload(s, &ctx->bg_last_doa, &ctx->bg_lock_scratch);
-            prep_boot_lock = true;
-        }
-
-        /* Publish BG scalars (& w_omni / boot / force-lock payloads) to Thread 0 */
-        pthread_mutex_lock(&ctx->m10_mu);
-        ctx->bg_updates_snap = s->bg_updates;
-        ctx->echo_resid_updates_snap = s->echo_resid_updates;
-        ctx->tr_bg_sb_snap = tr_bg_sb;
-        ctx->passive_doa_deg_snap = passive_doa_deg;
-        ctx->passive_doa_valid_snap = passive_doa_valid;
-        if (w_omni_upd) {
-            memcpy(ctx->w_omni_snap, s->w_omni, sizeof(ctx->w_omni_snap));
-            ctx->w_omni_gen++;
-        }
-        if (prep_force_lock) {
-            ctx->pending_lock = ctx->bg_lock_scratch;
-            ctx->has_pending_lock = true;
-            ctx->has_pending_unlock = false;
-            ctx->pending_lock_keep_pf = false;
-            ctx->has_pending_boot_blend = false;
-            ctx->bg_freeze_until_sample = ctx->bg_pkt_scratch.sample_cursor
-                + (int64_t)(p->cfg.freeze_bg_after_wake_s * (double)p->sr);
-        } else if (expire_lock && !ctx->has_pending_lock) {
-            ctx->has_pending_unlock = true;
-            ctx->has_pending_boot_blend = false;
-        } else if (prep_boot_lock && !ctx->has_pending_lock) {
-            ctx->pending_lock = ctx->bg_lock_scratch;
-            ctx->has_pending_lock = true;
-            ctx->pending_lock_keep_pf = true;
-            ctx->has_pending_boot_blend = false;
-        } else if (boot_req == 2 && ctx->bg_is_locked && !ctx->has_pending_lock) {
-            int M = s->M, Kl = s->K_locked;
-            size_t kl2 = (size_t)Kl * (size_t)Kl;
-            memcpy(ctx->boot_bg_wpd, s->R_bg_wpd_locked, (size_t)STFT_F * kl2 * sizeof(c64));
-            for (int f = 0; f < STFT_F; f++) {
-                memcpy(ctx->boot_bg_1[f], s->R_bg_wpe_1[f], (size_t)(M * M) * sizeof(c64));
-            }
-            ctx->has_pending_boot_blend = true;
-        }
-        pthread_mutex_unlock(&ctx->m10_mu);
-
-        /* Push 8 scan beams + target_raw to Thread 2 (microWakeWord) only when wake detection is enabled */
-        if (atomic_load_explicit(&ctx->ctrl_enable_wake, memory_order_relaxed) &&
-            !atomic_load_explicit(&ctx->ctrl_model_error, memory_order_relaxed)) {
-            pthread_mutex_lock(&ctx->q12_mu);
-            if (ctx->q12_count == ASYNC_RING_N) {
-                ctx->q12_head = (ctx->q12_head + 1) % ASYNC_RING_N;
-                ctx->q12_count--;
-                ctx->q12_drops++;
-            }
-            AsyncWWPacket *wp = &ctx->q12[ctx->q12_tail];
-            wp->quiet_idle = ctx->bg_pkt_scratch.quiet_idle;
-            wp->is_locked = ctx->bg_is_locked;
-            if (!wp->quiet_idle) {
-                for (int i = 0; i < STFT_H * B; i++) wp->scan_hop[i] = (float)scan_hop_d[i];
-            }
-            memcpy(wp->target_raw, ctx->bg_pkt_scratch.target_raw, STFT_H * sizeof(float));
-            memcpy(wp->ref_hp, ctx->bg_pkt_scratch.ref_hp, STFT_H * sizeof(float));
-            wp->sample_cursor = ctx->bg_pkt_scratch.sample_cursor;
-            wp->ref_peak_rms = ctx->bg_pkt_scratch.ref_peak_rms;
-            wp->bg_frame_count = s->frame_count;
-            ctx->q12_tail = (ctx->q12_tail + 1) % ASYNC_RING_N;
-            ctx->q12_count++;
-            pthread_cond_signal(&ctx->q12_cond);
-            pthread_mutex_unlock(&ctx->q12_mu);
-        } else {
-            atomic_store_explicit(&ctx->latest_ww_score_bits, 0u, memory_order_relaxed);
-        }
-
-        /* Check if Thread 2 posted a wake-word trigger */
-        AsyncWWTrigMsg tmsg;
-        tmsg.valid = false;
-        pthread_mutex_lock(&ctx->m21_mu);
-        if (ctx->m21_trig.valid) {
-            tmsg = ctx->m21_trig;
-            ctx->m21_trig.valid = false;
-        }
-        pthread_mutex_unlock(&ctx->m21_mu);
-
-        if (tmsg.valid &&
-            atomic_load_explicit(&ctx->ctrl_enable_wake, memory_order_relaxed) &&
-            !atomic_load_explicit(&ctx->ctrl_model_error, memory_order_relaxed)) {
-            async_bg_handle_trigger(ctx, &tmsg);
-        }
+        async_bg_handle(ctx, &ctx->bg_pkt_scratch);
     }
 
     /* Signal Thread 2 to drain and exit */
@@ -786,12 +809,15 @@ static void *async_bg_thread_main(void *arg) {
     pthread_mutex_unlock(&ctx->q12_mu);
     return NULL;
 }
+#endif /* !FL_LOCKSTEP */
 
 static int async_pipeline_start(AsyncPipelineContext *ctx, VoiceIsolationPipeline *pipe) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->pipe = pipe;
     ctx->bg_last_any_trigger_sample = -(int64_t)10 * pipe->sr;
     ctx->bg_freeze_until_sample = -1;
+    ctx->ww_last_ref_wake_sample = -(int64_t)10 * pipe->sr;
+    ctx->ww_last_ref_near_sample = -(int64_t)10 * pipe->sr;
     atomic_store_explicit(&ctx->ctrl_enable_wake, true, memory_order_relaxed);
     atomic_store_explicit(&ctx->ctrl_model_error, false, memory_order_relaxed);
     atomic_store_explicit(&ctx->ctrl_wake_th_bits, 0u, memory_order_relaxed);
@@ -812,6 +838,10 @@ static int async_pipeline_start(AsyncPipelineContext *ctx, VoiceIsolationPipelin
     pthread_mutex_init(&ctx->m21_mu, NULL);
     pthread_mutex_init(&ctx->m10_mu, NULL);
 
+#ifdef FL_LOCKSTEP
+    ctx->running = true;
+    return 0;
+#else
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 512u * 1024u);
@@ -832,7 +862,32 @@ static int async_pipeline_start(AsyncPipelineContext *ctx, VoiceIsolationPipelin
     pthread_attr_destroy(&attr);
     ctx->running = true;
     return 0;
+#endif
 }
+
+#ifdef FL_LOCKSTEP
+/* Run queued BG then WW packets inline until both queues are empty (fixed q01 -> q12 order). */
+static void async_lockstep_drain(AsyncPipelineContext *ctx) {
+    for (;;) {
+        bool did = false;
+        while (ctx->q01_count > 0) {
+            ctx->bg_pkt_scratch = ctx->q01[ctx->q01_head];
+            ctx->q01_head = (ctx->q01_head + 1) % ASYNC_RING_N;
+            ctx->q01_count--;
+            async_bg_handle(ctx, &ctx->bg_pkt_scratch);
+            did = true;
+        }
+        while (ctx->q12_count > 0) {
+            ctx->ww_pkt_scratch = ctx->q12[ctx->q12_head];
+            ctx->q12_head = (ctx->q12_head + 1) % ASYNC_RING_N;
+            ctx->q12_count--;
+            async_ww_handle(ctx, &ctx->ww_pkt_scratch);
+            did = true;
+        }
+        if (!did) break;
+    }
+}
+#endif
 
 static void async_pipeline_stop(AsyncPipelineContext *ctx) {
     if (!ctx->running) return;
@@ -841,8 +896,12 @@ static void async_pipeline_stop(AsyncPipelineContext *ctx) {
     pthread_cond_broadcast(&ctx->q01_cond);
     pthread_mutex_unlock(&ctx->q01_mu);
 
+#ifdef FL_LOCKSTEP
+    async_lockstep_drain(ctx);
+#else
     pthread_join(ctx->th_bg, NULL);
     pthread_join(ctx->th_ww, NULL);
+#endif
     ctx->running = false;
 
     if (ctx->pending_model) {
@@ -1070,6 +1129,9 @@ static bool async_pipeline_process_hop(
     } else {
         for (int i = 0; i < STFT_H; i++) iso_agc_out[i] = (float)target_clean[i];
     }
+#ifdef FL_LOCKSTEP
+    async_lockstep_drain(ctx);
+#endif
     return trig_fired;
 }
 

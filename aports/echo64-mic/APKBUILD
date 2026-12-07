@@ -35,19 +35,14 @@ check() {
 		error "$so references snd_dlsym_start (missing -DPIC)"
 		return 1
 	fi
+	# Run heavy CPU tests first, then timing-sensitive e2e sequentially so
+	# abuild's MAKEFLAGS=-j$JOBS cannot starve e2e sleeps.
 	make -C "$builddir" SAN="" \
 		CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 -Wno-stringop-overflow -Wno-stringop-overread" \
-		test_echo_mic_ring test_echo_mic_dsp
-	./test_echo_mic_ring
-	./test_echo_mic_dsp
-	# Run full synthetic e2e test against a release-flag musl echo-micd to catch stack overflows
-	cp -a echo-micd echo-micd.alsa
-	cc -mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections \
-		-fno-math-errno -fno-trapping-math -fno-signed-zeros -ffp-contract=fast -fassociative-math -freciprocal-math \
-		-Wno-stringop-overflow -Wno-stringop-overread -DMAX_MICS=3 \
-		echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o echo-micd
-	python3 test_echo_mic_e2e.py
-	mv -f echo-micd.alsa echo-micd
+		test-unit golden test-release-math
+	make -C "$builddir" -j1 SAN="" \
+		CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 -Wno-stringop-overflow -Wno-stringop-overread" \
+		test-e2e-release
 }
 
 package() {
