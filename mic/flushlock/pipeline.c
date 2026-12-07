@@ -339,11 +339,19 @@ static bool pipeline_eval_scan_guards(
             is_rear_lobe_fa && !is_low_conf_lock && !bad_doa_update
             && matches_locked_talker
         );
+        int wb = ww_trig->beam_idx;
+        double best_adj = 0.0;
+        if (wb >= 0 && wb < B && B > 1) {
+            double al = ww_trig->all_beam_scores[(wb + B - 1) % B];
+            double ar = ww_trig->all_beam_scores[(wb + 1) % B];
+            best_adj = (al > ar) ? al : ar;
+        }
+        bool near_prev = fabs(angular_distance_deg(ww_trig->beam_azimuth_deg, prev_doa->azimuth_deg)) <= 55.0;
         bool preserve_during_echo = (
             echo_now_active
-            && ((fabs(angular_distance_deg(ww_trig->beam_azimuth_deg, prev_doa->azimuth_deg)) <= 55.0
-                 && ww_trig->score >= 0.86)
-                || ww_trig->score >= 0.92)
+            && ((near_prev && ww_trig->score >= 0.86 && best_adj >= 0.50)
+                || (near_prev && ww_trig->score >= 0.94)
+                || (ww_trig->score >= 0.92 && best_adj >= 0.50))
         );
         if (preserve_on_locked_doa || preserve_during_echo) {
             *commit_lock_out = false;
