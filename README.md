@@ -1,8 +1,8 @@
 # echo64
 
-Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, **unified resident mic capture + in-process NEON FlushLock v2 DSP**, and wireless A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, built for [TECHO5](https://github.com/HuskerMinion/techo5).
+Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, **unified resident mic capture + in-process NEON FlushLock v2 DSP**, signed Alpine `apk` repository, and on-device A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, built for [TECHO5](https://github.com/HuskerMinion/techo5).
 
-> **Legal & flash safety:** No proprietary blobs (stock bootloaders, vendor audio tuning tables) are shipped here; MT7663 Wi-Fi/BT firmware (`mt7663pr2h.bin`, `mt7663_n9_v3.bin`) is fetched at build time from upstream `linux-firmware`, and the `dsp/` playback plugins use clean-room parametric RBJ filters only. In DTS, `mtd0..mtd6` are `read-only;` and `ubi0` (`mtd7`) stops at `0x1fe00000` before the factory SPI-NAND BBT.
+> **Legal & flash safety:** No proprietary blobs (stock bootloaders, vendor audio tuning tables) are shipped here; MT7663 Wi-Fi/BT firmware (`mt7663pr2h.bin`, `mt7663_n9_v3.bin`) is fetched at build time from upstream `linux-firmware` (tag-pinned & SHA-256 verified), and the `dsp/` playback plugins use clean-room parametric RBJ filters only. In DTS, `mtd0..mtd6` are `read-only;` and `ubi0` (`mtd7`) stops at `0x1fe00000` before the factory SPI-NAND BBT.
 
 ---
 
@@ -30,19 +30,20 @@ Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** 
 | **ALS (`cannoli`)** | Out-of-tree IIO `drivers/iio/light/tsl2540.c` (`in_intensity{0,1}_raw`, `calibscale`, `integration_time`) | Verified |
 | **Thermal** | `mt8519-thermal` (`cpu-thermal`) with OP-TEE eFuse calibration | Verified |
 | **USB Console** | Mainline `mtu3` + `phy-mtk-tphy` CDC-ACM `/dev/ttyGS0` (unauthenticated root recovery shell) | Verified |
-| **Streaming & Voice** | AirPlay 1 (`shairport-sync`), AirPlay 2 (`techo5-shairport-sync` + `techo5-nqptp` + `avahi`), 64-bit `echod` | Verified |
+| **Streaming & Voice** | AirPlay 2 (`techo5-shairport-sync` + `techo5-nqptp` + `avahi`), 64-bit `echod` | Verified |
+| **Packaging & OTA** | Signed Alpine 3.25 `apk` repo (`aports/`), on-device RAM A/B SquashFS rebuild (`echo64-ota`), atomic `UBI_IOCEBCH` LEB-3 slot switcher (`echo64-slot-ctl`) | Verified on `churro` |
 
 ### Playback DSP Architecture (`dsp/`)
 
-Every Linux audio client (`echod` via `echo-dsp-play`, `shairport-sync`, `bluealsad`, `aplay`) plays through `/etc/asound.conf` → `pcm.echo_dsp` (`libasound_module_pcm_<board>_dsp.so`) → `hw:0,1` (`DL2` → `ETDM2`), keeping hardware AEC loopback to `UL9` intact and removing per-board Go playback tuning from `echod`:
+Every Linux audio client (`echod` via `echo-dsp-play`, `techo5-shairport-sync`, `bluealsad`, `aplay`) plays through `/etc/alsa/conf.d/50-echo64.conf` → `pcm.echo_dsp` (`libasound_module_pcm_<board>_dsp.so`) → `hw:0,1` (`DL2` → `ETDM2`), keeping hardware AEC loopback to `UL9` intact and removing per-board Go playback tuning from `echod`:
 
 - **Shared control ABI (`dsp/echo_dsp_ctl.h`):** 64-byte `mmap`'d seqlock state at `/run/echo-dsp/state` (`volume`, `bass_db`, `mid_db`, `treble_db`, `flags` [`BYPASS`/`MUTE`/`SPEECH_CUT`], `thermal_mode`, `ultrasound_hz`). Live inspection and A/B testing via `-static` musl `echo-dsp-ctl` (`echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`).
-- **`cannoli_dsp` (96 kHz native, `N = 768` / 8 ms, `~31 KB` `.so`, `1.5 MB` RSS / `3%` of 1 core live):** continuous 31-step C1 Hermite volume curve, 4-shelf `UserEQ` + `SpeechCut`, 2-shelf continuous `VolEQ` (20 ms smoothing), 10-section clean-room RBJ `DriverEQ`, 4-band stereo-linked `MBLimiter_LR` (`200/900/5000 Hz`, absolute thermal caps `0/-2/-3/-5 dB`), `DriverFBL_LR` (`-0.1 dBFS` + `USPDFBLThrottling`), mono downmix, and post-FBL `24–44 kHz` ultrasound presence tone. `asound.cannoli.conf` pairs it with Alpine's standalone `speexrate_medium` (`libasound_module_rate_speexrate.so`) for 44.1 / 48 kHz clients.
+- **`cannoli_dsp` (96 kHz native, `N = 768` / 8 ms, `~31 KB` `.so`, `1.5 MB` RSS / `3%` of 1 core live):** continuous 31-step C1 Hermite volume curve, 4-shelf `UserEQ` + `SpeechCut`, 2-shelf continuous `VolEQ` (20 ms smoothing), 10-section clean-room RBJ `DriverEQ`, 4-band stereo-linked `MBLimiter_LR` (`200/900/5000 Hz`, absolute thermal caps `0/-2/-3/-5 dB`), `DriverFBL_LR` (`-0.1 dBFS` + `USPDFBLThrottling`), mono downmix, and post-FBL `24–44 kHz` ultrasound presence tone. Paired with Alpine's `alsa-plugins` (`speexrate_medium`) for 44.1 / 48 kHz clients.
 - **`churro_dsp` (48 kHz native, `N = 384` / 8 ms, `~30 KB` `.so`):** continuous softplus-knee volume curve, `UserEQ` + `SpeechCut`, 4-band stereo-linked `MBCompressor` (`70/200/5000 Hz`), 4-section continuous `VolEQ` with sliding HPF (20 ms smoothing), 12-section clean-room RBJ `DriverEQ`, 4-band `MBLimiter_LR` (`70/165/4000 Hz`), `DriverFBL_LR` (`-1.0 dBFS` with absolute thermal caps `0/-3/-8/-15 dB`), `speexrate_medium` for 44.1 kHz clients, and mono PBTL `S32_LE` output.
 
 ### Unified Mic Capture Architecture (`mic/`)
 
-The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously inside a 3-thread resident daemon (`echo-micd`) and exposes both raw and echo-canceled streams concurrently to `echod` and any root Linux ALSA client via `/etc/asound.conf` (`asym` combining playback `echo_dsp_plug` + capture `echo_mic_clean_plug`):
+The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously inside a 3-thread resident daemon (`echo-micd`) and exposes both raw and echo-canceled streams concurrently to `echod` and any root Linux ALSA client via `/etc/alsa/conf.d/50-echo64.conf` (`asym` combining playback `echo_dsp_plug` + capture `echo_mic_clean_plug`):
 
 - **Dual versioned SPMC rings (`/run/echo-mic/{raw,clean}.ring`, `0600`):** `raw.ring` carries native `96 kHz` (`cannoli`) or `48 kHz` (`churro`) 5-channel `S32_LE` (`3` canonical mics + `2` hardware `DL2` AEC loopback channels via `O30 I40`/`O31 I41`); `clean.ring` carries `16 kHz` mono `S16_LE` voice processed by in-process NEON **FlushLock v2** (240/120-tap polyphase Kaiser decimation, Kalman PBFDAF + Hammerstein NL-AEC, causal RLS-WPE, 4-tap WPD beamformer, quiet-room 1-MWW / noisy 8–9-MWW idle gate, speech-gated leveler, and dynamic `.tflite` hot-swap).
 - **Zero-copy `echod` bridge & ALSA `ioplug`:** `echod` stays pure Go (`CGO_ENABLED=0`), attaching over `/run/echo-mic/ctl.sock` (`SCM_RIGHTS` ring FDs + async control/model RPCs) without spawning an external-ASP subprocess. Standard Linux clients use `libasound_module_pcm_echo_mic.so` (`arecord -D default` for clean voice, `arecord -D echo_mic_raw` for 5-ch raw).
@@ -56,122 +57,94 @@ The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously insid
 
 ---
 
-## Building from Source
+## Prebuilt Images & Signed `apk` Repository
 
-Set `TARGET_DEVICE=cannoli` (Echo Dot 5th Gen) or `TARGET_DEVICE=churro` (Echo Pop 1st Gen).
+Every push to `main` builds, verifies, signs (in an isolated `apk-signing` environment), and publishes:
 
-**Host tools:** `podman` (or `docker`; add `--platform linux/amd64` on ARM64 hosts), `fastboot`, `git`, `python3`, Go 1.27+.
+- **Signed Alpine 3.25 (`aarch64`) `apk` repository:** `https://b0bs0n.github.io/echo64/apk/v3.25` (includes all `echo64-*`, `echo64-boot-*`, `techo5-airplay2`, and `techo5-echod-*` packages, signed with [keys/echo64-2026.rsa.pub](keys/echo64-2026.rsa.pub)).
+- **Rolling prebuilt flash images:** [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) — `system-{cannoli,churro}-{base,techo5}.sqfs` (~13 MiB `base`, ~34 MiB `techo5`), `{cannoli,churro}-612-boot-a.itb` (~11 MiB), `SHA256SUMS`, and `SHA256SUMS.sig`.
 
-### 1. Build container, Linux 6.12 kernel, and DTB
-
-```bash
-export TARGET_DEVICE=cannoli   # or churro
-
-podman build -t echo64:24.04 -f Containerfile .
-
-mkdir -p src
-curl -fL -o src/linux-6.12.120.tar.xz \
-  https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
-echo "00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24  src/linux-6.12.120.tar.xz" \
-  | sha256sum -c -
-tar -xJf src/linux-6.12.120.tar.xz -C src && mv src/linux-6.12.120 src/linux-6.12
-
-cp -a patches/mt8519-612/{drivers,include,sound} src/linux-6.12/
-for p in patches/mt8519-612/00*.patch; do
-  patch -d src/linux-6.12 -p1 < "$p"
-done
-
-mkdir -p "out/kbuild-${TARGET_DEVICE}"
-podman run --rm -e TARGET_DEVICE -v "$PWD":/work echo64:24.04 bash -c '
-  set -euo pipefail
-  cp "/work/configs/${TARGET_DEVICE}-612-full.defconfig" "/work/out/kbuild-${TARGET_DEVICE}/.config"
-  make -C /work/src/linux-6.12 "O=/work/out/kbuild-${TARGET_DEVICE}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-  make -C /work/src/linux-6.12 "O=/work/out/kbuild-${TARGET_DEVICE}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
-  cp "/work/out/kbuild-${TARGET_DEVICE}/arch/arm64/boot/Image" /work/out/Image-alpine
-  dtc -I dts -O dtb -i /work/dts \
-    -o "/work/out/mt8519-amazon-${TARGET_DEVICE}-flash.dtb" \
-    "/work/dts/mt8519-amazon-${TARGET_DEVICE}.dts"
-'
-```
-
-### 2. Build AirPlay 2, playback DSP, 64-bit `echod`, and flash images
+Verify downloaded release images against the public key committed in git before flashing:
 
 ```bash
-# AirPlay 2 (techo5-shairport-sync + techo5-nqptp)
-podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/build-airplay2.sh
-
-# Playback DSP (libasound_module_pcm_<board>_dsp.so, static echo-dsp-ctl, echo-dsp-play, speexrate)
-podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/build-dsp.sh all
-
-# Unified mic capture & FlushLock v2 (echo-micd, static echo-mic-ctl, libasound_module_pcm_echo_mic.so)
-podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/build-mic.sh
-
-# Run host ASan/UBSan playback DSP and mic capture/FlushLock unit tests
-make -C dsp test
-make -C mic test
-
-# 64-bit echod (tags: 'dot,cannoli' for Dot 5, 'dot,cannoli,churro' for Echo Pop)
-REPO="$PWD"
-TAGS=$([ "$TARGET_DEVICE" = churro ] && echo 'dot,cannoli,churro' || echo 'dot,cannoli')
-(cd /path/to/techo5/echod && \
-  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags "$TAGS" -ldflags '-s -w' \
-    -o "$REPO/out/echod" ./cmd/echod)
-
-# Alpine 3.25 SquashFS + boot_a FIT (limit 13.04 MiB)
-podman run --rm -e TARGET_DEVICE -v "$PWD":/work echo64:24.04 bash -c '
-  set -euo pipefail
-  rm -rf /work/out/alpine-rootfs-flash
-  OUT_DIR=/work/out/alpine-rootfs-flash SSH_PUBKEY_FILE="" WPA_CONF_FILE="" \
-    KCONFIG_FILE="/work/out/kbuild-${TARGET_DEVICE}/.config" \
-    /work/scripts/build-alpine-rootfs.sh
-  KCONFIG_FILE="/work/out/kbuild-${TARGET_DEVICE}/.config" \
-    /work/scripts/build-alpine-flash.sh
-'
+openssl dgst -sha256 -verify keys/echo64-2026.rsa.pub \
+  -signature SHA256SUMS.sig SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-### 3. Unlock `uboot_a` & Flash
-
-Unlock your unit's backed-up `uboot_a` (`1,032,192` B for `cannoli` / `churro` shadowed `root-a`):
-
-```bash
-python3 scripts/patch-uboot-unlocked.py \
-  --in out/backup/uboot_a.orig.img \
-  --out out/uboot_a-unlocked.img
-```
-
-Flash `out/${TARGET_DEVICE}-612-boot-a.itb` and `out/system-alpine-3.25.sqfs` via:
-- **Existing 32-bit TECHO5 Dot 5 (Wi-Fi SSH OTA, zero USB):** `scripts/echo64-migrate-ssh.py`
-- **USB RAM-boot installer (`cannoli` / `churro`, zero TWRP, bypasses 30 MiB fastboot cap):** `scripts/echo64-install.py`
-- **Subsequent updates (wireless A/B OTA):** `cannoli-ota` / `churro-ota`
-
-See [docs/INSTALL.md](docs/INSTALL.md) for both install paths and [docs/DEV-WORKFLOW.md](docs/DEV-WORKFLOW.md) for kernel/rootfs development details.
+See [docs/INSTALL.md](docs/INSTALL.md) for Wi-Fi SSH migration (`scripts/echo64-migrate-ssh.py`) and USB RAM-boot installation (`scripts/echo64-install.py`).
 
 ---
 
-## Wireless A/B OTA (`cannoli-ota`)
+## Wireless A/B OTA & On-Device Package Management (`echo64-ota`)
 
-Always flash the **inactive** slot (`b` when on `_a`, `a` when on `_b`). `cannoli-ota` checks magic bytes, volume bounds, active-slot guard, and full SHA-256 readback, and backs up/rolls back `uboot_a` on `set-default`.
+`echo64` keeps the runtime rootfs as an immutable read-only SquashFS (`system_a` / `system_b`, 125 MiB limit) + RAM `tmpfs` overlay, while using native Alpine `apk` packages to rebuild the **inactive** A/B slot directly in RAM (~45 s, ~192 MiB `MemAvailable` headroom on 512 MiB RAM, zero temporary NAND writes to `/data`):
 
 ```bash
-scp "out/${TARGET_DEVICE}-612-boot-a.itb" out/system-alpine-3.25.sqfs root@<ECHO_IP>:/tmp/
-ssh root@<ECHO_IP> '
-  set -e
-  cannoli-ota flash-slot b /tmp/*-612-boot-a.itb /tmp/system-alpine-3.25.sqfs
-  rm -f /tmp/*-612-boot-a.itb /tmp/system-alpine-3.25.sqfs
-  cannoli-ota set-default b
-  reboot
-'
+# Check board, active slot, uboot_a default, and UBI volume health
+echo64-ota status
+
+# Upgrade userspace packages + Linux 6.12 boot FIT into the inactive slot and reboot
+echo64-ota upgrade --reboot
+
+# Add or remove Alpine / echo64 packages (e.g. diagnostics or Bluetooth)
+echo64-ota add echo64-debug --reboot
+echo64-ota del echo64-debug --reboot
+
+# Preview dependency resolution and no-op status without touching flash
+echo64-ota upgrade --dry-run
 ```
 
-- `cannoli-ota status` — active slot, `uboot_a` default, and `lsubi` volume/bad-block table.
-- **Fallback:** Hold **Vol+** at power-on to boot the alternate slot; `/dev/ttyGS0` USB serial shell is always available offline.
+- **Atomic slot switching (`echo64-slot-ctl`):** every patched byte in `uboot_a` lies inside UBI LEB 3 (`0xBD000..0xFBFFF`), updated atomically via `UBI_IOCEBCH` with full FIT SHA-256 verification and fail-closed checks on static/unknown volumes.
+- **Automatic boot sync & Vol+ fallback:** `echo64-ota` keeps `boot_<target>` synchronized via FIT header SHA-256 comparison, protects the critical flash phase against SSH disconnects (`/run/echo64-ota.log`), and preserves the previous slot on **Vol+** at power-on.
+- **Manual image flashing:** `echo64-ota flash-slot <a|b> <boot.itb> [system.sqfs]` and `echo64-ota set-default <a|b>` remain available for testing custom local images (`cannoli-ota` and `churro-ota` are kept as compatibility symlinks).
+
+---
+
+## Building from Source
+
+All packages, Linux 6.12 boot FITs, and SquashFS images build natively inside an `aarch64` `alpine:3.25` container (on ARM64 Linux or macOS via Docker/Podman/Colima):
+
+```bash
+# 1. Build reproducible Linux 6.12.120 boot FIT images (cannoli & churro)
+docker run --rm --platform linux/arm64 \
+  -v "$PWD":/work \
+  docker.io/library/alpine:3.25 \
+  /work/scripts/build-boot-fit.sh all
+
+# 2. Build all echo64 & TECHO5 apk packages (use ECHO64_DEV_KEYS=1 for local dev signing)
+docker run --rm --platform linux/arm64 \
+  -v "$PWD":/work \
+  -v /path/to/techo5:/techo5:ro \
+  -e TECHO5_SRC=/techo5 \
+  -e ECHO64_DEV_KEYS=1 \
+  docker.io/library/alpine:3.25 \
+  /work/scripts/build-aports.sh all
+
+# 3. Assemble flashable SquashFS images (TARGET_DEVICE=cannoli|churro, PROFILE=base|techo5|full)
+docker run --rm --platform linux/arm64 \
+  -v "$PWD":/work \
+  -v "$PWD/out/apk-repo":/repo:ro \
+  -e TARGET_DEVICE=cannoli \
+  -e PROFILE=techo5 \
+  -e LOCAL_APK_REPO=/repo/v3.25 \
+  -e TRUST_KEYS_DIR=/repo/keys \
+  docker.io/library/alpine:3.25 \
+  /work/scripts/build-image-from-apk.sh
+
+# 4. Run host ASan/UBSan playback DSP and mic/FlushLock unit tests
+make -C dsp test
+make -C mic test
+```
+
+See [aports/README.md](aports/README.md) for package inventory, signing/key rotation, and mirror switching, and [docs/DEV-WORKFLOW.md](docs/DEV-WORKFLOW.md) for incremental kernel/DTB development and USB RAM-boot testing.
 
 ---
 
 ## Running & Debugging
 
-- **Auto-start:** `/sbin/cannoli-init` brings up `dbus-daemon`, `bluetoothd -E`, `bluealsad`, `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, and supervises `/usr/local/bin/echo-micd --start-muted` and `/usr/local/bin/echod run`.
-- **Logs:** `/data/techo5-linux/echod.log` (rotated at 5 MB) and `/var/log/echo-micd.log`.
+- **Init & service hooks:** `/sbin/echo64-init` (with `/sbin/cannoli-init` symlink) starts `dbus-daemon`, `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, stamps `/data/echo64/boot-ok-_<slot>` once network and `echod` are healthy, and runs pluggable drop-ins under `/etc/echo64/services.d/` (`bluetoothd -E`/`bluealsad`, `echo-micd --start-muted`, `echod run`) and reverse-ordered `/etc/echo64/shutdown.d/`.
+- **Logs:** `/data/techo5-linux/echod.log` (rotated at 5 MB), `/var/log/echo-micd.log`, `/var/log/dbus.log`, `/var/log/bluetooth.log`, and `/run/echo64-ota.log`.
 - **Live DSP control:** `echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`, `echo-dsp-ctl volume 0.5`; `echo-mic-ctl status`, `echo-mic-ctl watch`.
 - **Pause auto-respawn:** `touch /run/techo5/hold && killall -TERM echod` (and `/run/echo-mic/hold` for `echo-micd`).
 
@@ -179,7 +152,7 @@ ssh root@<ECHO_IP> '
 
 ## Layout & License
 
-- `Containerfile`, `configs/`, `dts/`, `dsp/`, `mic/`, `patches/mt8519-612/` (0001–0020 + drivers), `patches/airplay2/`, `scripts/`, `docs/DEV-WORKFLOW.md`.
+- `aports/`, `keys/`, `configs/`, `dts/`, `dsp/`, `mic/`, `patches/mt8519-612/` (0001–0020 + drivers), `patches/airplay2/`, `scripts/`, `docs/` (`INSTALL.md`, `DEV-WORKFLOW.md`).
 - Licensed under **GPL-2.0-only** ([LICENSE](LICENSE)); third-party notices in [NOTICE](NOTICE) and [LICENSES/MIT](LICENSES/MIT).
 
 *Amazon, Echo, Echo Dot, Echo Pop, and Alexa are trademarks of Amazon.com, Inc. or its affiliates. MediaTek is a trademark of MediaTek Inc. Independent community project, not affiliated with or endorsed by Amazon or MediaTek.*
