@@ -81,7 +81,7 @@ typedef struct {
 static WakeWordConfig wakeword_default_config(void) {
     WakeWordConfig c;
     c.chunk_samples = WW_CHUNK_SAMPLES;
-    c.threshold = 0.82;
+    c.threshold = 0.90;
     c.refractory_s = 2.0;
     c.peak_confirm_chunks = 1;
     c.mww_sliding_window_size = 8;
@@ -89,7 +89,7 @@ static WakeWordConfig wakeword_default_config(void) {
     c.fixed_gain = 0.0;
     c.instant_trigger = false;
     c.enable_flush_probe = true;
-    c.flush_threshold = 0.865;
+    c.flush_threshold = 0.945;
     c.flush_steps = 12;
     c.flush_sw = 5;
     c.flush_cadence = 2;

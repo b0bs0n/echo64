@@ -89,7 +89,7 @@ static PipelineConfig pipeline_default_config(void) {
     c.enable_aec = true;
     c.enable_output_agc = true;
     c.enable_locked_wakeword = true;
-    c.locked_wake_threshold = 0.82;
+    c.locked_wake_threshold = 0.90;
     c.freeze_bg_after_wake_s = 4.5;
     c.aec = aec_default_config();
     c.beamformer = beamformer_default_config();
