@@ -7,6 +7,10 @@
  *   2. .tflite bounds: hand-built edge cases plus 12,000 deterministic random and mutated
  *      buffers through mww_model_load_buffer; every accepted model is also run.
  *      ECHO_MIC_MODEL=<real.tflite> additionally loads that model and runs 2,000 mutants.
+ *   3. Hot-swap: 200 parse/infer/free cycles per model plus 200 daemon-path model swaps
+ *      (real model if given, else the minimal one); sizeof(MWWModel) must stay < 256 KB.
+ *   4. Lock channel: a publisher thread streams stamped payloads through the two-slot
+ *      double buffer while this thread applies them; every applied copy must be untorn.
  *
  * Includes the FlushLock unity TU so it can reach static pipeline state.
  */
@@ -539,6 +543,83 @@ static int read_file(const char *path, uint8_t **out, size_t *out_len)
 	return 0;
 }
 
+/* ==================== Test 3: model hot-swap ==================== */
+
+#define HOT_SWAPS 200
+
+static uint8_t *dup_buf(const uint8_t *b, size_t n)
+{
+	uint8_t *c = malloc(n);
+	if (c)
+		memcpy(c, b, n);
+	return c;
+}
+
+/* Parse -> infer -> free cycles on a fresh heap model each time; a leaked or stale q_pool
+ * trips ASan, and the model itself must stay small. */
+static void test_hot_swap_parse(const uint8_t *buf, size_t len, const char *name)
+{
+	uint16_t feats[8 * MWW_CHANNELS];
+	for (int i = 0; i < 8 * MWW_CHANNELS; i++)
+		feats[i] = (uint16_t)((i * 37) & 0x3FFu);
+	float first = -1.0f;
+	for (int it = 0; it < HOT_SWAPS; it++) {
+		MWWModel *m = calloc(1, sizeof(*m));
+		CHECK(m != NULL, "calloc MWWModel");
+		if (!m)
+			return;
+		if (mww_model_load_owned_buffer(m, dup_buf(buf, len), len) != 0) {
+			CHECK(0, "%s: hot-swap parse %d rejected", name, it);
+			free(m);
+			return;
+		}
+		MWWInstance *inst = calloc(1, sizeof(*inst));
+		CHECK(inst && mww_instance_init(inst, m) == 0, "%s: instance init %d", name, it);
+		if (inst && inst->model) {
+			float p = 0.0f;
+			for (int k = 0; k < 4; k++)
+				p = mww_instance_invoke_raw_u16(inst, feats);
+			(void)mww_instance_invoke_flush_zero(inst, 2);
+			if (first < 0.0f)
+				first = p;
+			CHECK(p == first, "%s: swap %d output %g != %g", name, it, (double)p, (double)first);
+			mww_instance_free(inst);
+		}
+		free(inst);
+		mww_model_free(m);
+		CHECK(m->q_pool == NULL && m->owned_buf == NULL && !m->valid, "%s: model not released", name);
+		free(m);
+	}
+	printf("hot-swap parse %s: %d cycles, p=%.6f\n", name, HOT_SWAPS, (double)first);
+}
+
+/* The daemon path: echo_mic_fl_load_model() on every block, swapped in and the previous
+ * model freed by the wake thread. */
+static void test_hot_swap_pipeline(const uint8_t *buf, size_t len, const char *name)
+{
+	CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "echo_mic_fl_init");
+	static double mics[ECHO_MIC_CLEAN_BLOCK * MAX_MICS];
+	static double ref[ECHO_MIC_CLEAN_BLOCK];
+	int16_t out[ECHO_MIC_CLEAN_BLOCK];
+	echo_mic_fl_out_t meta;
+	echo_mic_fl_ctrl_t ctrl;
+	memset(&ctrl, 0, sizeof(ctrl));
+	ctrl.enable_wake = 1;
+	ctrl.aec_adapt = 1;
+	ctrl.leveling = 1;
+	uint64_t t = 0;
+	for (int it = 0; it < HOT_SWAPS; it++) {
+		echo_mic_fl_load_model((uint32_t)it + 1u, dup_buf(buf, len), (uint32_t)len, 8);
+		fill_block(mics, ref, &t);
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+		CHECK(!(meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR), "%s: model error after swap %d", name, it);
+	}
+	CHECK(g_fl_async.dyn_model && g_fl_async.dyn_model->valid && !g_fl_async.pending_model,
+	      "%s: last swap not applied", name);
+	echo_mic_fl_deinit();
+	printf("hot-swap pipeline %s: %d swaps\n", name, HOT_SWAPS);
+}
+
 static void test_tflite(void)
 {
 	g_model = calloc(1, sizeof(*g_model));
@@ -552,6 +633,7 @@ static void test_tflite(void)
 	size_t n = mini_build(&f, &c);
 	fuzz_random(4000);
 	fuzz_buffer(f.b, n, 8000, "minimal model");
+	test_hot_swap_parse(f.b, n, "minimal model");
 
 	const char *path = getenv("ECHO_MIC_MODEL");
 	if (path && path[0]) {
@@ -563,18 +645,89 @@ static void test_tflite(void)
 			mww_model_free(g_model);
 			CHECK(load_and_run(mb, ml) == 0, "real model %s failed to run", path);
 			fuzz_buffer(mb, ml, 2000, path);
+			test_hot_swap_parse(mb, ml, path);
+			test_hot_swap_pipeline(mb, ml, path);
 			free(mb);
 		}
 	} else {
 		printf("ECHO_MIC_MODEL unset: skipping real-model mutation\n");
+		test_hot_swap_pipeline(f.b, n, "minimal model");
 	}
 	free(g_model);
 	g_model = NULL;
 }
 
+/* ==================== Test 4: lock channel ==================== */
+
+#define LC_PUBS 400
+
+static AsyncPipelineContext g_lc;
+static _Atomic bool g_lc_done;
+
+/* Thread 1 role: publish LC_PUBS REBOOT payloads, each stamped with its sequence number. */
+static void *lc_publisher(void *arg)
+{
+	AsyncPipelineContext *ctx = arg;
+	size_t n_cov = (size_t)STFT_F * MAX_WPD_DIM * MAX_WPD_DIM;
+	for (uint32_t n = 1; n <= LC_PUBS; n++) {
+		SpatialLockPayload *pl = &async_bg_lock_slot(ctx)->pl;
+		for (size_t i = 0; i < n_cov; i++)
+			pl->R_nn_locked[i].r = (real_t)n;
+		for (int f = 0; f < STFT_F; f++)
+			pl->rho_blk[f] = (double)n;
+		pl->w_norm2_med = (double)n;
+		async_bg_publish_lock(ctx, ASYNC_LOCK_REBOOT);
+	}
+	atomic_store(&g_lc_done, true);
+	return NULL;
+}
+
+/* Thread 0 role: apply whatever is newest and require every copied word to carry one stamp. */
+static void test_lock_channel(void)
+{
+	CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "echo_mic_fl_init");
+	SpatialFrontEnd *s = &g_fl_pipe.spatial;
+	size_t n_cov = (size_t)STFT_F * (size_t)s->K_locked * (size_t)s->K_locked;
+	memset(&g_lc, 0, sizeof(g_lc));
+	g_lc.pipe = &g_fl_pipe;
+	atomic_store(&g_lc_done, false);
+	pthread_t th;
+	CHECK(pthread_create(&th, NULL, lc_publisher, &g_lc) == 0, "pthread_create");
+	uint32_t last = 0, applied = 0;
+	int torn = 0;
+	for (;;) {
+		bool done = atomic_load(&g_lc_done);
+		(void)async_rt_apply_lock(&g_lc, s);
+		if (g_lc.rt_lock_seq != last) {
+			applied++;
+			double tag = s->w_norm2_med;
+			CHECK(tag == (double)g_lc.rt_lock_seq && g_lc.rt_lock_seq > last,
+			      "lock channel: seq %u carries stamp %g", g_lc.rt_lock_seq, tag);
+			for (size_t i = 0; i < n_cov && !torn; i++)
+				torn = (s->R_nn_locked[i].r != (real_t)tag);
+			for (int f = 0; f < STFT_F && !torn; f++)
+				torn = (s->rho_blk[f] != tag);
+			last = g_lc.rt_lock_seq;
+		}
+		if (done && last == LC_PUBS)
+			break;
+		sched_yield();
+	}
+	pthread_join(th, NULL);
+	CHECK(!torn, "lock channel: torn payload copy");
+	CHECK(atomic_load(&g_lc.lock_busy_slot) == 0u && atomic_load(&g_lc.lock_ack_seq) == LC_PUBS,
+	      "lock channel: busy/ack not released");
+	printf("lock channel: %d publications, %u applied, newest always intact\n", LC_PUBS, applied);
+	echo_mic_fl_deinit();
+}
+
 int main(void)
 {
+	printf("sizeof: VoiceIsolationPipeline=%zu AsyncPipelineContext=%zu MWWModel=%zu\n",
+	       sizeof(VoiceIsolationPipeline), sizeof(AsyncPipelineContext), sizeof(MWWModel));
+	CHECK(sizeof(MWWModel) < 256u * 1024u, "MWWModel is %zu bytes (>= 256 KB)", sizeof(MWWModel));
 	test_counter_wrap();
+	test_lock_channel();
 	test_tflite();
 	if (g_fail) {
 		printf("test_w1_safety: FAILED\n");

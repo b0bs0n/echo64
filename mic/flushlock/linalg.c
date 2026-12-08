@@ -5,7 +5,7 @@
 
 #include "common.h"
 
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(ECHO_USE_DOUBLE)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(ECHO_USE_DOUBLE) && !defined(FL_FORCE_SCALAR)
 #include <arm_neon.h>
 #define LINALG_HAVE_NEON 1
 #else

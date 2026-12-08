@@ -6,7 +6,7 @@
 #include "common.h"
 #include "fft.c"
 
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(ECHO_USE_DOUBLE) && !defined(AEC_FORCE_SCALAR)
+#if FL_NEON_F32
 #include <arm_neon.h>
 #define AEC_HAVE_NEON 1
 #else

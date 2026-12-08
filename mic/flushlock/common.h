@@ -14,11 +14,19 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-/* Compile-time capacity bounds; all covariance storage is static BSS sized by MAX_MICS. */
+/* Compile-time capacity bounds; all covariance storage is static BSS sized by MAX_MICS.
+ * Both boards have 3 mics, and the NEON kernels are written for 3-mic stacks only. */
 #ifndef MAX_MICS
 #define MAX_MICS         3
 #endif
-_Static_assert(MAX_MICS <= 4, "FlushLock supports at most 4 mics");
+_Static_assert(MAX_MICS == 3, "FlushLock is built for exactly 3 mics");
+
+/* Float NEON kernels; -DFL_FORCE_SCALAR (or ECHO_USE_DOUBLE) selects the scalar reference paths. */
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(ECHO_USE_DOUBLE) && !defined(FL_FORCE_SCALAR)
+#define FL_NEON_F32 1
+#else
+#define FL_NEON_F32 0
+#endif
 #define MAX_SCAN_BEAMS   8
 #ifndef MAX_WPD_TAPS
 #define MAX_WPD_TAPS     4

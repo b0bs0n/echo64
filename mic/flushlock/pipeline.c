@@ -25,18 +25,12 @@ typedef struct {
     AGCConfig output_agc;
 } PipelineConfig;
 
+/* Wake event reported to the caller (only the fields the daemon reads). */
 typedef struct {
-    bool valid;
     bool from_flush;
-    double time_s;
-    int64_t sample_idx;
     double wake_score;
     int winning_beam_idx;           /* 0..B-1 for scan beam, -1 for locked beam */
-    double beam_azimuth_deg;
     double est_azimuth_deg;
-    double diffraction_scale;
-    double doa_confidence;
-    double all_beam_scores[MAX_SCAN_BEAMS];
 } LockedTrigger;
 
 typedef struct {
@@ -120,6 +114,20 @@ static void pipeline_reset(VoiceIsolationPipeline *p) {
     p->sample_cursor = 0;
     p->bg_freeze_until_sample = -1;
     p->ref_peak_rms = 1e-8;
+}
+
+/* Clear filter and STFT stream state after a capture gap, keeping covariances and the lock. */
+static void pipeline_reset_transient(VoiceIsolationPipeline *p) {
+    hpf2_reset(&p->hp_mics);
+    hpf2_reset(&p->hp_ref);
+    hpf2_reset(&p->out_hp);
+    spatial_reset_stream_io(&p->spatial);
+}
+
+/* Per-block runtime controls from the daemon (applied on the RT thread before the hops). */
+static void pipeline_set_controls(VoiceIsolationPipeline *p, bool aec_adapt, bool output_agc) {
+    p->aec.freeze_adapt = !aec_adapt;
+    p->cfg.enable_output_agc = output_agc;
 }
 
 /* Initialize pipeline in place (no heap allocations; the daemon uses static BSS storage). */

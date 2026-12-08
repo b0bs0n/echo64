@@ -68,12 +68,7 @@ static void reset_ola_queues_locked(void)
 	memset(g_out_q, 0, sizeof(g_out_q));
 	/* 192-sample (12 ms) prefill ensures every 320-sample exchange yields >= 320 samples. */
 	g_out_q_len = STFT_H - (ECHO_MIC_CLEAN_BLOCK - STFT_H);
-	hpf2_reset(&g_fl_pipe.hp_mics);
-	hpf2_reset(&g_fl_pipe.hp_ref);
-	hpf2_reset(&g_fl_pipe.out_hp);
-	memset(g_fl_pipe.spatial.in_buf, 0, sizeof(g_fl_pipe.spatial.in_buf));
-	memset(g_fl_pipe.spatial.echo_in_buf, 0, sizeof(g_fl_pipe.spatial.echo_in_buf));
-	memset(g_fl_pipe.spatial.out_ola, 0, sizeof(g_fl_pipe.spatial.out_ola));
+	pipeline_reset_transient(&g_fl_pipe);
 }
 
 int echo_mic_fl_init(uint32_t board_id)
@@ -190,8 +185,7 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 	double mic_norm = pow(10.0, -(double)eff_db / 20.0);
 	double inv_mic_norm = 1.0 / mic_norm;
 
-	g_fl_pipe.aec.freeze_adapt = !ctrl->aec_adapt;
-	g_fl_pipe.cfg.enable_output_agc = (ctrl->leveling != 0);
+	pipeline_set_controls(&g_fl_pipe, ctrl->aec_adapt != 0, ctrl->leveling != 0);
 
 	bool want_muted = ctrl->muted != 0;
 	bool wake_en = ctrl->enable_wake && !want_muted && g_loaded_model_gen > 0 && !g_model_parse_err;
@@ -228,7 +222,6 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 	bool any_wake = false;
 	LockedTrigger last_trig;
 	memset(&last_trig, 0, sizeof(last_trig));
-	float gain_db = 0.0f;
 
 	if (want_muted) {
 		memset(out_s16, 0, ECHO_MIC_CLEAN_BLOCK * sizeof(int16_t));
@@ -283,15 +276,18 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 		if (g_out_q_len > 0)
 			memmove(g_out_q, g_out_q + ECHO_MIC_CLEAN_BLOCK,
 				(size_t)g_out_q_len * sizeof(float));
-
-		if (ctrl->leveling != 0) {
-			double net_g = g_fl_pipe.out_agc.gain * mic_norm;
-			gain_db = (float)(20.0 * log10(net_g > 1e-6 ? net_g : 1e-6));
-		}
 	}
 
-	bool eff_model_err = g_model_parse_err ||
-			     atomic_load_explicit(&g_fl_async.ctrl_model_error, memory_order_relaxed);
+	AsyncPipelineMeta st;
+	async_pipeline_meta(&g_fl_async, &st);
+
+	float gain_db = 0.0f;
+	if (!want_muted && ctrl->leveling != 0) {
+		double net_g = st.out_agc_gain * mic_norm;
+		gain_db = (float)(20.0 * log10(net_g > 1e-6 ? net_g : 1e-6));
+	}
+
+	bool eff_model_err = g_model_parse_err || st.model_error;
 	if (eff_model_err) {
 		any_wake = false;
 		if (g_loaded_model_gen > 0)
@@ -306,7 +302,7 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 		if (last_trig.from_flush)
 			cf |= ECHO_MIC_CLN_FLUSH;
 	}
-	if (g_fl_pipe.spatial.is_locked)
+	if (st.locked)
 		cf |= ECHO_MIC_CLN_LOCKED;
 	if (canceling)
 		cf |= ECHO_MIC_CLN_CANCELING;
@@ -317,8 +313,7 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 
 	float score = 0.0f;
 	if (!want_muted && !eff_model_err) {
-		score = any_wake ? (float)last_trig.wake_score
-				 : async_pipeline_latest_ww_score(&g_fl_async);
+		score = any_wake ? (float)last_trig.wake_score : st.ww_score;
 		if (!isfinite(score))
 			score = 0.0f;
 	}
@@ -330,15 +325,14 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 			cf |= ECHO_MIC_CLN_HAS_DOA;
 		else
 			doa = 0.0f;
-	} else if (!want_muted && g_fl_pipe.spatial.is_locked &&
-		   (g_hops_since_wake < 938 || g_fl_pipe.spatial.on_axis_hangover > 0)) {
-		doa = (float)g_fl_pipe.spatial.last_doa.azimuth_deg;
+	} else if (!want_muted && st.locked && (g_hops_since_wake < 938 || st.on_axis)) {
+		doa = (float)st.lock_doa_deg;
 		if (isfinite(doa))
 			cf |= ECHO_MIC_CLN_HAS_DOA;
 		else
 			doa = 0.0f;
-	} else if (!want_muted && g_fl_async.rt_passive_doa_valid) {
-		doa = (float)g_fl_async.rt_passive_doa_deg;
+	} else if (!want_muted && st.passive_doa_valid) {
+		doa = (float)st.passive_doa_deg;
 		if (isfinite(doa))
 			cf |= ECHO_MIC_CLN_HAS_DOA;
 		else

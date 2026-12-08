@@ -96,34 +96,6 @@ static WakeWordConfig wakeword_default_config(void) {
     return c;
 }
 
-static void wakeword_reset(MultiBeamWakeWordDetector *d) {
-    for (int b = 0; b < d->num_beams; b++) {
-        agc_reset(&d->agcs[b]);
-        mww_frontend_reset(&d->frontends[b]);
-        mww_instance_reset(&d->instances[b]);
-        d->feat_count[b] = 0;
-        d->prob_head[b] = 0;
-        d->prob_count[b] = 0;
-        d->last_p_mean[b] = 0.0;
-        memset(d->prob_ring[b], 0, sizeof(d->prob_ring[b]));
-        d->pcm_rem_len[b] = 0;
-        memset(d->pcm_rem[b], 0, sizeof(d->pcm_rem[b]));
-        d->chunk_max_p[b] = 0.0;
-        d->chunk_from_flush[b] = false;
-        d->feat_floor[b] = 0.0;
-        d->rms_floor[b] = 0.0;
-        d->speech_hangover[b] = 0;
-        d->step_idx[b] = 0;
-        d->last_flush_p[b] = 0.0;
-        d->last_flush_age[b] = 100;
-    }
-    d->chunk_samples_acc = 0;
-    d->sample_cursor = 0;
-    d->last_trigger_sample = -(int64_t)10 * d->cfg.sample_rate;
-    memset(&d->pending_peak, 0, sizeof(d->pending_peak));
-    d->pending_countdown = 0;
-}
-
 /* Reset temporal/CNN/flush splicing state across a pause while preserving refractory clock,
  * warm slow-AGC gain, PCAN background noise estimate, and flush energy-gate floors. */
 static void wakeword_reset_stream(MultiBeamWakeWordDetector *d, int64_t sync_cursor) {
@@ -148,6 +120,19 @@ static void wakeword_reset_stream(MultiBeamWakeWordDetector *d, int64_t sync_cur
     d->sample_cursor = sync_cursor;
     memset(&d->pending_peak, 0, sizeof(d->pending_peak));
     d->pending_countdown = 0;
+}
+
+/* Full reset: stream state plus AGC, PCAN noise estimate, energy floors, and refractory clock. */
+static void wakeword_reset(MultiBeamWakeWordDetector *d) {
+    wakeword_reset_stream(d, 0);
+    for (int b = 0; b < d->num_beams; b++) {
+        agc_reset(&d->agcs[b]);
+        mww_frontend_reset(&d->frontends[b]);
+        d->feat_floor[b] = 0.0;
+        d->rms_floor[b] = 0.0;
+        d->step_idx[b] = 0;
+    }
+    d->last_trigger_sample = -(int64_t)10 * d->cfg.sample_rate;
 }
 
 static int wakeword_init(

@@ -27,7 +27,7 @@
 
 #include "common.h"
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(FL_FORCE_SCALAR)
 #include <arm_neon.h>
 #define MWW_HAVE_NEON 1
 #else
@@ -323,10 +323,12 @@ typedef struct {
     const uint8_t *const_data;
     uint32_t const_bytes;
 
+    /* n_scales (<= MWW_MAX_Q_CH) entries in MWWModel.q_pool, or one zero entry if unquantized */
     int n_scales;
-    float scales[MWW_MAX_Q_CH];
-    int32_t zero_points[MWW_MAX_Q_CH];
+    const float *scales;
+    const int32_t *zero_points;
     int quant_dim;
+    uint32_t q_sp, q_zp, q_zn;  /* FlatBuffer scale/zero-point vectors until the pool is filled */
 
     /* Offset into MWWInstance arena (for non-const, non-resource tensors) */
     size_t arena_offset;
@@ -351,10 +353,11 @@ typedef struct {
     int var_id;
     int resolved_var_id;
 
-    /* Precomputed per-output-channel Conv2D/FC bias (bias[oc] - in_zp * sum(w[oc])) and scale */
+    /* Precomputed per-output-channel Conv2D bias (bias[oc] - in_zp * sum(w[oc])) and requant
+     * scale, out_c entries each in MWWModel.q_pool (NULL unless tfl_eff_channels() > 0) */
     int has_fast_conv;
-    int32_t eff_bias[MWW_MAX_Q_CH];
-    float eff_scale[MWW_MAX_Q_CH];
+    int32_t *eff_bias;
+    float *eff_scale;
 } TFLOpDesc;
 
 typedef struct {
@@ -370,6 +373,7 @@ typedef struct {
 typedef struct {
     int valid;
     uint8_t *owned_buf;   /* non-NULL if loaded from file */
+    void *q_pool;         /* tensor scales/zero points + op eff tables, sized exactly at parse */
     const uint8_t *data;
     size_t size;
 
@@ -450,6 +454,15 @@ static int tfl_is_q8(const TFLTensorDesc *t) {
 
 static int tfl_scale_ok(float s) {
     return isfinite(s) && s > 0.0f;
+}
+
+/* Weight zero point / scale of output channel oc (per-channel or per-tensor). */
+static inline int32_t tfl_w_zp(const TFLTensorDesc *tw, int oc) {
+    return tw->n_scales > 1 ? tw->zero_points[oc] : tw->zero_points[0];
+}
+
+static inline float tfl_w_sc(const TFLTensorDesc *tw, int oc) {
+    return tw->n_scales > 1 ? tw->scales[oc] : tw->scales[0];
 }
 
 /* Largest |q - zp| over the quantized range ([-128, 127] for int8, [0, 255] for uint8). */
@@ -614,6 +627,80 @@ static int tfl_validate_op(const MWWModel *m, const TFLSubgraph *sg, const TFLOp
 #undef T
 }
 
+/* Output channels that get precomputed fast-conv tables (0 = none). */
+static int tfl_eff_channels(const TFLSubgraph *sg, const TFLOpDesc *od) {
+    if (od->n_in < 2 || od->n_out < 1 || od->ins[1] < 0) return 0;
+    const TFLTensorDesc *tw = &sg->tensors[od->ins[1]];
+    if (!tw->is_const || tw->type != TFL_INT8) return 0;
+    int c = 0;
+    if (od->opcode == TFL_OP_CONV_2D) c = tw->dims[0];
+    else if (od->opcode == TFL_OP_DEPTHWISE_CONV && od->depth_mult == 1) c = tw->dims[3];
+    return (c >= 1 && c <= MWW_MAX_Q_CH) ? c : 0;
+}
+
+/* Allocate q_pool with exactly the parsed scale/zero-point counts (each <= MWW_MAX_Q_CH, at
+ * most MWW_MAX_SUBGRAPHS * MWW_MAX_TENSORS tensors, so no size_t overflow) plus the fast-conv
+ * tables, then copy the quantization vectors out of the FlatBuffer. */
+static int mww_model_fill_quant(MWWModel *m, FBuf *f) {
+    static const float no_scale[1];
+    static const int32_t no_zp[1];
+    size_t q_total = 0, e_total = 0;
+    for (int s = 0; s < m->n_subgraphs; s++) {
+        const TFLSubgraph *sg = &m->subgraphs[s];
+        for (int i = 0; i < sg->n_tensors; i++) q_total += (size_t)sg->tensors[i].n_scales;
+        for (int o = 0; o < sg->n_ops; o++) e_total += (size_t)tfl_eff_channels(sg, &sg->ops[o]);
+    }
+    if (q_total + e_total > 0) {
+        m->q_pool = calloc(2u * (q_total + e_total), sizeof(uint32_t));
+        if (!m->q_pool) return -1;
+    }
+    float *sc = (float *)m->q_pool;
+    int32_t *zp = sc ? (int32_t *)(void *)(sc + q_total) : NULL;
+    float *esc = zp ? (float *)(void *)(zp + q_total) : NULL;
+    int32_t *ebias = esc ? (int32_t *)(void *)(esc + e_total) : NULL;
+    for (int s = 0; s < m->n_subgraphs; s++) {
+        TFLSubgraph *sg = &m->subgraphs[s];
+        for (int i = 0; i < sg->n_tensors; i++) {
+            TFLTensorDesc *td = &sg->tensors[i];
+            if (td->n_scales == 0) {
+                td->scales = no_scale;
+                td->zero_points = no_zp;
+                continue;
+            }
+            for (uint32_t k = 0; k < (uint32_t)td->n_scales; k++) {
+                sc[k] = fb_f32(f, td->q_sp + 4u * k);
+                int64_t z = (k < td->q_zn) ? fb_i64(f, td->q_zp + 8u * k) : 0;
+                if (z < -MWW_MAX_ZP - 1 || z > MWW_MAX_ZP) return -1;
+                zp[k] = (int32_t)z;
+            }
+            td->scales = sc;
+            td->zero_points = zp;
+            sc += td->n_scales;
+            zp += td->n_scales;
+        }
+        for (int o = 0; o < sg->n_ops; o++) {
+            int c = tfl_eff_channels(sg, &sg->ops[o]);
+            if (c == 0) continue;
+            sg->ops[o].eff_scale = esc;
+            sg->ops[o].eff_bias = ebias;
+            esc += c;
+            ebias += c;
+        }
+    }
+    return f->bad ? -1 : 0;
+}
+
+/* Fast-conv requant scales (io * w_scale per channel); 0 if any weight zero point is non-zero. */
+static int tfl_eff_scales(TFLOpDesc *od, const TFLTensorDesc *tin, const TFLTensorDesc *tw,
+                          const TFLTensorDesc *tout, int out_c) {
+    for (int oc = 0; oc < out_c; oc++) {
+        if (tfl_w_zp(tw, oc) != 0) return 0;
+    }
+    float io = tin->scales[0] / tout->scales[0];
+    for (int oc = 0; oc < out_c; oc++) od->eff_scale[oc] = io * tfl_w_sc(tw, oc);
+    return 1;
+}
+
 static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
     if (!data || size < 16 || size > 0x7FFFFFFFu || memcmp(data + 4, "TFL3", 4) != 0) {
         fprintf(stderr, "mww_tflite: invalid TFLite FlatBuffer magic\n");
@@ -716,14 +803,13 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
                 }
             }
 
-            /* Quantization parameters */
+            /* Quantization parameters (values are copied by mww_model_fill_quant) */
             uint32_t f_qp = fb_field_off(f, t_tbl, 4, 4u);
             if (f_qp) {
                 uint32_t q_tbl = fb_deref(f, f_qp);
-                uint32_t sp = 0, sn = 0;
-                fb_vec(f, q_tbl, 2, 4u, &sp, &sn);
-                uint32_t zp = 0, zn = 0;
-                fb_vec(f, q_tbl, 3, 8u, &zp, &zn);
+                uint32_t sn = 0;
+                fb_vec(f, q_tbl, 2, 4u, &td->q_sp, &sn);
+                fb_vec(f, q_tbl, 3, 8u, &td->q_zp, &td->q_zn);
                 uint32_t f_qd = fb_field_off(f, q_tbl, 5, 4u);
                 td->quant_dim = f_qd ? fb_i32(f, f_qd) : 0;
                 if (sn > MWW_MAX_Q_CH) {
@@ -731,12 +817,6 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
                     return -1;
                 }
                 td->n_scales = (int)sn;
-                for (uint32_t k = 0; k < sn; k++) {
-                    td->scales[k] = fb_f32(f, sp + 4u * k);
-                    int64_t z = (k < zn) ? fb_i64(f, zp + 8u * k) : 0;
-                    if (z < -MWW_MAX_ZP - 1 || z > MWW_MAX_ZP) goto malformed;
-                    td->zero_points[k] = (int32_t)z;
-                }
             }
 
             /* Arena allocation for non-const activation tensors */
@@ -855,15 +935,20 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
                 }
             }
             if (f->bad) goto malformed;
-            if (tfl_validate_op(m, sg, od) != 0) {
-                fprintf(stderr, "mww_tflite: unsupported or inconsistent op %u (opcode %d)\n", o, od->opcode);
+        }
+    }
+    if (f->bad || mww_model_fill_quant(m, f) != 0) goto malformed;
+    for (int s = 0; s < m->n_subgraphs; s++) {
+        const TFLSubgraph *sg = &m->subgraphs[s];
+        for (int o = 0; o < sg->n_ops; o++) {
+            if (tfl_validate_op(m, sg, &sg->ops[o]) != 0) {
+                fprintf(stderr, "mww_tflite: unsupported or inconsistent op %d (opcode %d)\n", o, sg->ops[o].opcode);
                 return -1;
             }
         }
     }
-    if (f->bad) goto malformed;
 
-    /* Determine variable buffer sizes + pre-resolve var_ids & precompute Conv2D/FC eff_bias */
+    /* Determine variable buffer sizes + pre-resolve var_ids & precompute Conv2D/DWConv eff tables */
     for (int s = 0; s < m->n_subgraphs; s++) {
         TFLSubgraph *sg = &m->subgraphs[s];
         int res_to_var[MWW_MAX_TENSORS];
@@ -891,61 +976,31 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
                     size_t nb = (size_t)out->numel * (size_t)out->elem_size;
                     if (nb > m->var_bytes[vid]) m->var_bytes[vid] = nb;
                 }
-            } else if (od->opcode == TFL_OP_CONV_2D && od->n_in >= 2 && od->n_out >= 1) {
-                const TFLTensorDesc *tin = &sg->tensors[od->ins[0]];
-                const TFLTensorDesc *tw  = &sg->tensors[od->ins[1]];
-                const TFLTensorDesc *tb  = (od->n_in >= 3 && od->ins[2] >= 0) ? &sg->tensors[od->ins[2]] : NULL;
-                const TFLTensorDesc *tout = &sg->tensors[od->outs[0]];
-                if (tw->is_const && tw->type == TFL_INT8 && tw->dims[0] <= MWW_MAX_Q_CH) {
-                    int out_c = tw->dims[0];
-                    int dot_len = tw->dims[1] * tw->dims[2] * tw->dims[3];
-                    int per_ch = (tw->n_scales > 1);
-                    int all_zp0 = 1;
-                    for (int oc = 0; oc < out_c; oc++) {
-                        int32_t wzp = per_ch ? tw->zero_points[oc] : tw->zero_points[0];
-                        if (wzp != 0) { all_zp0 = 0; break; }
-                    }
-                    if (all_zp0) {
-                        const int8_t *wp = (const int8_t *)tw->const_data;
-                        const int32_t *bp = (tb && tb->is_const) ? (const int32_t *)tb->const_data : NULL;
-                        int32_t in_zp = tin->zero_points[0];
-                        float io = tin->scales[0] / tout->scales[0];
-                        int no_m128 = 1;
-                        for (int oc = 0; oc < out_c; oc++) {
-                            int32_t wsum = 0;
-                            const int8_t *wrow = wp + oc * dot_len;
-                            for (int k = 0; k < dot_len; k++) {
-                                if (wrow[k] == -128) no_m128 = 0;
-                                wsum += (int32_t)wrow[k];
-                            }
-                            od->eff_bias[oc] = (bp ? bp[oc] : 0) - in_zp * wsum;
-                            float wsc = per_ch ? tw->scales[oc] : tw->scales[0];
-                            od->eff_scale[oc] = io * wsc;
-                        }
-                        od->has_fast_conv = no_m128;
-                    }
-                }
-            } else if (od->opcode == TFL_OP_DEPTHWISE_CONV && od->n_in >= 2 && od->n_out >= 1) {
+            } else if (tfl_eff_channels(sg, od) > 0) {
+                int out_c = tfl_eff_channels(sg, od);
                 const TFLTensorDesc *tin = &sg->tensors[od->ins[0]];
                 const TFLTensorDesc *tw  = &sg->tensors[od->ins[1]];
                 const TFLTensorDesc *tout = &sg->tensors[od->outs[0]];
-                if (od->depth_mult == 1 && tw->is_const && tw->type == TFL_INT8 && tw->dims[3] <= MWW_MAX_Q_CH) {
-                    int out_c = tw->dims[3];
-                    int per_ch = (tw->n_scales > 1);
-                    int all_zp0 = 1;
-                    for (int oc = 0; oc < out_c; oc++) {
-                        int32_t wzp = per_ch ? tw->zero_points[oc] : tw->zero_points[0];
-                        if (wzp != 0) { all_zp0 = 0; break; }
-                    }
-                    if (all_zp0) {
-                        float io = tin->scales[0] / tout->scales[0];
-                        for (int oc = 0; oc < out_c; oc++) {
-                            float wsc = per_ch ? tw->scales[oc] : tw->scales[0];
-                            od->eff_scale[oc] = io * wsc;
-                        }
-                        od->has_fast_conv = 1;
-                    }
+                if (!tfl_eff_scales(od, tin, tw, tout, out_c)) continue;
+                if (od->opcode == TFL_OP_DEPTHWISE_CONV) {
+                    od->has_fast_conv = 1;
+                    continue;
                 }
+                const TFLTensorDesc *tb = (od->n_in >= 3 && od->ins[2] >= 0) ? &sg->tensors[od->ins[2]] : NULL;
+                const int8_t *wp = (const int8_t *)tw->const_data;
+                const int32_t *bp = (tb && tb->is_const) ? (const int32_t *)tb->const_data : NULL;
+                int dot_len = tw->dims[1] * tw->dims[2] * tw->dims[3];
+                int no_m128 = 1;
+                for (int oc = 0; oc < out_c; oc++) {
+                    int32_t wsum = 0;
+                    const int8_t *wrow = wp + oc * dot_len;
+                    for (int k = 0; k < dot_len; k++) {
+                        if (wrow[k] == -128) no_m128 = 0;
+                        wsum += (int32_t)wrow[k];
+                    }
+                    od->eff_bias[oc] = (bp ? bp[oc] : 0) - tin->zero_points[0] * wsum;
+                }
+                od->has_fast_conv = no_m128;
             }
         }
     }
@@ -1062,6 +1117,14 @@ malformed:
     return -1;
 }
 
+static void mww_model_free(MWWModel *m) {
+    free(m->owned_buf);
+    m->owned_buf = NULL;
+    free(m->q_pool);
+    m->q_pool = NULL;
+    m->valid = 0;
+}
+
 /* Parse a heap-allocated .tflite buffer and take ownership of owned_buf (freed on error or mww_model_free). */
 static int mww_model_load_owned_buffer(MWWModel *m, uint8_t *owned_buf, size_t len) {
     memset(m, 0, sizeof(*m));
@@ -1071,19 +1134,10 @@ static int mww_model_load_owned_buffer(MWWModel *m, uint8_t *owned_buf, size_t l
     }
     m->owned_buf = owned_buf;
     if (mww_model_parse(m, owned_buf, len) != 0) {
-        free(owned_buf);
-        m->owned_buf = NULL;
+        mww_model_free(m);
         return -1;
     }
     return 0;
-}
-
-static void mww_model_free(MWWModel *m) {
-    if (m->owned_buf) {
-        free(m->owned_buf);
-        m->owned_buf = NULL;
-    }
-    m->valid = 0;
 }
 
 /* Per-beam streaming interpreter instance (inline static storage avoids heap mallocs!) */
@@ -1163,6 +1217,34 @@ static inline void tfl_requant4_s8(const int32_t acc4[4], const float sc4[4], in
         dst[u] = (int8_t)tfl_clamp_i32(q, act_lo, act_hi);
     }
 #endif
+}
+
+/* TFLite SAME padding (top/left share) for a strided, dilated kernel. */
+static void tfl_same_pad(const TFLOpDesc *od, int kh, int kw, int in_h, int in_w, int out_h, int out_w,
+                         int *pad_h, int *pad_w) {
+    *pad_h = *pad_w = 0;
+    if (od->pad != TFL_PAD_SAME) return;
+    int need_h = (out_h - 1) * od->stride_h + (kh - 1) * od->dilation_h + 1 - in_h;
+    int need_w = (out_w - 1) * od->stride_w + (kw - 1) * od->dilation_w + 1 - in_w;
+    *pad_h = (need_h > 0) ? (need_h / 2) : 0;
+    *pad_w = (need_w > 0) ? (need_w / 2) : 0;
+}
+
+/* Input/output quantization and activation clamp shared by the conv and FC kernels. */
+typedef struct {
+    int32_t in_zp, out_zp;
+    float in_sc, out_sc;
+    int32_t act_lo, act_hi;
+} TFLQuantIO;
+
+static TFLQuantIO tfl_quant_io(const TFLTensorDesc *tin, const TFLTensorDesc *tout, int act) {
+    TFLQuantIO q;
+    q.in_zp = tin->zero_points[0];
+    q.in_sc = tin->scales[0];
+    q.out_zp = tout->zero_points[0];
+    q.out_sc = tout->scales[0];
+    tfl_act_bounds(act, tout->type, q.out_sc, q.out_zp, &q.act_lo, &q.act_hi);
+    return q;
 }
 
 static int mww_run_subgraph_ex(MWWInstance *inst, int sg_idx, int flush_step);
@@ -1352,25 +1434,11 @@ static void tfl_op_conv2d(MWWInstance *inst, const TFLSubgraph *sg, const TFLOpD
     int out_c = tw->dims[0], kh = tw->dims[1], kw = tw->dims[2];
     int out_h = tout->dims[1], out_w = tout->dims[2];
 
-    int pad_h = 0, pad_w = 0;
-    if (od->pad == TFL_PAD_SAME) {
-        int eff_kh = (kh - 1) * od->dilation_h + 1;
-        int eff_kw = (kw - 1) * od->dilation_w + 1;
-        int need_h = (out_h - 1) * od->stride_h + eff_kh - in_h;
-        int need_w = (out_w - 1) * od->stride_w + eff_kw - in_w;
-        pad_h = (need_h > 0) ? (need_h / 2) : 0;
-        pad_w = (need_w > 0) ? (need_w / 2) : 0;
-    }
-
-    int32_t in_zp = tin->zero_points[0];
-    float in_sc = tin->scales[0];
-    int32_t out_zp = tout->zero_points[0];
-    float out_sc = tout->scales[0];
-    int32_t act_lo, act_hi;
-    tfl_act_bounds(od->act, tout->type, out_sc, out_zp, &act_lo, &act_hi);
-
-    int per_ch = (tw->n_scales > 1);
-    float in_over_out = in_sc / out_sc;
+    int pad_h, pad_w;
+    tfl_same_pad(od, kh, kw, in_h, in_w, out_h, out_w, &pad_h, &pad_w);
+    TFLQuantIO qio = tfl_quant_io(tin, tout, od->act);
+    int32_t in_zp = qio.in_zp, out_zp = qio.out_zp, act_lo = qio.act_lo, act_hi = qio.act_hi;
+    float in_over_out = qio.in_sc / qio.out_sc;
 
     for (int n = 0; n < batch; n++) {
         for (int oh = 0; oh < out_h; oh++) {
@@ -1415,7 +1483,7 @@ static void tfl_op_conv2d(MWWInstance *inst, const TFLSubgraph *sg, const TFLOpD
                     for (int oc = 0; oc < out_c; oc++) {
                         const int8_t *wp = w_p + oc * dot_len;
                         int32_t acc = b_p ? b_p[oc] : 0;
-                        int32_t w_zp = per_ch ? tw->zero_points[oc] : tw->zero_points[0];
+                        int32_t w_zp = tfl_w_zp(tw, oc);
                         if (w_zp == 0) {
                             acc += tfl_dot_s8_zp0(ip, wp, dot_len, in_zp);
                         } else {
@@ -1423,16 +1491,15 @@ static void tfl_op_conv2d(MWWInstance *inst, const TFLSubgraph *sg, const TFLOpD
                                 acc += ((int32_t)ip[k] - in_zp) * ((int32_t)wp[k] - w_zp);
                             }
                         }
-                        float w_sc = per_ch ? tw->scales[oc] : tw->scales[0];
-                        int32_t q = tfl_round_f32((float)acc * (in_over_out * w_sc)) + out_zp;
-                        op[oc] = (int8_t)tfl_clamp_i32(q, act_lo, act_hi);
+                        int32_t qv = tfl_round_f32((float)acc * (in_over_out * tfl_w_sc(tw, oc))) + out_zp;
+                        op[oc] = (int8_t)tfl_clamp_i32(qv, act_lo, act_hi);
                     }
                     continue;
                 }
 
                 for (int oc = 0; oc < out_c; oc++) {
                     int32_t acc = b_p ? b_p[oc] : 0;
-                    int32_t w_zp = per_ch ? tw->zero_points[oc] : tw->zero_points[0];
+                    int32_t w_zp = tfl_w_zp(tw, oc);
                     const int8_t *w_oc = w_p + oc * kh * kw * in_c;
                     for (int fh = 0; fh < kh; fh++) {
                         int ih = ih0 + fh * od->dilation_h;
@@ -1451,9 +1518,8 @@ static void tfl_op_conv2d(MWWInstance *inst, const TFLSubgraph *sg, const TFLOpD
                             }
                         }
                     }
-                    float w_sc = per_ch ? tw->scales[oc] : tw->scales[0];
-                    int32_t q = tfl_round_f32((float)acc * (in_over_out * w_sc)) + out_zp;
-                    op[oc] = (int8_t)tfl_clamp_i32(q, act_lo, act_hi);
+                    int32_t qv = tfl_round_f32((float)acc * (in_over_out * tfl_w_sc(tw, oc))) + out_zp;
+                    op[oc] = (int8_t)tfl_clamp_i32(qv, act_lo, act_hi);
                 }
             }
         }
@@ -1476,37 +1542,17 @@ static void tfl_op_depthwise_conv2d(MWWInstance *inst, const TFLSubgraph *sg, co
     int out_h = tout->dims[1], out_w = tout->dims[2];
     int dm = od->depth_mult;
 
-    int pad_h = 0, pad_w = 0;
-    if (od->pad == TFL_PAD_SAME) {
-        int eff_kh = (kh - 1) * od->dilation_h + 1;
-        int eff_kw = (kw - 1) * od->dilation_w + 1;
-        int need_h = (out_h - 1) * od->stride_h + eff_kh - in_h;
-        int need_w = (out_w - 1) * od->stride_w + eff_kw - in_w;
-        pad_h = (need_h > 0) ? (need_h / 2) : 0;
-        pad_w = (need_w > 0) ? (need_w / 2) : 0;
-    }
-
-    int32_t in_zp = tin->zero_points[0];
-    float in_sc = tin->scales[0];
-    int32_t out_zp = tout->zero_points[0];
-    float out_sc = tout->scales[0];
-    int32_t act_lo, act_hi;
-    tfl_act_bounds(od->act, tout->type, out_sc, out_zp, &act_lo, &act_hi);
-
-    int per_ch = (tw->n_scales > 1);
-    float in_over_out = in_sc / out_sc;
+    int pad_h, pad_w;
+    tfl_same_pad(od, kh, kw, in_h, in_w, out_h, out_w, &pad_h, &pad_w);
+    TFLQuantIO qio = tfl_quant_io(tin, tout, od->act);
+    int32_t in_zp = qio.in_zp, out_zp = qio.out_zp, act_lo = qio.act_lo, act_hi = qio.act_hi;
+    float in_over_out = qio.in_sc / qio.out_sc;
 
     /* Fast path flag precomputed in mww_model_parse */
     int all_wzp_zero = od->has_fast_conv;
     if (!all_wzp_zero && dm == 1) {
         all_wzp_zero = 1;
-        if (per_ch) {
-            for (int oc = 0; oc < out_c; oc++) {
-                if (tw->zero_points[oc] != 0) { all_wzp_zero = 0; break; }
-            }
-        } else if (tw->zero_points[0] != 0) {
-            all_wzp_zero = 0;
-        }
+        for (int oc = 0; oc < out_c && all_wzp_zero; oc++) all_wzp_zero = (tfl_w_zp(tw, oc) == 0);
     }
 
     for (int n = 0; n < batch; n++) {
@@ -1560,8 +1606,7 @@ static void tfl_op_depthwise_conv2d(MWWInstance *inst, const TFLSubgraph *sg, co
                         }
                     } else {
                         for (int oc = 0; oc < out_c; oc++) {
-                            float w_sc = per_ch ? tw->scales[oc] : tw->scales[0];
-                            int32_t q = tfl_round_f32((float)acc_buf[oc] * (in_over_out * w_sc)) + out_zp;
+                            int32_t q = tfl_round_f32((float)acc_buf[oc] * (in_over_out * tfl_w_sc(tw, oc))) + out_zp;
                             op[oc] = (int8_t)tfl_clamp_i32(q, act_lo, act_hi);
                         }
                     }
@@ -1572,7 +1617,7 @@ static void tfl_op_depthwise_conv2d(MWWInstance *inst, const TFLSubgraph *sg, co
                     for (int m = 0; m < dm; m++) {
                         int oc = ic * dm + m;
                         int32_t acc = b_p ? b_p[oc] : 0;
-                        int32_t w_zp = per_ch ? tw->zero_points[oc] : tw->zero_points[0];
+                        int32_t w_zp = tfl_w_zp(tw, oc);
                         for (int fh = 0; fh < kh; fh++) {
                             int ih = ih0 + fh * od->dilation_h;
                             if (ih < 0 || ih >= in_h) continue;
@@ -1584,8 +1629,7 @@ static void tfl_op_depthwise_conv2d(MWWInstance *inst, const TFLSubgraph *sg, co
                                 acc += ((int32_t)iv - in_zp) * ((int32_t)wv - w_zp);
                             }
                         }
-                        float w_sc = per_ch ? tw->scales[oc] : tw->scales[0];
-                        int32_t q = tfl_round_f32((float)acc * (in_over_out * w_sc)) + out_zp;
+                        int32_t q = tfl_round_f32((float)acc * (in_over_out * tfl_w_sc(tw, oc))) + out_zp;
                         op[oc] = (int8_t)tfl_clamp_i32(q, act_lo, act_hi);
                     }
                 }
@@ -1608,33 +1652,25 @@ static void tfl_op_fully_connected(MWWInstance *inst, const TFLSubgraph *sg, con
     int out_c = tw->dims[0];
     int in_c  = tw->dims[1];
     int batch = tin->numel / in_c;
-
-    int32_t in_zp = tin->zero_points[0];
-    float in_sc = tin->scales[0];
-    int32_t out_zp = tout->zero_points[0];
-    float out_sc = tout->scales[0];
-    int32_t act_lo, act_hi;
-    tfl_act_bounds(od->act, tout->type, out_sc, out_zp, &act_lo, &act_hi);
-    int per_ch = (tw->n_scales > 1);
+    TFLQuantIO qio = tfl_quant_io(tin, tout, od->act);
 
     for (int n = 0; n < batch; n++) {
         const int8_t *ip = in_p + n * in_c;
         int8_t *op = out_p + n * out_c;
         for (int oc = 0; oc < out_c; oc++) {
             const int8_t *wp = w_p + oc * in_c;
-            int32_t w_zp = per_ch ? tw->zero_points[oc] : tw->zero_points[0];
+            int32_t w_zp = tfl_w_zp(tw, oc);
             int32_t acc = b_p ? b_p[oc] : 0;
             if (w_zp == 0) {
-                acc += tfl_dot_s8_zp0(ip, wp, in_c, in_zp);
+                acc += tfl_dot_s8_zp0(ip, wp, in_c, qio.in_zp);
             } else {
                 for (int ic = 0; ic < in_c; ic++) {
-                    acc += ((int32_t)ip[ic] - in_zp) * ((int32_t)wp[ic] - w_zp);
+                    acc += ((int32_t)ip[ic] - qio.in_zp) * ((int32_t)wp[ic] - w_zp);
                 }
             }
-            float w_sc = per_ch ? tw->scales[oc] : tw->scales[0];
-            float mult = (in_sc * w_sc) / out_sc;
-            int32_t q = tfl_round_f32((float)acc * mult) + out_zp;
-            op[oc] = (int8_t)tfl_clamp_i32(q, act_lo, act_hi);
+            float mult = (qio.in_sc * tfl_w_sc(tw, oc)) / qio.out_sc;
+            int32_t q = tfl_round_f32((float)acc * mult) + qio.out_zp;
+            op[oc] = (int8_t)tfl_clamp_i32(q, qio.act_lo, qio.act_hi);
         }
     }
 }
@@ -1844,13 +1880,21 @@ static void mww_instance_free(MWWInstance *inst) {
     inst->var_heap = false;
 }
 
+/* Dequantized SG0 output (wake probability) after a run. */
+static float mww_output_prob(MWWInstance *inst) {
+    const MWWModel *m = inst->model;
+    const TFLSubgraph *sg0 = &m->subgraphs[0];
+    const uint8_t *out_p = tfl_tensor_ptr(inst, &sg0->tensors[sg0->output_tensor]);
+    int32_t ov = (m->output_type == TFL_UINT8) ? (int32_t)out_p[0] : (int32_t)((const int8_t *)out_p)[0];
+    return (float)(ov - m->output_zp) * m->output_scale;
+}
+
 /* Quantize `stride * 40` raw uint16 frontend features into SG0 input tensor,
  * run streaming inference, and return dequantized probability in [0, 1]. */
 static float mww_instance_invoke_raw_u16(MWWInstance *inst, const uint16_t *raw_feats) {
     const MWWModel *m = inst->model;
     const TFLSubgraph *sg0 = &m->subgraphs[0];
     const TFLTensorDesc *tin = &sg0->tensors[sg0->input_tensor];
-    const TFLTensorDesc *tout = &sg0->tensors[sg0->output_tensor];
 
     uint8_t *in_p = tfl_tensor_ptr(inst, tin);
     int n = tin->numel;
@@ -1889,10 +1933,7 @@ static float mww_instance_invoke_raw_u16(MWWInstance *inst, const uint16_t *raw_
     }
 
     if (mww_run_subgraph(inst, 0) != 0) return 0.0f;
-
-    const uint8_t *out_p = tfl_tensor_ptr(inst, tout);
-    int32_t ov = (m->output_type == TFL_UINT8) ? (int32_t)out_p[0] : (int32_t)((const int8_t *)out_p)[0];
-    return (float)(ov - m->output_zp) * m->output_scale;
+    return mww_output_prob(inst);
 }
 
 /* Zero-feature streaming invocation for silence-flush probes (flush_step = 1..K).
@@ -1902,7 +1943,6 @@ static float mww_instance_invoke_flush_zero(MWWInstance *inst, int flush_step) {
     const MWWModel *m = inst->model;
     const TFLSubgraph *sg0 = &m->subgraphs[0];
     const TFLTensorDesc *tin = &sg0->tensors[sg0->input_tensor];
-    const TFLTensorDesc *tout = &sg0->tensors[sg0->output_tensor];
 
     uint8_t *in_p = tfl_tensor_ptr(inst, tin);
     int n = tin->numel;
@@ -1913,10 +1953,7 @@ static float mww_instance_invoke_flush_zero(MWWInstance *inst, int flush_step) {
     }
 
     if (mww_run_subgraph_ex(inst, 0, flush_step) != 0) return 0.0f;
-
-    const uint8_t *out_p = tfl_tensor_ptr(inst, tout);
-    int32_t ov = (m->output_type == TFL_UINT8) ? (int32_t)out_p[0] : (int32_t)((const int8_t *)out_p)[0];
-    return (float)(ov - m->output_zp) * m->output_scale;
+    return mww_output_prob(inst);
 }
 
 #endif /* ECHO_MWW_TFLITE_C */

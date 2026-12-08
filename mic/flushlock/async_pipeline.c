@@ -6,12 +6,14 @@
  *   Thread 2 (WakeWord):  8 scan beams + 1 locked beam microWakeWord (paced per 16 ms hop)
  *
  * Each thread owns strictly disjoint mutable DSP state. Communication uses bounded
- * non-blocking-push static ring buffers and lightweight mutex mailboxes. */
+ * non-blocking-push static ring buffers, lightweight mutex mailboxes for small snapshots,
+ * and a lock-free double buffer for the ~750 KB lock-state payloads (see below). */
 #ifndef ECHO_ASYNC_PIPELINE_C
 #define ECHO_ASYNC_PIPELINE_C
 
 #include "pipeline.c"
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 
 /* FL_LOCKSTEP: test-only single-threaded mode. No worker threads are spawned; each
@@ -55,7 +57,6 @@ typedef struct {
     bool has_lww;
     WakeWordTrigger ww_trig;
     WakeWordTrigger l_ww_trig;
-    double scores[MAX_SCAN_BEAMS];
     int64_t sample_cursor;
     double ref_peak_rms;
     int64_t bg_frame_count;
@@ -65,6 +66,39 @@ typedef struct {
     int64_t last_ref_wake_sample;
 } AsyncWWTrigMsg;
 
+/* Bounded ring indices; every access holds the ring's mutex. */
+typedef struct {
+    int head, tail, count;
+    uint32_t drops;
+} AsyncRing;
+
+/* Lock-state change published by Thread 1 for Thread 0. */
+enum {
+    ASYNC_LOCK_NONE = 0,
+    ASYNC_LOCK_COMMIT,   /* new lock target + weights (wake or force-lock) */
+    ASYNC_LOCK_REBOOT,   /* regime-shift re-solve, keeps target and pf_stat_psd */
+    ASYNC_LOCK_BLEND,    /* 25% background covariance blend (R_nn_locked / _1 only) */
+    ASYNC_LOCK_UNLOCK    /* stale lock expired */
+};
+
+typedef struct {
+    int kind;
+    SpatialLockPayload pl;
+} AsyncLockSlot;
+
+/* Lock channel (Thread 1 -> Thread 0), two slots, no mutex:
+ *   - Publication n lives in lock_slot[n & 1]; lock_pub_seq holds the newest n (0 = none).
+ *   - Thread 1 fills slot (n + 1) & 1 off-lock, then stores lock_pub_seq = n + 1 (seq_cst,
+ *     a release for the payload). Thread 0 loads it (seq_cst, an acquire), and applies only
+ *     the newest publication, so a superseded one is skipped.
+ *   - Thread 0 marks the slot it reads in lock_busy_slot (slot + 1, 0 = idle) and re-reads
+ *     lock_pub_seq before touching it; Thread 1 checks lock_busy_slot after its last publish
+ *     and before writing a slot. With all four accesses seq_cst, Thread 1 never writes the
+ *     slot Thread 0 is copying, and only Thread 1 ever waits (for one in-flight copy).
+ *   - lock_ack_seq is the newest n Thread 0 has applied; Thread 1 uses it so a REBOOT,
+ *     BLEND, or UNLOCK never supersedes an unapplied COMMIT/REBOOT.
+ * FL_LOCKSTEP runs Thread 0 and the drains in sequence, so every publication is applied at
+ * the next hop start, exactly like the former mutex mailbox. */
 typedef struct {
     VoiceIsolationPipeline *pipe;
     bool running;
@@ -75,17 +109,15 @@ typedef struct {
     pthread_mutex_t q01_mu;
     pthread_cond_t q01_cond;
     AsyncHopPacket q01[ASYNC_RING_N];
-    int q01_head, q01_tail, q01_count;
+    AsyncRing q01_ix;
     bool q01_closed;
-    uint32_t q01_drops;
 
     /* Ring 1 -> 2 (BG Scan -> WakeWord) */
     pthread_mutex_t q12_mu;
     pthread_cond_t q12_cond;
     AsyncWWPacket q12[ASYNC_RING_N];
-    int q12_head, q12_tail, q12_count;
+    AsyncRing q12_ix;
     bool q12_closed;
-    uint32_t q12_drops;
 
     /* Mailbox 2 -> 1 (WakeWord trigger -> BG Scan) & 1 -> 2 (FA refractory reset) & 0 -> 2 (model swap) */
     pthread_mutex_t m21_mu;
@@ -96,7 +128,7 @@ typedef struct {
     int pending_model_sw;
     MWWModel *dyn_model; /* owned exclusively by Thread 2 (freed on next swap or stop) */
 
-    /* Mailbox 1 -> 0 (BG snapshots + precomputed LockCommit + Trigger event) */
+    /* Mailbox 1 -> 0 (BG scalar snapshots, w_omni, trigger event) */
     pthread_mutex_t m10_mu;
     c64 w_omni_snap[STFT_F][MAX_MICS];
     uint32_t w_omni_gen;
@@ -104,17 +136,19 @@ typedef struct {
     int64_t echo_resid_updates_snap;
     double tr_bg_sb_snap;
     int64_t bg_freeze_until_sample;
-    bool has_pending_lock;
-    bool pending_lock_keep_pf;
-    bool has_pending_unlock;
-    SpatialLockPayload pending_lock;
-    bool has_pending_boot_blend;
-    c64 boot_bg_wpd[STFT_F * MAX_WPD_DIM * MAX_WPD_DIM];
-    c64 boot_bg_1[STFT_F][MAX_MICS * MAX_MICS];
     bool has_pending_trig;
     LockedTrigger pending_trig;
     double passive_doa_deg_snap;
     bool passive_doa_valid_snap;
+
+    /* Lock channel 1 -> 0 (see above) */
+    AsyncLockSlot lock_slot[2];
+    _Atomic uint32_t lock_pub_seq;
+    _Atomic uint32_t lock_ack_seq;
+    _Atomic uint32_t lock_busy_slot;
+    uint32_t bg_lock_seq;   /* Thread 1: newest published n */
+    int bg_lock_kind;       /* Thread 1: kind of publication bg_lock_seq */
+    uint32_t rt_lock_seq;   /* Thread 0: newest applied n */
 
     /* Lock-free live peak microWakeWord score (float32 bits) & ASP v2 CTRL atomics */
     _Atomic uint32_t latest_ww_score_bits;
@@ -143,7 +177,6 @@ typedef struct {
     int bg_reject_count;
     AsyncHopPacket bg_pkt_scratch;
     AsyncWWPacket ww_pkt_scratch;
-    SpatialLockPayload bg_lock_scratch;
 
     /* Thread 2 local stream state (persists across hops) */
     bool ww_was_quiet;
@@ -154,6 +187,40 @@ typedef struct {
     int64_t ww_last_ref_wake_sample;
     int64_t ww_last_ref_near_sample;
 } AsyncPipelineContext;
+
+/* Thread 0 view of engine state for the daemon's per-block metadata. */
+typedef struct {
+    bool locked;
+    bool on_axis;           /* locked talker active (on-axis hangover running) */
+    double lock_doa_deg;
+    bool passive_doa_valid;
+    double passive_doa_deg;
+    double out_agc_gain;
+    bool model_error;
+    float ww_score;         /* live peak microWakeWord score */
+} AsyncPipelineMeta;
+
+/* Claim the tail slot, dropping the oldest packet when full (*dropped then names the same
+ * slot, so the caller can inspect it before overwriting). */
+static int async_ring_push(AsyncRing *r, bool *dropped) {
+    *dropped = (r->count == ASYNC_RING_N);
+    if (*dropped) {
+        r->head = (r->head + 1) % ASYNC_RING_N;
+        r->count--;
+        r->drops++;
+    }
+    int slot = r->tail;
+    r->tail = (r->tail + 1) % ASYNC_RING_N;
+    r->count++;
+    return slot;
+}
+
+static int async_ring_pop(AsyncRing *r) {
+    int slot = r->head;
+    r->head = (r->head + 1) % ASYNC_RING_N;
+    r->count--;
+    return slot;
+}
 
 static inline float async_pipeline_latest_ww_score(const AsyncPipelineContext *ctx) {
     uint32_t bits = atomic_load_explicit(&ctx->latest_ww_score_bits, memory_order_relaxed);
@@ -170,6 +237,19 @@ static inline void async_pipeline_set_ctrl(AsyncPipelineContext *ctx, bool enabl
     if (!enable_wake) {
         atomic_store_explicit(&ctx->latest_ww_score_bits, 0u, memory_order_relaxed);
     }
+}
+
+/* Thread 0: snapshot the state the daemon reports after a block of hops. */
+static void async_pipeline_meta(const AsyncPipelineContext *ctx, AsyncPipelineMeta *out) {
+    const VoiceIsolationPipeline *p = ctx->pipe;
+    out->locked = p->spatial.is_locked;
+    out->on_axis = p->spatial.on_axis_hangover > 0;
+    out->lock_doa_deg = p->spatial.last_doa.azimuth_deg;
+    out->passive_doa_valid = ctx->rt_passive_doa_valid;
+    out->passive_doa_deg = ctx->rt_passive_doa_deg;
+    out->out_agc_gain = p->out_agc.gain;
+    out->model_error = atomic_load_explicit(&ctx->ctrl_model_error, memory_order_relaxed);
+    out->ww_score = async_pipeline_latest_ww_score(ctx);
 }
 
 static void async_pipeline_swap_model(AsyncPipelineContext *ctx, MWWModel *new_model, int sliding_window) {
@@ -434,16 +514,11 @@ static void async_ww_handle(AsyncPipelineContext *ctx, const AsyncWWPacket *pkt)
         ctx->m21_trig.valid = true;
         if (!prev || ww_rc == 2) {
             ctx->m21_trig.has_ww = (prev ? ctx->m21_trig.has_ww : false) || (ww_rc == 2);
-            if (ww_rc == 2) {
-                ctx->m21_trig.ww_trig = ww_trig;
-                for (int b = 0; b < B; b++) ctx->m21_trig.scores[b] = scores[b];
-            }
+            if (ww_rc == 2) ctx->m21_trig.ww_trig = ww_trig;
         }
         if (!prev || lww_rc == 2) {
             ctx->m21_trig.has_lww = (prev ? ctx->m21_trig.has_lww : false) || (lww_rc == 2);
-            if (lww_rc == 2) {
-                ctx->m21_trig.l_ww_trig = l_ww_trig;
-            }
+            if (lww_rc == 2) ctx->m21_trig.l_ww_trig = l_ww_trig;
         }
         ctx->m21_trig.sample_cursor = pkt->sample_cursor;
         ctx->m21_trig.ref_peak_rms = pkt->ref_peak_rms;
@@ -463,16 +538,14 @@ static void *async_ww_thread_main(void *arg) {
 
     while (1) {
         pthread_mutex_lock(&ctx->q12_mu);
-        while (ctx->q12_count == 0 && !ctx->q12_closed) {
+        while (ctx->q12_ix.count == 0 && !ctx->q12_closed) {
             pthread_cond_wait(&ctx->q12_cond, &ctx->q12_mu);
         }
-        if (ctx->q12_count == 0 && ctx->q12_closed) {
+        if (ctx->q12_ix.count == 0 && ctx->q12_closed) {
             pthread_mutex_unlock(&ctx->q12_mu);
             break;
         }
-        ctx->ww_pkt_scratch = ctx->q12[ctx->q12_head];
-        ctx->q12_head = (ctx->q12_head + 1) % ASYNC_RING_N;
-        ctx->q12_count--;
+        ctx->ww_pkt_scratch = ctx->q12[async_ring_pop(&ctx->q12_ix)];
         pthread_mutex_unlock(&ctx->q12_mu);
 
         async_ww_handle(ctx, &ctx->ww_pkt_scratch);
@@ -481,10 +554,87 @@ static void *async_ww_thread_main(void *arg) {
 }
 #endif
 
+/* Thread 1: kind of the newest publication if Thread 0 has not applied it yet. */
+static int async_bg_lock_pending(AsyncPipelineContext *ctx) {
+    uint32_t ack = atomic_load_explicit(&ctx->lock_ack_seq, memory_order_acquire);
+    return (ack != ctx->bg_lock_seq) ? ctx->bg_lock_kind : ASYNC_LOCK_NONE;
+}
+
+/* Thread 1: slot for the next publication, waiting only while Thread 0 copies out of it. */
+static AsyncLockSlot *async_bg_lock_slot(AsyncPipelineContext *ctx) {
+    uint32_t idx = (ctx->bg_lock_seq + 1u) & 1u;
+    while (atomic_load_explicit(&ctx->lock_busy_slot, memory_order_seq_cst) == idx + 1u) {
+        sched_yield();
+    }
+    return &ctx->lock_slot[idx];
+}
+
+/* Thread 1: publish the (already filled) next slot. */
+static void async_bg_publish_lock(AsyncPipelineContext *ctx, int kind) {
+    async_bg_lock_slot(ctx)->kind = kind;
+    ctx->bg_lock_seq++;
+    ctx->bg_lock_kind = kind;
+    atomic_store_explicit(&ctx->lock_pub_seq, ctx->bg_lock_seq, memory_order_seq_cst);
+}
+
+/* Thread 1: precompute lock weights for doa straight into the next slot and publish them. */
+static void async_bg_publish_lock_payload(AsyncPipelineContext *ctx, const DOAEstimate *doa, int kind) {
+    spatial_prepare_lock_payload(&ctx->pipe->spatial, doa, &async_bg_lock_slot(ctx)->pl);
+    async_bg_publish_lock(ctx, kind);
+}
+
+/* Thread 0: apply the newest lock-state publication (never blocks). Returns true when the
+ * locked weights must be re-solved after a covariance blend. */
+static bool async_rt_apply_lock(AsyncPipelineContext *ctx, SpatialFrontEnd *s) {
+    uint32_t seq = atomic_load_explicit(&ctx->lock_pub_seq, memory_order_seq_cst);
+    if (seq == ctx->rt_lock_seq) return false;
+    for (;;) {
+        atomic_store_explicit(&ctx->lock_busy_slot, (seq & 1u) + 1u, memory_order_seq_cst);
+        uint32_t again = atomic_load_explicit(&ctx->lock_pub_seq, memory_order_seq_cst);
+        if (again == seq) break;
+        seq = again;
+    }
+    const AsyncLockSlot *sl = &ctx->lock_slot[seq & 1u];
+    bool resolve = false;
+    switch (sl->kind) {
+        case ASYNC_LOCK_COMMIT:
+            spatial_apply_lock_payload(s, &sl->pl, false);
+            break;
+        case ASYNC_LOCK_REBOOT:
+            spatial_apply_lock_payload(s, &sl->pl, true);
+            break;
+        case ASYNC_LOCK_BLEND:
+            if (s->is_locked) {
+                spatial_blend_locked_cov(s, &sl->pl);
+                resolve = true;
+            }
+            break;
+        case ASYNC_LOCK_UNLOCK:
+            s->is_locked = false;
+            s->on_axis_hangover = 0;
+            break;
+        default:
+            break;
+    }
+    atomic_store_explicit(&ctx->lock_busy_slot, 0u, memory_order_release);
+    ctx->rt_lock_seq = seq;
+    atomic_store_explicit(&ctx->lock_ack_seq, seq, memory_order_release);
+    return resolve;
+}
+
+static LockedTrigger async_locked_trigger(const WakeWordTrigger *wt, int beam_idx, double est_azimuth_deg) {
+    LockedTrigger t;
+    memset(&t, 0, sizeof(t));
+    t.from_flush = wt->from_flush;
+    t.wake_score = wt->score;
+    t.winning_beam_idx = beam_idx;
+    t.est_azimuth_deg = est_azimuth_deg;
+    return t;
+}
+
 static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrigMsg *msg) {
     VoiceIsolationPipeline *p = ctx->pipe;
     SpatialFrontEnd *s = &p->spatial;
-    int B = p->cfg.beamformer.num_scan_beams;
     int64_t refr_samps = (int64_t)(p->cfg.wakeword.refractory_s * (double)p->sr);
 
     bool trig_fired = false;
@@ -541,18 +691,7 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
             }
             ctx->bg_last_any_trigger_sample = msg->sample_cursor;
             ctx->bg_last_lock_activity_sample = msg->sample_cursor;
-
-            ltrig.valid = true;
-            ltrig.from_flush = msg->ww_trig.from_flush;
-            ltrig.time_s = msg->ww_trig.time_s;
-            ltrig.sample_idx = msg->ww_trig.sample_idx;
-            ltrig.wake_score = msg->ww_trig.score;
-            ltrig.winning_beam_idx = msg->ww_trig.beam_idx;
-            ltrig.beam_azimuth_deg = msg->ww_trig.beam_azimuth_deg;
-            ltrig.est_azimuth_deg = doa_rep->azimuth_deg;
-            ltrig.diffraction_scale = doa_rep->diffraction_scale;
-            ltrig.doa_confidence = doa_rep->confidence;
-            for (int b = 0; b < B; b++) ltrig.all_beam_scores[b] = msg->ww_trig.all_beam_scores[b];
+            ltrig = async_locked_trigger(&msg->ww_trig, msg->ww_trig.beam_idx, doa_rep->azimuth_deg);
             trig_fired = true;
         }
     }
@@ -581,18 +720,7 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
             }
             ctx->bg_last_any_trigger_sample = msg->sample_cursor;
             ctx->bg_last_lock_activity_sample = msg->sample_cursor;
-
-            ltrig.valid = true;
-            ltrig.from_flush = msg->l_ww_trig.from_flush;
-            ltrig.time_s = msg->l_ww_trig.time_s;
-            ltrig.sample_idx = msg->l_ww_trig.sample_idx;
-            ltrig.wake_score = msg->l_ww_trig.score;
-            ltrig.winning_beam_idx = -1;
-            ltrig.beam_azimuth_deg = prev->azimuth_deg;
-            ltrig.est_azimuth_deg = prev->azimuth_deg;
-            ltrig.diffraction_scale = prev->diffraction_scale;
-            ltrig.doa_confidence = prev->confidence;
-            for (int b = 0; b < B; b++) ltrig.all_beam_scores[b] = msg->scores[b];
+            ltrig = async_locked_trigger(&msg->l_ww_trig, -1, prev->azimuth_deg);
             trig_fired = true;
         } else if (!ctx->bg_is_locked && ref_peak_db <= -28.0) {
             doa = spatial_lock_from_external_trigger(s);
@@ -603,16 +731,7 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
             }
             ctx->bg_last_any_trigger_sample = msg->sample_cursor;
             ctx->bg_last_lock_activity_sample = msg->sample_cursor;
-            ltrig.valid = true;
-            ltrig.from_flush = msg->l_ww_trig.from_flush;
-            ltrig.time_s = msg->l_ww_trig.time_s;
-            ltrig.sample_idx = msg->l_ww_trig.sample_idx;
-            ltrig.wake_score = msg->l_ww_trig.score;
-            ltrig.winning_beam_idx = -1;
-            ltrig.beam_azimuth_deg = doa.azimuth_deg;
-            ltrig.est_azimuth_deg = doa.azimuth_deg;
-            ltrig.diffraction_scale = doa.diffraction_scale;
-            ltrig.doa_confidence = doa.confidence;
+            ltrig = async_locked_trigger(&msg->l_ww_trig, -1, doa.azimuth_deg);
             trig_fired = true;
         }
     }
@@ -623,26 +742,14 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
     }
 
     if (trig_fired) {
-        int64_t freeze_until = msg->sample_cursor + (int64_t)(p->cfg.freeze_bg_after_wake_s * (double)p->sr);
-        if (commit_lock) {
-            /* Precompute full 513-bin Cholesky WPD weights right here on Thread 1! */
-            spatial_prepare_lock_payload(s, &doa, &ctx->bg_lock_scratch);
-            pthread_mutex_lock(&ctx->m10_mu);
-            ctx->pending_lock = ctx->bg_lock_scratch;
-            ctx->has_pending_lock = true;
-            ctx->has_pending_unlock = false;
-            ctx->pending_lock_keep_pf = false;
-            ctx->pending_trig = ltrig;
-            ctx->has_pending_trig = true;
-            ctx->bg_freeze_until_sample = freeze_until;
-            pthread_mutex_unlock(&ctx->m10_mu);
-        } else {
-            pthread_mutex_lock(&ctx->m10_mu);
-            ctx->pending_trig = ltrig;
-            ctx->has_pending_trig = true;
-            ctx->bg_freeze_until_sample = freeze_until;
-            pthread_mutex_unlock(&ctx->m10_mu);
-        }
+        /* Publish the lock before the trigger so Thread 0 never reports a wake whose lock it
+         * cannot see yet. */
+        if (commit_lock) async_bg_publish_lock_payload(ctx, &doa, ASYNC_LOCK_COMMIT);
+        pthread_mutex_lock(&ctx->m10_mu);
+        ctx->pending_trig = ltrig;
+        ctx->has_pending_trig = true;
+        ctx->bg_freeze_until_sample = msg->sample_cursor + (int64_t)(p->cfg.freeze_bg_after_wake_s * (double)p->sr);
+        pthread_mutex_unlock(&ctx->m10_mu);
     }
 }
 
@@ -668,11 +775,14 @@ static void async_bg_handle(AsyncPipelineContext *ctx, const AsyncHopPacket *pkt
                     scan_hop_d, &w_omni_upd, &tr_bg_sb,
                     &passive_doa_deg, &passive_doa_valid);
 
-    /* Handle Thread 0 regime-shift covariance bootstrap or external force-lock pulse off RT thread */
+    /* Thread 0 regime-shift bootstrap, external force-lock pulse, and stale-lock expiry,
+     * solved here off the RT thread. A pending (unapplied) COMMIT/REBOOT is never superseded
+     * by a REBOOT, BLEND, or UNLOCK. */
     int boot_req = pkt->boot_req;
-    bool prep_boot_lock = false;
-    bool prep_force_lock = false;
-    bool expire_lock = false;
+    int pend = async_bg_lock_pending(ctx);
+    bool lock_pending = (pend == ASYNC_LOCK_COMMIT || pend == ASYNC_LOCK_REBOOT);
+    bool published = false;
+    bool force_freeze = false;
     if (ctx->bg_is_locked && pkt->on_axis_hangover > 0) {
         ctx->bg_last_lock_activity_sample = pkt->sample_cursor;
     }
@@ -682,8 +792,8 @@ static void async_bg_handle(AsyncPipelineContext *ctx, const AsyncHopPacket *pkt
             ctx->bg_is_locked = true;
             ctx->bg_last_doa = fdoa;
             ctx->bg_last_lock_activity_sample = pkt->sample_cursor;
-            spatial_prepare_lock_payload(s, &fdoa, &ctx->bg_lock_scratch);
-            prep_force_lock = true;
+            async_bg_publish_lock_payload(ctx, &fdoa, ASYNC_LOCK_COMMIT);
+            published = force_freeze = true;
             fprintf(stderr, "[LOCK-EXT] doa=%.1f conf=%.3f\n", fdoa.azimuth_deg, fdoa.confidence);
         }
     } else if (ctx->bg_is_locked && pkt->quiet_idle &&
@@ -693,13 +803,22 @@ static void async_bg_handle(AsyncPipelineContext *ctx, const AsyncHopPacket *pkt
          * is quiet (never mid-playback or mid-interferer where dropping w_locked loses
          * the active spatial null and RES postfilter). */
         ctx->bg_is_locked = false;
-        expire_lock = true;
+        if (!lock_pending) {
+            async_bg_publish_lock(ctx, ASYNC_LOCK_UNLOCK);
+            published = true;
+        }
     } else if (boot_req == 1 && ctx->bg_is_locked) {
-        spatial_prepare_lock_payload(s, &ctx->bg_last_doa, &ctx->bg_lock_scratch);
-        prep_boot_lock = true;
+        if (!lock_pending) {
+            async_bg_publish_lock_payload(ctx, &ctx->bg_last_doa, ASYNC_LOCK_REBOOT);
+            published = true;
+        }
+    }
+    if (!published && boot_req == 2 && ctx->bg_is_locked && !lock_pending && pend != ASYNC_LOCK_UNLOCK) {
+        spatial_copy_locked_cov(s, &async_bg_lock_slot(ctx)->pl);
+        async_bg_publish_lock(ctx, ASYNC_LOCK_BLEND);
     }
 
-    /* Publish BG scalars (& w_omni / boot / force-lock payloads) to Thread 0 */
+    /* Publish BG scalars (& w_omni) to Thread 0 */
     pthread_mutex_lock(&ctx->m10_mu);
     ctx->bg_updates_snap = s->bg_updates;
     ctx->echo_resid_updates_snap = s->echo_resid_updates;
@@ -710,30 +829,9 @@ static void async_bg_handle(AsyncPipelineContext *ctx, const AsyncHopPacket *pkt
         memcpy(ctx->w_omni_snap, s->w_omni, sizeof(ctx->w_omni_snap));
         ctx->w_omni_gen++;
     }
-    if (prep_force_lock) {
-        ctx->pending_lock = ctx->bg_lock_scratch;
-        ctx->has_pending_lock = true;
-        ctx->has_pending_unlock = false;
-        ctx->pending_lock_keep_pf = false;
-        ctx->has_pending_boot_blend = false;
+    if (force_freeze) {
         ctx->bg_freeze_until_sample = pkt->sample_cursor
             + (int64_t)(p->cfg.freeze_bg_after_wake_s * (double)p->sr);
-    } else if (expire_lock && !ctx->has_pending_lock) {
-        ctx->has_pending_unlock = true;
-        ctx->has_pending_boot_blend = false;
-    } else if (prep_boot_lock && !ctx->has_pending_lock) {
-        ctx->pending_lock = ctx->bg_lock_scratch;
-        ctx->has_pending_lock = true;
-        ctx->pending_lock_keep_pf = true;
-        ctx->has_pending_boot_blend = false;
-    } else if (boot_req == 2 && ctx->bg_is_locked && !ctx->has_pending_lock) {
-        int M = s->M, Kl = s->K_locked;
-        size_t kl2 = (size_t)Kl * (size_t)Kl;
-        memcpy(ctx->boot_bg_wpd, s->R_bg_wpd_locked, (size_t)STFT_F * kl2 * sizeof(c64));
-        for (int f = 0; f < STFT_F; f++) {
-            memcpy(ctx->boot_bg_1[f], s->R_bg_wpe_1[f], (size_t)(M * M) * sizeof(c64));
-        }
-        ctx->has_pending_boot_blend = true;
     }
     pthread_mutex_unlock(&ctx->m10_mu);
 
@@ -741,12 +839,8 @@ static void async_bg_handle(AsyncPipelineContext *ctx, const AsyncHopPacket *pkt
     if (atomic_load_explicit(&ctx->ctrl_enable_wake, memory_order_relaxed) &&
         !atomic_load_explicit(&ctx->ctrl_model_error, memory_order_relaxed)) {
         pthread_mutex_lock(&ctx->q12_mu);
-        if (ctx->q12_count == ASYNC_RING_N) {
-            ctx->q12_head = (ctx->q12_head + 1) % ASYNC_RING_N;
-            ctx->q12_count--;
-            ctx->q12_drops++;
-        }
-        AsyncWWPacket *wp = &ctx->q12[ctx->q12_tail];
+        bool dropped;
+        AsyncWWPacket *wp = &ctx->q12[async_ring_push(&ctx->q12_ix, &dropped)];
         wp->quiet_idle = pkt->quiet_idle;
         wp->is_locked = ctx->bg_is_locked;
         if (!wp->quiet_idle) {
@@ -757,8 +851,6 @@ static void async_bg_handle(AsyncPipelineContext *ctx, const AsyncHopPacket *pkt
         wp->sample_cursor = pkt->sample_cursor;
         wp->ref_peak_rms = pkt->ref_peak_rms;
         wp->bg_frame_count = s->frame_count;
-        ctx->q12_tail = (ctx->q12_tail + 1) % ASYNC_RING_N;
-        ctx->q12_count++;
         pthread_cond_signal(&ctx->q12_cond);
         pthread_mutex_unlock(&ctx->q12_mu);
     } else {
@@ -788,16 +880,14 @@ static void *async_bg_thread_main(void *arg) {
 
     while (1) {
         pthread_mutex_lock(&ctx->q01_mu);
-        while (ctx->q01_count == 0 && !ctx->q01_closed) {
+        while (ctx->q01_ix.count == 0 && !ctx->q01_closed) {
             pthread_cond_wait(&ctx->q01_cond, &ctx->q01_mu);
         }
-        if (ctx->q01_count == 0 && ctx->q01_closed) {
+        if (ctx->q01_ix.count == 0 && ctx->q01_closed) {
             pthread_mutex_unlock(&ctx->q01_mu);
             break;
         }
-        ctx->bg_pkt_scratch = ctx->q01[ctx->q01_head];
-        ctx->q01_head = (ctx->q01_head + 1) % ASYNC_RING_N;
-        ctx->q01_count--;
+        ctx->bg_pkt_scratch = ctx->q01[async_ring_pop(&ctx->q01_ix)];
         pthread_mutex_unlock(&ctx->q01_mu);
 
         async_bg_handle(ctx, &ctx->bg_pkt_scratch);
@@ -871,17 +961,13 @@ static int async_pipeline_start(AsyncPipelineContext *ctx, VoiceIsolationPipelin
 static void async_lockstep_drain(AsyncPipelineContext *ctx) {
     for (;;) {
         bool did = false;
-        while (ctx->q01_count > 0) {
-            ctx->bg_pkt_scratch = ctx->q01[ctx->q01_head];
-            ctx->q01_head = (ctx->q01_head + 1) % ASYNC_RING_N;
-            ctx->q01_count--;
+        while (ctx->q01_ix.count > 0) {
+            ctx->bg_pkt_scratch = ctx->q01[async_ring_pop(&ctx->q01_ix)];
             async_bg_handle(ctx, &ctx->bg_pkt_scratch);
             did = true;
         }
-        while (ctx->q12_count > 0) {
-            ctx->ww_pkt_scratch = ctx->q12[ctx->q12_head];
-            ctx->q12_head = (ctx->q12_head + 1) % ASYNC_RING_N;
-            ctx->q12_count--;
+        while (ctx->q12_ix.count > 0) {
+            ctx->ww_pkt_scratch = ctx->q12[async_ring_pop(&ctx->q12_ix)];
             async_ww_handle(ctx, &ctx->ww_pkt_scratch);
             did = true;
         }
@@ -916,8 +1002,8 @@ static void async_pipeline_stop(AsyncPipelineContext *ctx) {
         ctx->dyn_model = NULL;
     }
 
-    if (ctx->q01_drops > 0 || ctx->q12_drops > 0) {
-        fprintf(stderr, "asp-async: bg_drops=%u ww_drops=%u\n", ctx->q01_drops, ctx->q12_drops);
+    if (ctx->q01_ix.drops > 0 || ctx->q12_ix.drops > 0) {
+        fprintf(stderr, "asp-async: bg_drops=%u ww_drops=%u\n", ctx->q01_ix.drops, ctx->q12_ix.drops);
     }
 
     pthread_mutex_destroy(&ctx->q01_mu);
@@ -941,50 +1027,19 @@ static bool async_pipeline_process_hop(
     SpatialFrontEnd *s = &p->spatial;
     int M = p->M;
 
-    /* 1. Pull latest lightweight BG snapshot & any ready LockCommit / Trigger from Thread 1 */
+    /* 1. Pull the latest lightweight BG snapshot & any Trigger, then the newest lock-state
+     * change (read after the mailbox: a visible trigger implies its lock is visible too). */
     bool trig_fired = false;
-    int64_t bg_updates_snap = 0;
-    int64_t echo_resid_updates_snap = 0;
-    double tr_bg_sb_snap = 1e-8;
-    int64_t bg_freeze_until = -1;
-
-    bool apply_boot_blend = false;
     pthread_mutex_lock(&ctx->m10_mu);
-    bg_updates_snap = ctx->bg_updates_snap;
-    echo_resid_updates_snap = ctx->echo_resid_updates_snap;
-    tr_bg_sb_snap = ctx->tr_bg_sb_snap;
-    bg_freeze_until = ctx->bg_freeze_until_sample;
+    int64_t bg_updates_snap = ctx->bg_updates_snap;
+    int64_t echo_resid_updates_snap = ctx->echo_resid_updates_snap;
+    double tr_bg_sb_snap = ctx->tr_bg_sb_snap;
+    int64_t bg_freeze_until = ctx->bg_freeze_until_sample;
     ctx->rt_passive_doa_deg = ctx->passive_doa_deg_snap;
     ctx->rt_passive_doa_valid = ctx->passive_doa_valid_snap;
     if (ctx->w_omni_gen != ctx->rt_w_omni_gen) {
         memcpy(ctx->rt_w_omni, ctx->w_omni_snap, sizeof(ctx->rt_w_omni));
         ctx->rt_w_omni_gen = ctx->w_omni_gen;
-    }
-    if (ctx->has_pending_lock) {
-        spatial_apply_lock_payload(s, &ctx->pending_lock, ctx->pending_lock_keep_pf);
-        ctx->has_pending_lock = false;
-        ctx->has_pending_unlock = false;
-        ctx->has_pending_boot_blend = false;
-    } else if (ctx->has_pending_unlock) {
-        s->is_locked = false;
-        s->on_axis_hangover = 0;
-        ctx->has_pending_unlock = false;
-        ctx->has_pending_boot_blend = false;
-    } else if (ctx->has_pending_boot_blend && s->is_locked) {
-        int Kl = s->K_locked;
-        size_t tot_kl = (size_t)STFT_F * (size_t)Kl * (size_t)Kl;
-        for (size_t i = 0; i < tot_kl; i++) {
-            s->R_nn_locked[i].r = (real_t)(0.75 * s->R_nn_locked[i].r + 0.25 * ctx->boot_bg_wpd[i].r);
-            s->R_nn_locked[i].i = (real_t)(0.75 * s->R_nn_locked[i].i + 0.25 * ctx->boot_bg_wpd[i].i);
-        }
-        for (int f = 0; f < STFT_F; f++) {
-            for (int i = 0; i < M * M; i++) {
-                s->R_nn_locked_1[f][i] = c64_add(c64_scale(s->R_nn_locked_1[f][i], 0.75),
-                                                 c64_scale(ctx->boot_bg_1[f][i], 0.25));
-            }
-        }
-        ctx->has_pending_boot_blend = false;
-        apply_boot_blend = true;
     }
     if (ctx->has_pending_trig) {
         if (trig_out) *trig_out = ctx->pending_trig;
@@ -992,7 +1047,7 @@ static bool async_pipeline_process_hop(
         trig_fired = true;
     }
     pthread_mutex_unlock(&ctx->m10_mu);
-    if (apply_boot_blend) {
+    if (async_rt_apply_lock(ctx, s)) {
         spatial_update_locked_weights(s);
     }
 
@@ -1074,15 +1129,11 @@ static bool async_pipeline_process_hop(
 
     /* 5. Push (Y, Y_wpe, echo_pwr, target_raw, boot_req) to Thread 1 (non-blocking!) */
     pthread_mutex_lock(&ctx->q01_mu);
-    bool carry_force_lock = force_lock;
-    if (ctx->q01_count == ASYNC_RING_N) {
-        if (ctx->q01[ctx->q01_head].force_lock) carry_force_lock = true;
-        ctx->q01_head = (ctx->q01_head + 1) % ASYNC_RING_N;
-        ctx->q01_count--;
-        ctx->q01_drops++;
-    }
-    uint32_t cur_q01_drops = ctx->q01_drops;
-    AsyncHopPacket *hp = &ctx->q01[ctx->q01_tail];
+    bool dropped;
+    AsyncHopPacket *hp = &ctx->q01[async_ring_push(&ctx->q01_ix, &dropped)];
+    /* A dropped force-lock pulse rides on the newest packet. */
+    bool carry_force_lock = force_lock || (dropped && hp->force_lock);
+    uint32_t cur_q01_drops = ctx->q01_ix.drops;
     memcpy(hp->Y, Y_cur, sizeof(hp->Y));
     memcpy(hp->Y_wpe, Y_wpe_cur, sizeof(hp->Y_wpe));
     for (int f = 0; f < STFT_F; f++) hp->echo_pwr[f] = (float)echo_pwr_cur[f];
@@ -1098,8 +1149,6 @@ static bool async_pipeline_process_hop(
     hp->boot_req = boot_req;
     hp->sample_cursor = p->sample_cursor;
     hp->ref_peak_rms = p->ref_peak_rms;
-    ctx->q01_tail = (ctx->q01_tail + 1) % ASYNC_RING_N;
-    ctx->q01_count++;
     pthread_cond_signal(&ctx->q01_cond);
     pthread_mutex_unlock(&ctx->q01_mu);
 
@@ -1107,7 +1156,7 @@ static bool async_pipeline_process_hop(
         ctx->drop_log_hops = 0;
         uint32_t cur_q12_drops = 0;
         pthread_mutex_lock(&ctx->q12_mu);
-        cur_q12_drops = ctx->q12_drops;
+        cur_q12_drops = ctx->q12_ix.drops;
         pthread_mutex_unlock(&ctx->q12_mu);
         if (cur_q01_drops != ctx->last_logged_q01_drops || cur_q12_drops != ctx->last_logged_q12_drops) {
             ctx->last_logged_q01_drops = cur_q01_drops;

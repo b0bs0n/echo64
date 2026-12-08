@@ -8,13 +8,15 @@
 #ifndef ECHO_BEAMFORMER_C
 #define ECHO_BEAMFORMER_C
 
+#include <assert.h>
+
 #include "common.h"
 #include "fft.c"
 #include "geometry.c"
 #include "linalg.c"
 #include "wpe.c"
 
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(ECHO_USE_DOUBLE)
+#if FL_NEON_F32
 #include <arm_neon.h>
 #define BF_HAVE_NEON 1
 #if defined(__ARM_FP16_FORMAT_IEEE) || defined(__aarch64__) || defined(__ARM_VFPV4__)
@@ -27,6 +29,26 @@
 #define BF_HAVE_FP16 0
 #endif
 
+/* DOA steering grid D_grid only covers the SRP-PHAT and Capon bands at 16 kHz:
+ * Capon 400-4500 Hz -> bins 26..288, SRP-PHAT 500-4200 Hz -> bins 32..268 (15.625 Hz/bin). */
+#define BF_SR_HZ          16000
+#define BF_DOA_FMIN_HZ    400
+#define BF_DOA_FMAX_HZ    4500
+#define BF_SRP_FMIN_HZ    500
+#define BF_SRP_FMAX_HZ    4200
+#define D_GRID_BIN_LO     26
+#define D_GRID_BIN_HI     288
+#define D_GRID_BINS       (D_GRID_BIN_HI - D_GRID_BIN_LO + 1)
+_Static_assert((D_GRID_BIN_LO - 1) * BF_SR_HZ < BF_DOA_FMIN_HZ * STFT_N &&
+               D_GRID_BIN_LO * BF_SR_HZ >= BF_DOA_FMIN_HZ * STFT_N,
+               "D_GRID_BIN_LO must be the first Capon bin");
+_Static_assert(D_GRID_BIN_HI * BF_SR_HZ <= BF_DOA_FMAX_HZ * STFT_N &&
+               (D_GRID_BIN_HI + 1) * BF_SR_HZ > BF_DOA_FMAX_HZ * STFT_N,
+               "D_GRID_BIN_HI must be the last Capon bin");
+_Static_assert(BF_SRP_FMIN_HZ >= BF_DOA_FMIN_HZ && BF_SRP_FMAX_HZ <= BF_DOA_FMAX_HZ,
+               "SRP-PHAT band must lie inside the D_grid band");
+_Static_assert(D_GRID_BIN_HI < STFT_F, "D_grid band exceeds STFT bins");
+
 #if BF_HAVE_NEON
 static inline void bf_rank1_neon4(float *rf, float32x4x2_t yv, float32x4_t vyir, float32x4_t vyii, float32x4_t valpha) {
     float32x4x2_t rv = vld2q_f32(rf);
@@ -36,7 +58,9 @@ static inline void bf_rank1_neon4(float *rf, float32x4x2_t yv, float32x4_t vyir,
     rv.val[1] = vmlaq_f32(oi_, rv.val[1], valpha);
     vst2q_f32(rf, rv);
 }
+#endif
 
+#if BF_HAVE_FP16
 static inline c64 bf_dot12_neon(
     float32x4_t w0r, float32x4_t w0i, float32x4_t w1r, float32x4_t w1i, float32x4_t w2r, float32x4_t w2i,
     float32x4x2_t y0, float32x4x2_t y1, float32x4x2_t y2
@@ -62,10 +86,10 @@ static inline c64 bf_dot12_neon(
  * R[i*K + j] = R[i*K + j] * alpha + (step_scale * y[i]) * conj(y[j])  for 0 <= j <= i < K */
 static inline void bf_herm_rank1_lower(int K, c64 *R, const c64 *y, real_t alpha, real_t step_scale) {
 #if BF_HAVE_NEON
-    float32x4_t valpha = vdupq_n_f32(alpha);
-    const float *yf = &y[0].r;
     if (K == 12) {
         /* Zero-tail 4-wide NEON for K=12: pads each row j loop to 4/8/12 (<= K, upper-tri unused!) */
+        float32x4_t valpha = vdupq_n_f32(alpha);
+        const float *yf = &y[0].r;
         float32x4x2_t y0 = vld2q_f32(yf);
         float32x4x2_t y1 = vld2q_f32(yf + 8);
         float32x4x2_t y2 = vld2q_f32(yf + 16);
@@ -79,25 +103,7 @@ static inline void bf_herm_rank1_lower(int K, c64 *R, const c64 *y, real_t alpha
         }
         return;
     }
-    for (int i = 0; i < K; i++) {
-        c64 *row = R + i * K;
-        float yir = y[i].r * step_scale;
-        float yii = y[i].i * step_scale;
-        float32x4_t vyir = vdupq_n_f32(yir);
-        float32x4_t vyii = vdupq_n_f32(yii);
-        float *rf = &row[0].r;
-        int j = 0;
-        for (; j + 4 <= i + 1; j += 4) {
-            bf_rank1_neon4(rf + 2 * j, vld2q_f32(yf + 2 * j), vyir, vyii, valpha);
-        }
-        for (; j <= i; j++) {
-            real_t or_ = yir * y[j].r + yii * y[j].i;
-            real_t oi_ = yii * y[j].r - yir * y[j].i;
-            row[j].r = row[j].r * alpha + or_;
-            row[j].i = row[j].i * alpha + oi_;
-        }
-    }
-#else
+#endif
     for (int i = 0; i < K; i++) {
         c64 *row = R + i * K;
         real_t yir = y[i].r * step_scale, yii = y[i].i * step_scale;
@@ -108,7 +114,27 @@ static inline void bf_herm_rank1_lower(int K, c64 *R, const c64 *y, real_t alpha
             row[j].i = row[j].i * alpha + oi_;
         }
     }
-#endif
+}
+
+/* Beamformer output sum_k conj(w[k]) * y[k], accumulated in k order. */
+static inline c64 bf_cdot(const c64 *w, const c64 *y, int K) {
+    c64 z = c64_make(0.0, 0.0);
+    for (int k = 0; k < K; k++) z = c64_add(z, c64_mul_conj_a(w[k], y[k]));
+    return z;
+}
+
+/* Same with y scaled before each product (keeps the scan-RES term order). */
+static inline c64 bf_cdot_scaled(const c64 *w, const c64 *y, int K, double y_scale) {
+    c64 z = c64_make(0.0, 0.0);
+    for (int k = 0; k < K; k++) z = c64_add(z, c64_mul_conj_a(w[k], c64_scale(y[k], y_scale)));
+    return z;
+}
+
+/* 3-tap [0.2 0.6 0.2] frequency smoothing with unsmoothed edge bins. */
+static inline void bf_smooth3(const double g[STFT_F], double out[STFT_F]) {
+    out[0] = g[0];
+    out[STFT_F - 1] = g[STFT_F - 1];
+    for (int f = 1; f < STFT_F - 1; f++) out[f] = 0.2 * g[f - 1] + 0.6 * g[f] + 0.2 * g[f + 1];
 }
 
 #define Z_SCAN_STRIDE (STFT_F + 8)
@@ -121,23 +147,7 @@ static inline void bf_scan_beams_bin(
     c64 Z_scan[MAX_SCAN_BEAMS][Z_SCAN_STRIDE],
     int f
 ) {
-#if BF_HAVE_NEON
-    if (Ks == 12) {
-        const float *yf = &y[0].r;
-        float32x4x2_t y0 = vld2q_f32(yf), y1 = vld2q_f32(yf + 8), y2 = vld2q_f32(yf + 16);
-        for (int b = 0; b < B; b++) {
-            const float *wf = &W[b][0].r;
-            float32x4x2_t w0 = vld2q_f32(wf), w1 = vld2q_f32(wf + 8), w2 = vld2q_f32(wf + 16);
-            Z_scan[b][f] = bf_dot12_neon(w0.val[0], w0.val[1], w1.val[0], w1.val[1], w2.val[0], w2.val[1], y0, y1, y2);
-        }
-        return;
-    }
-#endif
-    for (int b = 0; b < B; b++) {
-        c64 z = c64_make(0.0, 0.0);
-        for (int k = 0; k < Ks; k++) z = c64_add(z, c64_mul_conj_a(W[b][k], y[k]));
-        Z_scan[b][f] = z;
-    }
+    for (int b = 0; b < B; b++) Z_scan[b][f] = bf_cdot(W[b], y, Ks);
 }
 
 #if BF_HAVE_FP16
@@ -177,6 +187,14 @@ static inline void bf_ola_mac(real_t *ola, const real_t *td, const real_t *win_f
 #else
     for (int i = 0; i < n; i++) ola[i] += td[i] * win_f[i];
 #endif
+}
+
+/* Overlap-add one synthesis frame, emit STFT_H samples to out[n * stride], and shift the buffer. */
+static inline void bf_ola_emit(real_t *ola, const real_t *td, const real_t *win_f, double *out, int stride) {
+    bf_ola_mac(ola, td, win_f, STFT_N);
+    for (int n = 0; n < STFT_H; n++) out[n * stride] = (double)ola[n];
+    memmove(ola, ola + STFT_H, (size_t)(STFT_N - STFT_H) * sizeof(real_t));
+    memset(ola + (STFT_N - STFT_H), 0, (size_t)STFT_H * sizeof(real_t));
 }
 
 typedef struct {
@@ -236,7 +254,7 @@ typedef struct {
     double scan_azimuths_deg[MAX_SCAN_BEAMS];
     double doa_grid_deg[DOA_GRID_N];
     c64 D_scan[STFT_F][MAX_SCAN_BEAMS][MAX_MICS];
-    c64 D_grid[STFT_F][DOA_GRID_N][MAX_MICS];
+    c64 D_grid[D_GRID_BINS][DOA_GRID_N][MAX_MICS]; /* bins D_GRID_BIN_LO..HI; use bf_d_grid() */
     c64 gamma_diff[STFT_F][MAX_MICS * MAX_MICS];
 
     double max_norm2[STFT_F];
@@ -244,6 +262,7 @@ typedef struct {
     double diag_reg[STFT_F];
 
     int srp_f0, srp_f1;
+    int doa_f0, doa_f1;             /* Capon bins with doa_fmin_hz <= freq <= doa_fmax_hz */
     int sb_f0, sb_f1;
     int hb_f0, hb_f1;
     double alias_fmax_hz;
@@ -334,6 +353,66 @@ typedef struct {
     bool bg_was_quiet;
 } SpatialFrontEnd;
 
+/* DOA steering vectors for bin f (spatial_init keeps every SRP/Capon bin inside D_grid). */
+static inline const c64 *bf_d_grid(const SpatialFrontEnd *s, int f, int g) {
+    return s->D_grid[f - D_GRID_BIN_LO][g];
+}
+
+/* BG ring slot for a (possibly negative) frame position. */
+static inline int bf_ring_idx(const SpatialFrontEnd *s, int pos) {
+    int idx = pos % s->ring_len;
+    return idx < 0 ? idx + s->ring_len : idx;
+}
+
+/* Speech-band mean per-mic power of a lag-0 covariance (+1e-18). */
+static double bf_sb_trace(const SpatialFrontEnd *s, const c64 R[STFT_F][MAX_MICS * MAX_MICS]) {
+    int M = s->M;
+    double tr = 0.0;
+    for (int f = s->sb_f0; f < s->sb_f1; f++) {
+        double t = 0.0;
+        for (int m = 0; m < M; m++) t += R[f][m * M + m].r;
+        tr += t / (double)M;
+    }
+    return tr / (double)(s->sb_f1 - s->sb_f0) + 1e-18;
+}
+
+/* Slide an STFT analysis buffer by one hop of interleaved M-channel input. */
+static inline void bf_push_hop(double buf[STFT_N][MAX_MICS], const double *hop, int M) {
+    memmove(&buf[0][0], &buf[STFT_H][0], (size_t)((STFT_N - STFT_H) * MAX_MICS) * sizeof(double));
+    for (int n = 0; n < STFT_H; n++) {
+        for (int m = 0; m < M; m++) buf[STFT_N - STFT_H + n][m] = hop[n * M + m];
+    }
+}
+
+/* sqrt-Hann windowed rfft of channel m of an analysis buffer. */
+static inline void bf_stft_mic(const SpatialFrontEnd *s, const double buf[STFT_N][MAX_MICS], int m, c64 *out) {
+    real_t win_in[STFT_N];
+    for (int n = 0; n < STFT_N; n++) win_in[n] = (real_t)(buf[n][m] * s->win[n]);
+    rfft_forward(&s->fft, win_in, out);
+}
+
+/* SRP-PHAT covariance EMA over [srp_f0, srp_f1). */
+static inline void bf_srp_cov_update(const SpatialFrontEnd *s, c64 cov[STFT_F][MAX_MICS * MAX_MICS],
+                                     const c64 Y[STFT_F][MAX_MICS]) {
+    int M = s->M;
+    double srp_a = s->srp_ema, srp_oma = 1.0 - srp_a;
+    for (int f = s->srp_f0; f < s->srp_f1; f++) {
+        for (int i = 0; i < M; i++) {
+            for (int j = 0; j < M; j++) {
+                c64 o = c64_mul_conj_b(Y[f][i], Y[f][j]);
+                cov[f][i * M + j] = c64_add(c64_scale(cov[f][i * M + j], srp_a), c64_scale(o, srp_oma));
+            }
+        }
+    }
+}
+
+/* Clear the RT analysis/synthesis buffers (after a capture gap) without touching covariances. */
+static void spatial_reset_stream_io(SpatialFrontEnd *s) {
+    memset(s->in_buf, 0, sizeof(s->in_buf));
+    memset(s->echo_in_buf, 0, sizeof(s->echo_in_buf));
+    memset(s->out_ola, 0, sizeof(s->out_ola));
+}
+
 static BeamformerConfig beamformer_default_config(void) {
     BeamformerConfig c;
     memset(&c, 0, sizeof(c));
@@ -351,8 +430,8 @@ static BeamformerConfig beamformer_default_config(void) {
     c.bg_smooth = 0.990;
     c.ww_window_s = 0.72;
     c.ww_end_margin_s = 0.08;
-    c.doa_fmin_hz = 400.0;
-    c.doa_fmax_hz = 4500.0;
+    c.doa_fmin_hz = BF_DOA_FMIN_HZ;
+    c.doa_fmax_hz = BF_DOA_FMAX_HZ;
     c.wng_min_db_low = -8.0;
     c.wng_min_db_scan = -12.0;
     c.wng_min_db_mid = -14.0;
@@ -640,9 +719,7 @@ static void spatial_stack_from_ring(
 ) {
     int M = s->M;
     for (int t = 0; t < n_lags; t++) {
-        int idx = (base_ptr - lags[t]) % s->ring_len;
-        if (idx < 0) idx += s->ring_len;
-        const c64 *src = ring[idx][f];
+        const c64 *src = ring[bf_ring_idx(s, base_ptr - lags[t])][f];
         for (int m = 0; m < M; m++) out[t * M + m] = src[m];
     }
 }
@@ -736,39 +813,51 @@ static double spatial_trace_brb(int M, const c64 *R, const c64 *B_blk) {
     return tr;
 }
 
-static void spatial_update_locked_weights(SpatialFrontEnd *s) {
+/* Solve locked WPD weights for every bin, set rho(f) = (w^H R_nn w) / tr(B^H R_nn_1 B) and
+ * (if pf_stat) the w^H R_nn w floor, and return median ||w||^2 over 400-3500 Hz. */
+static double spatial_locked_solve(
+    const SpatialFrontEnd *s,
+    const c64 *R_nn,
+    const c64 R_nn_1[STFT_F][MAX_MICS * MAX_MICS],
+    const c64 a_target[STFT_F][MAX_MICS],
+    const c64 B_blk[STFT_F][MAX_MICS * MAX_MICS],
+    c64 w_out[STFT_F][MAX_WPD_DIM],
+    double rho_out[STFT_F],
+    double *pf_stat
+) {
     int M = s->M, Kl = s->K_locked;
     size_t kl2 = (size_t)Kl * (size_t)Kl;
     double norms[STFT_F];
     int n_sb = 0;
     for (int f = 0; f < STFT_F; f++) {
-        const c64 *Rnn_f = s->R_nn_locked + (size_t)f * kl2;
-        solve_wng_wpd_bin(Kl, M, 1, Rnn_f, s->a_target[f], s->max_norm2[f],
-                          s->diag_reg[f], s->gamma_diff[f], s->cfg.diffuse_reg, s->w_locked[f]);
-
-        /* rho(f) = (w^H R_nn_locked w) / tr(B^H R_nn_locked_1 B) */
-        double wRw = quad_herm_lower(Kl, Rnn_f, s->w_locked[f]);
-        double tr_BRB = spatial_trace_brb(M, s->R_nn_locked_1[f], s->B_blk[f]);
-        s->rho_blk[f] = clamp_d(wRw / (tr_BRB + 1e-15), 0.02, 2.5);
-
+        const c64 *Rnn_f = R_nn + (size_t)f * kl2;
+        solve_wng_wpd_bin(Kl, M, 1, Rnn_f, a_target[f], s->max_norm2[f],
+                          s->diag_reg[f], s->gamma_diff[f], s->cfg.diffuse_reg, w_out[f]);
+        double wRw = quad_herm_lower(Kl, Rnn_f, w_out[f]);
+        double tr_BRB = spatial_trace_brb(M, R_nn_1[f], B_blk[f]);
+        rho_out[f] = clamp_d(wRw / (tr_BRB + 1e-15), 0.02, 2.5);
+        if (pf_stat) pf_stat[f] = wRw > 1e-12 ? wRw : 1e-12;
         if (s->freqs[f] >= 400.0 && s->freqs[f] <= 3500.0) {
             double n2 = 0.0;
-            for (int k = 0; k < Kl; k++) n2 += c64_abs2(s->w_locked[f][k]);
+            for (int k = 0; k < Kl; k++) n2 += c64_abs2(w_out[f][k]);
             norms[n_sb++] = n2;
         }
     }
-    s->w_norm2_med = median_d(norms, n_sb);
+    return median_d(norms, n_sb);
+}
+
+static void spatial_update_locked_weights(SpatialFrontEnd *s) {
+    s->w_norm2_med = spatial_locked_solve(s, s->R_nn_locked, s->R_nn_locked_1, s->a_target, s->B_blk,
+                                          s->w_locked, s->rho_blk, NULL);
 }
 
 static void spatial_reset(SpatialFrontEnd *s) {
     int M = s->M, Ks = s->K_scan, Kl = s->K_locked;
     size_t ks2 = (size_t)Ks * (size_t)Ks;
     size_t kl2 = (size_t)Kl * (size_t)Kl;
-    memset(s->in_buf, 0, sizeof(s->in_buf));
-    memset(s->echo_in_buf, 0, sizeof(s->echo_in_buf));
+    spatial_reset_stream_io(s);
     s->echo_active_hops = 0;
     memset(s->scan_ola, 0, sizeof(s->scan_ola));
-    memset(s->out_ola, 0, sizeof(s->out_ola));
     memset(s->Y_ring, 0, sizeof(s->Y_ring));
     memset(s->Z_wpe_ring, 0, sizeof(s->Z_wpe_ring));
     memset(s->echo_pwr_ring, 0, sizeof(s->echo_pwr_ring));
@@ -885,14 +974,15 @@ static void spatial_init(SpatialFrontEnd *s, const ArrayGeometry *geom, Beamform
         if (r2 < best_r2) { best_r2 = r2; s->omni_ref_mic = m; }
     }
     if (s->cfg.doa_fmax_hz > s->alias_fmax_hz) s->cfg.doa_fmax_hz = s->alias_fmax_hz;
-    double srp_fmax_hz = (4200.0 < s->alias_fmax_hz) ? 4200.0 : s->alias_fmax_hz;
+    double srp_fmax_hz = ((double)BF_SRP_FMAX_HZ < s->alias_fmax_hz) ? (double)BF_SRP_FMAX_HZ : s->alias_fmax_hz;
 
-    s->srp_f0 = s->sb_f0 = s->hb_f0 = STFT_F;
-    s->srp_f1 = s->sb_f1 = s->hb_f1 = 0;
+    s->srp_f0 = s->doa_f0 = s->sb_f0 = s->hb_f0 = STFT_F;
+    s->srp_f1 = s->doa_f1 = s->sb_f1 = s->hb_f1 = 0;
     for (int f = 0; f < STFT_F; f++) {
         double hz = (double)f * (double)geom->sample_rate / (double)STFT_N;
         s->freqs[f] = hz;
-        if (hz >= 500.0 && hz <= srp_fmax_hz) { if (f < s->srp_f0) s->srp_f0 = f; s->srp_f1 = f + 1; }
+        if (hz >= BF_SRP_FMIN_HZ && hz <= srp_fmax_hz) { if (f < s->srp_f0) s->srp_f0 = f; s->srp_f1 = f + 1; }
+        if (hz >= s->cfg.doa_fmin_hz && hz <= s->cfg.doa_fmax_hz) { if (f < s->doa_f0) s->doa_f0 = f; s->doa_f1 = f + 1; }
         if (hz >= 300.0 && hz <= 3500.0) { if (f < s->sb_f0) s->sb_f0 = f; s->sb_f1 = f + 1; }
         if (hz >= 1200.0 && hz <= 4000.0) { if (f < s->hb_f0) s->hb_f0 = f; s->hb_f1 = f + 1; }
 
@@ -907,6 +997,14 @@ static void spatial_init(SpatialFrontEnd *s, const ArrayGeometry *geom, Beamform
         s->max_norm2_scan[f] = pow(10.0, -wng_s / 10.0);
         s->diag_reg[f] = (1.0 - ramp) * cfg.diag_reg_low + ramp * cfg.diag_reg_mid;
     }
+    /* SRP-PHAT and Capon read D_grid only inside [D_GRID_BIN_LO, D_GRID_BIN_HI]; a different
+     * rate or band trips the assert, and release builds clamp rather than read past it. */
+    assert(s->srp_f0 >= D_GRID_BIN_LO && s->srp_f1 <= D_GRID_BIN_HI + 1);
+    assert(s->doa_f0 >= D_GRID_BIN_LO && s->doa_f1 <= D_GRID_BIN_HI + 1);
+    if (s->srp_f0 < D_GRID_BIN_LO) s->srp_f0 = D_GRID_BIN_LO;
+    if (s->srp_f1 > D_GRID_BIN_HI + 1) s->srp_f1 = D_GRID_BIN_HI + 1;
+    if (s->doa_f0 < D_GRID_BIN_LO) s->doa_f0 = D_GRID_BIN_LO;
+    if (s->doa_f1 > D_GRID_BIN_HI + 1) s->doa_f1 = D_GRID_BIN_HI + 1;
 
     c64 tmp_sv[STFT_F * MAX_MICS];
     for (int b = 0; b < cfg.num_scan_beams; b++) {
@@ -919,8 +1017,8 @@ static void spatial_init(SpatialFrontEnd *s, const ArrayGeometry *geom, Beamform
     for (int g = 0; g < DOA_GRID_N; g++) {
         s->doa_grid_deg[g] = 5.0 * (double)g;
         geometry_steering_vec(&s->geom, s->freqs, STFT_F, s->doa_grid_deg[g], 1.0, tmp_sv);
-        for (int f = 0; f < STFT_F; f++) {
-            for (int m = 0; m < s->M; m++) s->D_grid[f][g][m] = tmp_sv[f * s->M + m];
+        for (int f = D_GRID_BIN_LO; f <= D_GRID_BIN_HI; f++) {
+            for (int m = 0; m < s->M; m++) s->D_grid[f - D_GRID_BIN_LO][g][m] = tmp_sv[f * s->M + m];
         }
     }
     c64 tmp_gd[STFT_F * MAX_MICS * MAX_MICS];
@@ -986,11 +1084,7 @@ static DOAEstimate spatial_lock_from_wakeword(
     if (n_use > STFT_RING_LEN) n_use = STFT_RING_LEN;
 
     int idxs[STFT_RING_LEN];
-    for (int k = 0; k < n_use; k++) {
-        int idx = (s->ring_ptr - 1 - end_offset - k) % s->ring_len;
-        if (idx < 0) idx += s->ring_len;
-        idxs[k] = idx;
-    }
+    for (int k = 0; k < n_use; k++) idxs[k] = bf_ring_idx(s, s->ring_ptr - 1 - end_offset - k);
 
     /* Frame SNR weights using winning WPD scan beam */
     double bg_win_pwr[STFT_F];
@@ -1007,11 +1101,7 @@ static DOAEstimate spatial_lock_from_wakeword(
         for (int f = s->sb_f0; f < s->sb_f1; f++) {
             c64 y_st[MAX_WPD_DIM];
             spatial_stack_from_ring(s, s->Y_ring, idxs[ti], s->cfg.scan_lags, s->cfg.n_scan_lags, f, y_st);
-            c64 z = c64_make(0.0, 0.0);
-            for (int k = 0; k < Ks; k++) {
-                z = c64_add(z, c64_mul_conj_a(s->W_scan[f][winning_beam_idx][k], y_st[k]));
-            }
-            snr_sum += c64_abs2(z) / bg_win_pwr[f];
+            snr_sum += c64_abs2(bf_cdot(s->W_scan[f][winning_beam_idx], y_st, Ks)) / bg_win_pwr[f];
         }
         double fsnr = snr_sum / (double)(s->sb_f1 - s->sb_f0);
         double wv = fsnr > 0.8 ? (fsnr - 0.8) : 0.0;
@@ -1126,7 +1216,7 @@ static DOAEstimate spatial_lock_from_wakeword(
             for (int i = 0; i < M; i++) d_cw[f][i] = c64_scale(d_cw[f][i], sc);
         }
 
-        if (s->freqs[f] >= s->cfg.doa_fmin_hz && s->freqs[f] <= s->cfg.doa_fmax_hz && xi > 0.25) {
+        if (f >= s->doa_f0 && f < s->doa_f1 && xi > 0.25) {
             double wf = log1p(xi);
             c64 Phi_reg[MAX_MICS * MAX_MICS], Phi_inv[MAX_MICS * MAX_MICS];
             for (int i = 0; i < M; i++) {
@@ -1138,11 +1228,12 @@ static DOAEstimate spatial_lock_from_wakeword(
             }
             if (invert_hpd(M, Phi_reg, M, Phi_inv, M) == 0) {
                 for (int g = 0; g < DOA_GRID_N; g++) {
+                    const c64 *dg = bf_d_grid(s, f, g);
                     c64 dw[MAX_MICS];
                     double dn2 = 0.0;
                     for (int i = 0; i < M; i++) {
                         c64 acc = c64_make(0.0, 0.0);
-                        for (int k = 0; k <= i; k++) acc = c64_add(acc, c64_mul(Li[i * M + k], s->D_grid[f][g][k]));
+                        for (int k = 0; k <= i; k++) acc = c64_add(acc, c64_mul(Li[i * M + k], dg[k]));
                         dw[i] = acc;
                         dn2 += c64_abs2(acc);
                     }
@@ -1285,16 +1376,11 @@ static DOAEstimate spatial_lock_from_external_trigger(SpatialFrontEnd *s) {
         }
         double total_snr = 0.0;
         for (int k = 0; k < n_use; k += 2) {
-            int idx = (s->ring_ptr - 1 - k) % s->ring_len;
-            if (idx < 0) idx += s->ring_len;
+            int idx = bf_ring_idx(s, s->ring_ptr - 1 - k);
             for (int f = s->sb_f0; f < s->sb_f1; f += 2) {
                 c64 y_st[MAX_WPD_DIM];
                 spatial_stack_from_ring(s, s->Y_ring, idx, s->cfg.scan_lags, s->cfg.n_scan_lags, f, y_st);
-                c64 z = c64_make(0.0, 0.0);
-                for (int kk = 0; kk < Ks; kk++) {
-                    z = c64_add(z, c64_mul_conj_a(s->W_scan[f][b][kk], y_st[kk]));
-                }
-                total_snr += c64_abs2(z) / bg_p[f];
+                total_snr += c64_abs2(bf_cdot(s->W_scan[f][b], y_st, Ks)) / bg_p[f];
             }
         }
         if (total_snr > best_snr) {
@@ -1336,7 +1422,7 @@ static bool spatial_eval_srp_grid(
         }
         for (int g = 0; g < DOA_GRID_N; g++) {
             double val = 0.0;
-            const c64 *dg = s->D_grid[f][g];
+            const c64 *dg = bf_d_grid(s, f, g);
             for (int i = 0; i < M; i++) {
                 c64 cd = c64_make(0.0, 0.0);
                 for (int j = 0; j < M; j++) cd = c64_add(cd, c64_mul(Cph[i * M + j], dg[j]));
@@ -1429,11 +1515,7 @@ static void spatial_apply_locked_res(
         }
     }
 
-    G_sm[0] = G_r[0];
-    G_sm[STFT_F - 1] = G_r[STFT_F - 1];
-    for (int f = 1; f < STFT_F - 1; f++) {
-        G_sm[f] = 0.2 * G_r[f - 1] + 0.6 * G_r[f] + 0.2 * G_r[f + 1];
-    }
+    bf_smooth3(G_r, G_sm);
     for (int f = 0; f < STFT_F; f++) {
         double a_t = (G_sm[f] > s->pf_gain_sm[f]) ? 0.25 : 0.72;
         s->pf_gain_sm[f] = a_t * s->pf_gain_sm[f] + (1.0 - a_t) * G_sm[f];
@@ -1460,40 +1542,28 @@ typedef struct {
     double w_norm2_med;
 } SpatialLockPayload;
 
+/* Snapshot Thread 1's locked-lag WPD and lag-0 background covariances into a payload. */
+static void spatial_copy_locked_cov(const SpatialFrontEnd *s, SpatialLockPayload *out) {
+    int M = s->M, Kl = s->K_locked;
+    memcpy(out->R_nn_locked, s->R_bg_wpd_locked, (size_t)STFT_F * (size_t)Kl * (size_t)Kl * sizeof(c64));
+    for (int f = 0; f < STFT_F; f++) {
+        memcpy(out->R_nn_locked_1[f], s->R_bg_wpe_1[f], (size_t)(M * M) * sizeof(c64));
+    }
+}
+
 /* Precompute full locked-beam WPD weights on Thread 1 so Thread 0 applies lock in <0.05 ms! */
 static void spatial_prepare_lock_payload(
     const SpatialFrontEnd *s,
     const DOAEstimate *est,
     SpatialLockPayload *out
 ) {
-    int M = s->M, Kl = s->K_locked;
-    size_t kl2 = (size_t)Kl * (size_t)Kl;
+    int M = s->M;
     out->doa = *est;
     memcpy(out->a_target, est->rtf, sizeof(out->a_target));
-    memcpy(out->R_nn_locked, s->R_bg_wpd_locked, (size_t)STFT_F * kl2 * sizeof(c64));
-
-    double norms[STFT_F];
-    int n_sb = 0;
-    for (int f = 0; f < STFT_F; f++) {
-        compute_blocking_matrix_bin(M, out->a_target[f], out->B_blk[f]);
-        memcpy(out->R_nn_locked_1[f], s->R_bg_wpe_1[f], (size_t)(M * M) * sizeof(c64));
-
-        const c64 *Rnn_f = out->R_nn_locked + (size_t)f * kl2;
-        solve_wng_wpd_bin(Kl, M, 1, Rnn_f, out->a_target[f], s->max_norm2[f],
-                          s->diag_reg[f], s->gamma_diff[f], s->cfg.diffuse_reg, out->w_locked[f]);
-
-        double wRw = quad_herm_lower(Kl, Rnn_f, out->w_locked[f]);
-        double tr_BRB = spatial_trace_brb(M, out->R_nn_locked_1[f], out->B_blk[f]);
-        out->rho_blk[f] = clamp_d(wRw / (tr_BRB + 1e-15), 0.02, 2.5);
-        out->pf_stat_psd[f] = wRw > 1e-12 ? wRw : 1e-12;
-
-        if (s->freqs[f] >= 400.0 && s->freqs[f] <= 3500.0) {
-            double n2 = 0.0;
-            for (int k = 0; k < Kl; k++) n2 += c64_abs2(out->w_locked[f][k]);
-            norms[n_sb++] = n2;
-        }
-    }
-    out->w_norm2_med = median_d(norms, n_sb);
+    spatial_copy_locked_cov(s, out);
+    for (int f = 0; f < STFT_F; f++) compute_blocking_matrix_bin(M, out->a_target[f], out->B_blk[f]);
+    out->w_norm2_med = spatial_locked_solve(s, out->R_nn_locked, out->R_nn_locked_1, out->a_target, out->B_blk,
+                                            out->w_locked, out->rho_blk, out->pf_stat_psd);
 }
 
 /* Fast memcpy-only lock commit on Thread 0 (zero Cholesky solves!).
@@ -1515,6 +1585,23 @@ static void spatial_apply_lock_payload(SpatialFrontEnd *s, const SpatialLockPayl
     memcpy(s->w_locked, pl->w_locked, sizeof(s->w_locked));
     memcpy(s->rho_blk, pl->rho_blk, sizeof(s->rho_blk));
     s->w_norm2_med = pl->w_norm2_med;
+}
+
+/* Thread 0: blend 25% of a spatial_copy_locked_cov() snapshot into the locked noise
+ * covariances (regime-shift recovery); the caller then re-solves the locked weights. */
+static void spatial_blend_locked_cov(SpatialFrontEnd *s, const SpatialLockPayload *pl) {
+    int M = s->M, Kl = s->K_locked;
+    size_t tot_kl = (size_t)STFT_F * (size_t)Kl * (size_t)Kl;
+    for (size_t i = 0; i < tot_kl; i++) {
+        s->R_nn_locked[i].r = (real_t)(0.75 * s->R_nn_locked[i].r + 0.25 * pl->R_nn_locked[i].r);
+        s->R_nn_locked[i].i = (real_t)(0.75 * s->R_nn_locked[i].i + 0.25 * pl->R_nn_locked[i].i);
+    }
+    for (int f = 0; f < STFT_F; f++) {
+        for (int i = 0; i < M * M; i++) {
+            s->R_nn_locked_1[f][i] = c64_add(c64_scale(s->R_nn_locked_1[f][i], 0.75),
+                                             c64_scale(pl->R_nn_locked_1[f][i], 0.25));
+        }
+    }
 }
 
 static void spatial_stack_from_rt_ring(
@@ -1556,16 +1643,10 @@ static void spatial_rt_step(
     *boot_req_out = 0;
 
     /* Shift STFT input windows & compute rfft */
-    memmove(&s->in_buf[0][0], &s->in_buf[STFT_H][0], (size_t)((STFT_N - STFT_H) * MAX_MICS) * sizeof(double));
-    for (int n = 0; n < STFT_H; n++) {
-        for (int m = 0; m < M; m++) s->in_buf[STFT_N - STFT_H + n][m] = mics_hop[n * M + m];
-    }
-
-    real_t win_in[STFT_N];
+    bf_push_hop(s->in_buf, mics_hop, M);
     c64 fft_tmp[STFT_F];
     for (int m = 0; m < M; m++) {
-        for (int n = 0; n < STFT_N; n++) win_in[n] = (real_t)(s->in_buf[n][m] * s->win[n]);
-        rfft_forward(&s->fft, win_in, fft_tmp);
+        bf_stft_mic(s, s->in_buf, m, fft_tmp);
         for (int f = 0; f < STFT_F; f++) Y_out[f][m] = fft_tmp[f];
     }
 
@@ -1578,13 +1659,9 @@ static void spatial_rt_step(
         }
         if (e_peak > 0.0) s->echo_active_hops = STFT_N / STFT_H;
         if (s->echo_active_hops > 0) {
-            memmove(&s->echo_in_buf[0][0], &s->echo_in_buf[STFT_H][0], (size_t)((STFT_N - STFT_H) * MAX_MICS) * sizeof(double));
-            for (int n = 0; n < STFT_H; n++) {
-                for (int m = 0; m < M; m++) s->echo_in_buf[STFT_N - STFT_H + n][m] = echo_hop[n * M + m];
-            }
+            bf_push_hop(s->echo_in_buf, echo_hop, M);
             for (int m = 0; m < M; m++) {
-                for (int n = 0; n < STFT_N; n++) win_in[n] = (real_t)(s->echo_in_buf[n][m] * s->win[n]);
-                rfft_forward(&s->fft, win_in, fft_tmp);
+                bf_stft_mic(s, s->echo_in_buf, m, fft_tmp);
                 for (int f = 0; f < STFT_F; f++) echo_pwr_out[f] += (double)c64_abs2(fft_tmp[f]);
             }
             for (int f = 0; f < STFT_F; f++) echo_pwr_out[f] /= (double)M;
@@ -1615,15 +1692,7 @@ static void spatial_rt_step(
 
     c64 S_hat[STFT_F];
     if (s->is_locked && !skip_wpe) {
-        double srp_a = s->srp_ema, srp_oma = 1.0 - srp_a;
-        for (int f = s->srp_f0; f < s->srp_f1; f++) {
-            for (int i = 0; i < M; i++) {
-                for (int j = 0; j < M; j++) {
-                    c64 o = c64_mul_conj_b(Y_out[f][i], Y_out[f][j]);
-                    s->srp_cov[f][i * M + j] = c64_add(c64_scale(s->srp_cov[f][i * M + j], srp_a), c64_scale(o, srp_oma));
-                }
-            }
-        }
+        bf_srp_cov_update(s, s->srp_cov, Y_out);
 
         if (s->rt_frame_count % s->srp_cadence == 0) {
             int best_g = 0;
@@ -1656,8 +1725,7 @@ static void spatial_rt_step(
 
         for (int f = 0; f < STFT_F; f++) {
             spatial_stack_from_rt_ring(s, cur_rt, s->cfg.locked_lags, s->cfg.n_locked_lags, f, Y_cur_lock[f]);
-            c64 z = c64_make(0.0, 0.0);
-            for (int k = 0; k < Kl; k++) z = c64_add(z, c64_mul_conj_a(s->w_locked[f][k], Y_cur_lock[f][k]));
+            c64 z = bf_cdot(s->w_locked[f], Y_cur_lock[f], Kl);
             Z_bf[f] = z;
             bf_pwr[f] = c64_abs2(z);
 
@@ -1697,14 +1765,7 @@ static void spatial_rt_step(
         /* Regime-Shift Bootstrap check (signals caller if rare BG covariance copy needed) */
         if (s->cfg.track_rnn_when_locked && !freeze_bg && bg_updates_snap > s->min_bg_init) {
             if (s->rt_frame_count % s->locked_w_cadence == 0) {
-                double tr_nn_sb = 0.0;
-                for (int f = s->sb_f0; f < s->sb_f1; f++) {
-                    double tn = 0.0;
-                    for (int m = 0; m < M; m++) tn += s->R_nn_locked_1[f][m * M + m].r;
-                    tr_nn_sb += tn / (double)M;
-                }
-                tr_nn_sb = tr_nn_sb / (double)(s->sb_f1 - s->sb_f0) + 1e-18;
-                double ratio = tr_bg_sb_snap / tr_nn_sb;
+                double ratio = tr_bg_sb_snap / bf_sb_trace(s, (const c64 (*)[MAX_MICS * MAX_MICS])s->R_nn_locked_1);
                 bool needs_boot = (ratio > 2.2 && (is_unnulled || echo_now_active)) || (ratio > 3.5 && sustained_off_axis);
                 if (needs_boot && s->on_axis_hangover == 0) {
                     *boot_req_out = 1;
@@ -1790,19 +1851,12 @@ static void spatial_rt_step(
         bool res_on = s->cfg.use_locked_res && echo_resid_updates_snap > 5 && max_ec_now > 1e-8;
         spatial_apply_locked_res(s, Z_bf, bf_pwr, phi_res_echo, p_tar, res_on, S_hat);
     } else {
-        for (int f = 0; f < STFT_F; f++) {
-            c64 z = c64_make(0.0, 0.0);
-            for (int m = 0; m < M; m++) z = c64_add(z, c64_mul_conj_a(w_omni_snap[f][m], Y_wpe_out[f][m]));
-            S_hat[f] = z;
-        }
+        for (int f = 0; f < STFT_F; f++) S_hat[f] = bf_cdot(w_omni_snap[f], Y_wpe_out[f], M);
     }
 
     real_t ifft_tmp[STFT_N];
     rfft_inverse(&s->fft, S_hat, ifft_tmp);
-    bf_ola_mac(s->out_ola, ifft_tmp, s->win_f, STFT_N);
-    for (int n = 0; n < STFT_H; n++) target_audio[n] = (double)s->out_ola[n];
-    memmove(s->out_ola, s->out_ola + STFT_H, (STFT_N - STFT_H) * sizeof(real_t));
-    memset(s->out_ola + (STFT_N - STFT_H), 0, STFT_H * sizeof(real_t));
+    bf_ola_emit(s->out_ola, ifft_tmp, s->win_f, target_audio, 1);
 }
 
 /* Thread 1 (Background Covariance + 8-Beam Scanner):
@@ -1838,8 +1892,7 @@ static void spatial_bg_step(
 
     /* 1. Delayed Huber-robust background covariance update */
     if (!freeze_bg && s->frame_count > (s->delay_frames + s->max_lag)) {
-        int old_ptr = (cur_ptr - s->delay_frames) % s->ring_len;
-        if (old_ptr < 0) old_ptr += s->ring_len;
+        int old_ptr = bf_ring_idx(s, cur_ptr - s->delay_frames);
 
         s->bg_updates++;
         double p_cur_bb = 0.0, p_bg_bb = 0.0, echo_old_bb = 0.0;
@@ -1928,10 +1981,7 @@ static void spatial_bg_step(
                 if (echo_old_active) {
                     double e_old_f = s->echo_pwr_ring[old_ptr][f] + 1e-12;
                     for (int b = 0; b < B; b++) {
-                        c64 z = c64_make(0.0, 0.0);
-                        for (int k = 0; k < Ks; k++) {
-                            z = c64_add(z, c64_mul_conj_a(s->W_scan[f][b][k], c64_scale(y_sc[k], amp_scale)));
-                        }
+                        c64 z = bf_cdot_scaled(s->W_scan[f][b], y_sc, Ks, amp_scale);
                         double ic = clamp_d(c64_abs2(z) / e_old_f, 0.0, 0.5);
                         s->scan_res_gain[f][b] = a_sc * s->scan_res_gain[f][b] + (1.0 - a_sc) * ic;
                     }
@@ -1948,13 +1998,7 @@ static void spatial_bg_step(
     }
 
     /* Publish speech-band background trace for Thread 0's regime-shift bootstrap check */
-    double tr_bg_sb = 0.0;
-    for (int f = s->sb_f0; f < s->sb_f1; f++) {
-        double tb = 0.0;
-        for (int m = 0; m < M; m++) tb += s->R_bg_wpe_1[f][m * M + m].r;
-        tr_bg_sb += tb / (double)M;
-    }
-    *tr_bg_sb_out = tr_bg_sb / (double)(s->sb_f1 - s->sb_f0) + 1e-18;
+    *tr_bg_sb_out = bf_sb_trace(s, (const c64 (*)[MAX_MICS * MAX_MICS])s->R_bg_wpe_1);
 
     /* Quiet-room idle gate: skip 8-beam WPD apply, 8x iFFT, and SRP-PHAT while room is silent */
     if (quiet_idle) {
@@ -1976,9 +2020,7 @@ static void spatial_bg_step(
     int sc_idx[MAX_WPD_TAPS];
     int n_sl = s->cfg.n_scan_lags;
     for (int t = 0; t < n_sl; t++) {
-        int idx = (cur_ptr - s->cfg.scan_lags[t]) % s->ring_len;
-        if (idx < 0) idx += s->ring_len;
-        sc_idx[t] = idx;
+        sc_idx[t] = bf_ring_idx(s, cur_ptr - s->cfg.scan_lags[t]);
     }
     for (int f = 0; f < STFT_F; f++) {
         s->scan_echo_ema[f] = s->scan_echo_alpha * s->scan_echo_ema[f] + (1.0 - s->scan_echo_alpha) * echo_pwr[f];
@@ -2010,51 +2052,28 @@ static void spatial_bg_step(
                 double g = (zp > phi_r) ? ((zp - phi_r) / zp) : 0.0;
                 G_res[f] = clamp_d(g, fl, 1.0);
             }
-            G_sm[0] = G_res[0];
-            G_sm[STFT_F - 1] = G_res[STFT_F - 1];
-            for (int f = 1; f < STFT_F - 1; f++) {
-                G_sm[f] = 0.2 * G_res[f - 1] + 0.6 * G_res[f] + 0.2 * G_res[f + 1];
-            }
+            bf_smooth3(G_res, G_sm);
             for (int f = 0; f < STFT_F; f++) Z_scan[b][f] = c64_scale(Z_scan[b][f], G_sm[f]);
         }
     }
-    real_t ifft_tmp[STFT_N];
     {
         int b = 0;
         for (; b + 4 <= B; b += 4) {
             real_t t0[STFT_N], t1[STFT_N], t2[STFT_N], t3[STFT_N];
             rfft_inverse_x4(&s->fft_bg, Z_scan[b], Z_scan[b + 1], Z_scan[b + 2], Z_scan[b + 3], t0, t1, t2, t3);
             real_t *ts[4] = { t0, t1, t2, t3 };
-            for (int u = 0; u < 4; u++) {
-                int bi = b + u;
-                bf_ola_mac(s->scan_ola[bi], ts[u], s->win_f, STFT_N);
-                for (int n = 0; n < STFT_H; n++) scan_audio[n * B + bi] = (double)s->scan_ola[bi][n];
-                memmove(s->scan_ola[bi], s->scan_ola[bi] + STFT_H, (size_t)(STFT_N - STFT_H) * sizeof(real_t));
-                memset(s->scan_ola[bi] + (STFT_N - STFT_H), 0, (size_t)STFT_H * sizeof(real_t));
-            }
+            for (int u = 0; u < 4; u++) bf_ola_emit(s->scan_ola[b + u], ts[u], s->win_f, scan_audio + b + u, B);
         }
         for (; b < B; b++) {
+            real_t ifft_tmp[STFT_N];
             rfft_inverse(&s->fft_bg, Z_scan[b], ifft_tmp);
-            bf_ola_mac(s->scan_ola[b], ifft_tmp, s->win_f, STFT_N);
-            for (int n = 0; n < STFT_H; n++) scan_audio[n * B + b] = (double)s->scan_ola[b][n];
-            memmove(s->scan_ola[b], s->scan_ola[b] + STFT_H, (size_t)(STFT_N - STFT_H) * sizeof(real_t));
-            memset(s->scan_ola[b] + (STFT_N - STFT_H), 0, (size_t)STFT_H * sizeof(real_t));
+            bf_ola_emit(s->scan_ola[b], ifft_tmp, s->win_f, scan_audio + b, B);
         }
     }
 
     /* 3. Passive SRP-PHAT DOA on Thread 1 for Room Compass before first wake / while idle */
     if (!freeze_bg && max_scan_ec <= 1e-8) {
-        double srp_a = s->srp_ema, srp_oma = 1.0 - srp_a;
-        for (int f = s->srp_f0; f < s->srp_f1; f++) {
-            for (int i = 0; i < M; i++) {
-                for (int j = 0; j < M; j++) {
-                    c64 o = c64_mul_conj_b(Y[f][i], Y[f][j]);
-                    s->bg_srp_cov[f][i * M + j] = c64_add(
-                        c64_scale(s->bg_srp_cov[f][i * M + j], srp_a),
-                        c64_scale(o, srp_oma));
-                }
-            }
-        }
+        bf_srp_cov_update(s, s->bg_srp_cov, Y);
         if (s->frame_count % s->srp_cadence == 0) {
             int best_g = 0;
             double srp_contrast = 0.0;

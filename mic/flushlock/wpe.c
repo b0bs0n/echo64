@@ -5,7 +5,7 @@
 
 #include "common.h"
 
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(ECHO_USE_DOUBLE)
+#if FL_NEON_F32
 #include <arm_neon.h>
 #define WPE_HAVE_NEON 1
 #else
@@ -164,39 +164,19 @@ static void wpe_process_frame(
                 Z[f][m] = zfm;
                 inst_p_f += zfm.r * zfm.r + zfm.i * zfm.i;
             }
-        } else {
-            for (int m = 0; m < M; m++) {
-                const float *gm = &w->G[f][m][0].r;
-                const float *yt = &y_tilde[0].r;
-                float32x4_t acc_r = vdupq_n_f32(0.0f);
-                float32x4_t acc_i = vdupq_n_f32(0.0f);
-                for (int k = 0; k < Ks; k += 4) {
-                    float32x4x2_t g = vld2q_f32(gm + 2 * k);
-                    float32x4x2_t y = vld2q_f32(yt + 2 * k);
-                    acc_r = vmlaq_f32(acc_r, g.val[0], y.val[0]);
-                    acc_r = vmlaq_f32(acc_r, g.val[1], y.val[1]);
-                    acc_i = vmlaq_f32(acc_i, g.val[0], y.val[1]);
-                    acc_i = vmlsq_f32(acc_i, g.val[1], y.val[0]);
-                }
-                float32x2_t pr2 = vadd_f32(vget_low_f32(acc_r), vget_high_f32(acc_r));
-                float32x2_t pi2 = vadd_f32(vget_low_f32(acc_i), vget_high_f32(acc_i));
-                c64 zfm = { Y[f][m].r - (vget_lane_f32(pr2, 0) + vget_lane_f32(pr2, 1)),
-                            Y[f][m].i - (vget_lane_f32(pi2, 0) + vget_lane_f32(pi2, 1)) };
-                Z[f][m] = zfm;
-                inst_p_f += zfm.r * zfm.r + zfm.i * zfm.i;
-            }
-        }
-#else
-        for (int m = 0; m < M; m++) {
-            c64 pred = c64_make(0.0, 0.0);
-            for (int k = 0; k < K; k++) {
-                pred = c64_add(pred, c64_mul_conj_a(w->G[f][m][k], y_tilde[k]));
-            }
-            c64 zfm = c64_sub(Y[f][m], pred);
-            Z[f][m] = zfm;
-            inst_p_f += c64_abs2(zfm);
-        }
+        } else
 #endif
+        {
+            for (int m = 0; m < M; m++) {
+                c64 pred = c64_make(0.0, 0.0);
+                for (int k = 0; k < K; k++) {
+                    pred = c64_add(pred, c64_mul_conj_a(w->G[f][m][k], y_tilde[k]));
+                }
+                c64 zfm = c64_sub(Y[f][m], pred);
+                Z[f][m] = zfm;
+                inst_p_f += c64_abs2(zfm);
+            }
+        }
         double inst_p = (double)inst_p_f / (double)M;
 
         if (!adapt) continue;
@@ -238,42 +218,21 @@ static void wpe_process_frame(
                 Py[k].i = si;
                 yPy += y_tilde[k].r * sr + y_tilde[k].i * si;
             }
-        } else {
-            const float *yt = &y_tilde[0].r;
+        } else
+#endif
+        {
             for (int k = 0; k < K; k++) {
-                const float *pk = &(Pf + k * Ks)[0].r;
-                float32x4_t acc_r = vdupq_n_f32(0.0f);
-                float32x4_t acc_i = vdupq_n_f32(0.0f);
-                for (int l = 0; l < Ks; l += 4) {
-                    float32x4x2_t p = vld2q_f32(pk + 2 * l);
-                    float32x4x2_t y = vld2q_f32(yt + 2 * l);
-                    acc_r = vmlaq_f32(acc_r, p.val[0], y.val[0]);
-                    acc_r = vmlsq_f32(acc_r, p.val[1], y.val[1]);
-                    acc_i = vmlaq_f32(acc_i, p.val[0], y.val[1]);
-                    acc_i = vmlaq_f32(acc_i, p.val[1], y.val[0]);
+                real_t sr = (real_t)0.0, si = (real_t)0.0;
+                const c64 *Pk = Pf + k * Ks;
+                for (int l = 0; l < K; l++) {
+                    sr += Pk[l].r * y_tilde[l].r - Pk[l].i * y_tilde[l].i;
+                    si += Pk[l].r * y_tilde[l].i + Pk[l].i * y_tilde[l].r;
                 }
-                float32x2_t sr2 = vadd_f32(vget_low_f32(acc_r), vget_high_f32(acc_r));
-                float32x2_t si2 = vadd_f32(vget_low_f32(acc_i), vget_high_f32(acc_i));
-                float sr = vget_lane_f32(sr2, 0) + vget_lane_f32(sr2, 1);
-                float si = vget_lane_f32(si2, 0) + vget_lane_f32(si2, 1);
                 Py[k].r = sr;
                 Py[k].i = si;
                 yPy += y_tilde[k].r * sr + y_tilde[k].i * si;
             }
         }
-#else
-        for (int k = 0; k < K; k++) {
-            real_t sr = (real_t)0.0, si = (real_t)0.0;
-            const c64 *Pk = Pf + k * Ks;
-            for (int l = 0; l < K; l++) {
-                sr += Pk[l].r * y_tilde[l].r - Pk[l].i * y_tilde[l].i;
-                si += Pk[l].r * y_tilde[l].i + Pk[l].i * y_tilde[l].r;
-            }
-            Py[k].r = sr;
-            Py[k].i = si;
-            yPy += y_tilde[k].r * sr + y_tilde[k].i * si;
-        }
-#endif
         for (int k = K; k < Ks; k++) { Py[k].r = 0; Py[k].i = 0; }
 
         real_t denom = (real_t)(alpha * lam) + yPy + (real_t)1e-15;
@@ -311,38 +270,23 @@ static void wpe_process_frame(
                 vst2q_f32(gm, g0); vst2q_f32(gm + 8, g1);
                 vst2q_f32(gm + 16, g2); vst2q_f32(gm + 24, g3);
             }
-        } else {
+        } else
+#endif
+        {
             for (int m = 0; m < M; m++) {
-                float32x4_t vzr = vdupq_n_f32(Z[f][m].r);
-                float32x4_t vzi = vdupq_n_f32(Z[f][m].i);
-                float *gm = &w->G[f][m][0].r;
-                const float *kgp = &kg[0].r;
-                for (int k = 0; k < Ks; k += 4) {
-                    float32x4x2_t g = vld2q_f32(gm + 2 * k);
-                    float32x4x2_t kv = vld2q_f32(kgp + 2 * k);
-                    g.val[0] = vmlaq_f32(g.val[0], kv.val[0], vzr);
-                    g.val[0] = vmlaq_f32(g.val[0], kv.val[1], vzi);
-                    g.val[1] = vmlaq_f32(g.val[1], kv.val[1], vzr);
-                    g.val[1] = vmlsq_f32(g.val[1], kv.val[0], vzi);
-                    vst2q_f32(gm + 2 * k, g);
+                real_t zr = Z[f][m].r, zi = Z[f][m].i;
+                for (int k = 0; k < K; k++) {
+                    w->G[f][m][k].r += kg[k].r * zr + kg[k].i * zi;
+                    w->G[f][m][k].i += kg[k].i * zr - kg[k].r * zi;
                 }
             }
         }
-#else
-        for (int m = 0; m < M; m++) {
-            real_t zr = Z[f][m].r, zi = Z[f][m].i;
-            for (int k = 0; k < K; k++) {
-                w->G[f][m][k].r += kg[k].r * zr + kg[k].i * zi;
-                w->G[f][m][k].i += kg[k].i * zr - kg[k].r * zi;
-            }
-        }
-#endif
 
         /* P[f] = (P[f] - kg * Py^H) / alpha (Py pinned in NEON registers across all K rows!) */
 #if WPE_HAVE_NEON
-        float32x4_t via = vdupq_n_f32(r_inv_a_eff);
-        const float *pyp = &Py[0].r;
         if (Ks == 16) {
+            float32x4_t via = vdupq_n_f32(r_inv_a_eff);
+            const float *pyp = &Py[0].r;
             float32x4x2_t py0 = vld2q_f32(pyp);
             float32x4x2_t py1 = vld2q_f32(pyp + 8);
             float32x4x2_t py2 = vld2q_f32(pyp + 16);
@@ -384,34 +328,20 @@ static void wpe_process_frame(
                     vst2q_f32(pkf + 24, p);
                 }
             }
-        } else {
+        } else
+#endif
+        {
             for (int k = 0; k < K; k++) {
-                float32x4_t vkr = vdupq_n_f32(kg[k].r);
-                float32x4_t vki = vdupq_n_f32(kg[k].i);
-                float *pkf = &(Pf + k * Ks)[0].r;
-                for (int l = 0; l < Ks; l += 4) {
-                    float32x4x2_t p = vld2q_f32(pkf + 2 * l);
-                    float32x4x2_t py = vld2q_f32(pyp + 2 * l);
-                    float32x4_t pr = vmlaq_f32(vmulq_f32(vkr, py.val[0]), vki, py.val[1]);
-                    float32x4_t pi = vmlsq_f32(vmulq_f32(vki, py.val[0]), vkr, py.val[1]);
-                    p.val[0] = vmulq_f32(vsubq_f32(p.val[0], pr), via);
-                    p.val[1] = vmulq_f32(vsubq_f32(p.val[1], pi), via);
-                    vst2q_f32(pkf + 2 * l, p);
+                real_t kr = kg[k].r, ki = kg[k].i;
+                c64 *Pk = Pf + k * Ks;
+                for (int l = 0; l < K; l++) {
+                    real_t pr = kr * Py[l].r + ki * Py[l].i;
+                    real_t pi = ki * Py[l].r - kr * Py[l].i;
+                    Pk[l].r = (Pk[l].r - pr) * r_inv_a_eff;
+                    Pk[l].i = (Pk[l].i - pi) * r_inv_a_eff;
                 }
             }
         }
-#else
-        for (int k = 0; k < K; k++) {
-            real_t kr = kg[k].r, ki = kg[k].i;
-            c64 *Pk = Pf + k * Ks;
-            for (int l = 0; l < K; l++) {
-                real_t pr = kr * Py[l].r + ki * Py[l].i;
-                real_t pi = ki * Py[l].r - kr * Py[l].i;
-                Pk[l].r = (Pk[l].r - pr) * r_inv_a_eff;
-                Pk[l].i = (Pk[l].i - pi) * r_inv_a_eff;
-            }
-        }
-#endif
 
         if (do_sym) {
             for (int k = 0; k < K; k++) {

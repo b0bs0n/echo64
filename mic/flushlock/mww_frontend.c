@@ -14,7 +14,7 @@
 
 #include "common.h"
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(FL_FORCE_SCALAR)
 #include <arm_neon.h>
 #define MWW_FE_HAVE_NEON 1
 #else

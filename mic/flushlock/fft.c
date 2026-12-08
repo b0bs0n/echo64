@@ -4,7 +4,7 @@
 
 #include "common.h"
 
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(ECHO_USE_DOUBLE) && !defined(FFT_FORCE_SCALAR)
+#if FL_NEON_F32
 #include <arm_neon.h>
 #define FFT_HAVE_NEON 1
 static inline float32x4_t fft_rev4_f32(float32x4_t v) {
