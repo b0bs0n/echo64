@@ -11,7 +11,7 @@ Native `aarch64` Alpine Linux 3.25 `APKBUILD` recipes for composing `echo64` Squ
 | `echo64-base` | `/sbin/echo64-init`, `/sbin/reboot-bootloader`, `/usr/bin/echo64-slot-ctl` (atomic `UBI_IOCEBCH` LEB-3 `uboot_a` switcher), `echo64-ota`, `echo64-leds`, `lsubi`, `wifi-connect`, `/etc/echo64/{services.d,shutdown.d}/`, `90-firstboot-ota.sh`, plus `mtd-utils-ubi` and `squashfs-tools`. |
 | `echo64-dsp` (`-cannoli`, `-churro`) | ARMv8 NEON ALSA `extplug` playback DSP plugins, `echo-dsp-ctl`, `echo-dsp-play`, depending on Alpine's `alsa-plugins` (for `speexrate`). |
 | `echo64-mic` | `echo-micd` (unified UL9 capture + FlushLock v2 NEON AEC/BF), `echo-mic-ctl`, `libasound_module_pcm_echo_mic.so`, and service/shutdown hooks. |
-| `echo64-board` (`-cannoli`, `-churro`) | Mutually exclusive board profiles pulling `echo64-base`, board DSP, `echo64-mic`, and installing the single unified `/etc/alsa/conf.d/50-echo64.conf` (from `mic/asound.<board>.mic.conf`). |
+| `echo64-board` (`-cannoli`, `-churro`) | Mutually exclusive board profiles pulling `echo64-base`, board DSP (`40-echo64-dsp.conf`), `echo64-mic` (`41-echo64-mic.conf`), and installing `/etc/alsa/conf.d/50-echo64.conf` (`asym` default routing). |
 | `echo64-bluetooth` | Optional Bluetooth A2DP speaker stack (`bluez`, `bluez-btmgmt`, `bluez-alsa`, `dbus`) + runtime `/data` persistence hook. |
 | `echo64-debug` | Optional diagnostics metapackage (`htop`, `nano`, `curl`, `less`, `file`, `i2c-tools`, `usbutils`, `fastfetch`). |
 | `techo5-airplay2` | AirPlay 2 `techo5-shairport-sync` 5.6.3 (static minimal FFmpeg ALAC/AAC) + `techo5-nqptp` 1.2.9 (SHM ABI verified) + `dbus`/`avahi` + `streaming`/`inet` user/group + runtime `/usr/local/bin/techo5-*` symlinks. |

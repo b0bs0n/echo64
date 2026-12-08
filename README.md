@@ -35,7 +35,7 @@ Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** 
 
 ### Playback DSP Architecture (`dsp/`)
 
-Every Linux audio client (`echod` via `echo-dsp-play`, `techo5-shairport-sync`, `bluealsad`, `aplay`) plays through `/etc/alsa/conf.d/50-echo64.conf` → `pcm.echo_dsp` (`libasound_module_pcm_<board>_dsp.so`) → `hw:0,1` (`DL2` → `ETDM2`), keeping hardware AEC loopback to `UL9` intact and removing per-board Go playback tuning from `echod`:
+Every Linux audio client (`echod` via `echo-dsp-play`, `techo5-shairport-sync`, `bluealsad`, `aplay`) plays through `/etc/alsa/conf.d/40-echo64-dsp.conf` & `50-echo64.conf` → `pcm.echo_dsp` (`libasound_module_pcm_<board>_dsp.so`) → `hw:0,1` (`DL2` → `ETDM2`), keeping hardware AEC loopback to `UL9` intact and removing per-board Go playback tuning from `echod`:
 
 - **Shared control ABI (`dsp/echo_dsp_ctl.h`):** 64-byte `mmap`'d seqlock state at `/run/echo-dsp/state` (`volume`, `bass_db`, `mid_db`, `treble_db`, `flags` [`BYPASS`/`MUTE`/`SPEECH_CUT`], `thermal_mode`, `ultrasound_hz`). Live inspection and A/B testing via `-static` musl `echo-dsp-ctl` (`echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`).
 - **`cannoli_dsp` (96 kHz native, `N = 768` / 8 ms, `~31 KB` `.so`, `1.5 MB` RSS / `3%` of 1 core live):** continuous 31-step C1 Hermite volume curve, 4-shelf `UserEQ` + `SpeechCut`, 2-shelf continuous `VolEQ` (20 ms smoothing), 10-section clean-room RBJ `DriverEQ`, 4-band stereo-linked `MBLimiter_LR` (`200/900/5000 Hz`, absolute thermal caps `0/-2/-3/-5 dB`), `DriverFBL_LR` (`-0.1 dBFS` + `USPDFBLThrottling`), mono downmix, and post-FBL `24–44 kHz` ultrasound presence tone. Paired with Alpine's `alsa-plugins` (`speexrate_medium`) for 44.1 / 48 kHz clients.

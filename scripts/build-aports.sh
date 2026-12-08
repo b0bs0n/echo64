@@ -80,7 +80,7 @@ pkg_inputs() {
 		echo64-debug) echo "aports/echo64-debug" ;;
 		echo64-dsp) echo "aports/echo64-dsp dsp" ;;
 		echo64-mic) echo "aports/echo64-mic mic" ;;
-		echo64-board) echo "aports/echo64-board mic/asound.cannoli.mic.conf mic/asound.churro.mic.conf" ;;
+		echo64-board) echo "aports/echo64-board" ;;
 		echo64-boot) echo "aports/echo64-boot configs dts patches/mt8519-612 scripts/build-boot-fit.sh scripts/stage1-init.sh scripts/reboot-bootloader-arm64.S" ;;
 		techo5-airplay2) echo "aports/techo5-airplay2 patches/airplay2" ;;
 		# _techo5_commit lives in the APKBUILD, so bumping the pin bumps pkgrel

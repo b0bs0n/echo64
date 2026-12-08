@@ -51,6 +51,8 @@ cannoli() {
 
 	install -Dm755 "$builddir/libasound_module_pcm_cannoli_dsp.so" \
 		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_cannoli_dsp.so"
+	install -Dm644 "$builddir/alsa/cannoli.conf" \
+		"$subpkgdir/etc/alsa/conf.d/40-echo64-dsp.conf"
 }
 
 churro() {
@@ -59,4 +61,6 @@ churro() {
 
 	install -Dm755 "$builddir/libasound_module_pcm_churro_dsp.so" \
 		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_churro_dsp.so"
+	install -Dm644 "$builddir/alsa/churro.conf" \
+		"$subpkgdir/etc/alsa/conf.d/40-echo64-dsp.conf"
 }

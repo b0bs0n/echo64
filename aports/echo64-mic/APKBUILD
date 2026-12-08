@@ -51,6 +51,8 @@ package() {
 	install -Dm755 echo-mic-ctl "$pkgdir/usr/bin/echo-mic-ctl"
 	install -Dm755 libasound_module_pcm_echo_mic.so \
 		"$pkgdir/usr/lib/alsa-lib/libasound_module_pcm_echo_mic.so"
+	install -Dm644 alsa/echo-mic.conf \
+		"$pkgdir/etc/alsa/conf.d/41-echo64-mic.conf"
 	install -Dm755 "$srcdir/20-echo-micd.sh" \
 		"$pkgdir/etc/echo64/services.d/20-echo-micd.sh"
 	install -Dm755 "$srcdir/20-echo-micd-stop.sh" \

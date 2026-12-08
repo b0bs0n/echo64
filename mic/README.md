@@ -64,7 +64,7 @@ MT8519 playback (`hw:0,1`, `DL2`) runs through the `dsp/` ALSA `extplug` before 
 
 ## Using ALSA Capture Streams
 
-Install [asound.cannoli.mic.conf](asound.cannoli.mic.conf) or [asound.churro.mic.conf](asound.churro.mic.conf) as `/etc/alsa/conf.d/50-echo64.conf` (done automatically by the `echo64-board-<board>` package). Both configs use ALSA `asym` to pair `pcm.echo_dsp_plug` (playback) with `pcm.echo_mic_clean_plug` (capture) as `pcm.!default`.
+`echo64-mic` installs [alsa/echo-mic.conf](alsa/echo-mic.conf) as `/etc/alsa/conf.d/41-echo64-mic.conf`, `echo64-dsp-<board>` installs `dsp/alsa/<board>.conf` as `/etc/alsa/conf.d/40-echo64-dsp.conf`, and `echo64-board-<board>` installs `/etc/alsa/conf.d/50-echo64.conf` using ALSA `asym` to pair `pcm.echo_dsp_plug` (playback) with `pcm.echo_mic_clean_plug` (capture) as `pcm.!default`.
 
 Multiple root ALSA clients can record simultaneously alongside `echod`:
 
