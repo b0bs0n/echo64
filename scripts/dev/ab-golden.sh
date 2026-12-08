@@ -14,10 +14,12 @@ git -C "$REPO_ROOT" worktree add --detach "$TMP_WT" "$BASE" >/dev/null
 
 run_dsp() {
   echo "[ab-golden] DSP: base ($BASE) vs working tree"
-  # Copy the current test_golden.c into the base worktree if base predates W0.
   if [ ! -f "$TMP_WT/dsp/test_golden.c" ]; then
-    cp "$REPO_ROOT/dsp/test_golden.c" "$TMP_WT/dsp/test_golden.c"
-    cp "$REPO_ROOT/dsp/Makefile" "$TMP_WT/dsp/Makefile"
+    echo "[ab-golden] dsp A/B requires a W0+ base with dsp/test_golden.c (skipping for base $BASE)" >&2
+    if [ "$MODE" = "dsp" ]; then
+      exit 1
+    fi
+    return 0
   fi
   base_out="$TMP_WT/base_dsp.txt"
   cur_out="$TMP_WT/cur_dsp.txt"
