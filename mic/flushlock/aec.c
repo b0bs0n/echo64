@@ -51,7 +51,7 @@ typedef struct {
     double e_shad_pwr[MAX_MICS];
     double y_pwr[MAX_MICS];
     bool use_shad_state;
-    int block_count;
+    int64_t block_count;
     int silent_blocks;
     bool freeze_adapt;
 } MultiChannelKalmanAEC;

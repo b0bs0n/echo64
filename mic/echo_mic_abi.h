@@ -15,6 +15,7 @@
 #ifndef ECHO_MIC_ABI_H
 #define ECHO_MIC_ABI_H
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -318,6 +319,33 @@ static inline void echo_mic_store_f32(float *p, float v)
 	uint32_t bits;
 	memcpy(&bits, &v, sizeof(bits));
 	__atomic_store_n((uint32_t *)p, bits, __ATOMIC_RELAXED);
+}
+
+#define ECHO_MIC_GAIN_DB_MIN   0
+#define ECHO_MIC_GAIN_DB_MAX   59
+#define ECHO_MIC_THRESHOLD_MIN 0.01f
+#define ECHO_MIC_THRESHOLD_MAX 0.99f
+
+/* Single gain clamp shared by CLI, SET_CTL, hardware mixer, and FlushLock normalization. */
+static inline int32_t echo_mic_clamp_gain_db(int32_t g)
+{
+	if (g < ECHO_MIC_GAIN_DB_MIN)
+		return ECHO_MIC_GAIN_DB_MIN;
+	if (g > ECHO_MIC_GAIN_DB_MAX)
+		return ECHO_MIC_GAIN_DB_MAX;
+	return g;
+}
+
+/* Wake threshold clamp; non-finite or <= 0 maps to 0 (the documented "use model default"). */
+static inline float echo_mic_clamp_threshold(float t)
+{
+	if (!isfinite(t) || t <= 0.0f)
+		return 0.0f;
+	if (t < ECHO_MIC_THRESHOLD_MIN)
+		return ECHO_MIC_THRESHOLD_MIN;
+	if (t > ECHO_MIC_THRESHOLD_MAX)
+		return ECHO_MIC_THRESHOLD_MAX;
+	return t;
 }
 
 static inline uint32_t echo_mic_align64(uint32_t n)

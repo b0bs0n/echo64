@@ -39,9 +39,9 @@ on:
   workflow_dispatch:
     inputs:
       techo5_ref:
-        description: "b0bs0n/techo5 commit SHA to build techo5-echod from"
+        description: "b0bs0n/techo5 ref to build techo5-echod from (default: _techo5_commit in aports/techo5-echod/APKBUILD; any other commit builds but never signs or publishes)"
         required: false
-        default: "47b866ba3a7ae56388c5dfd3362ab68cb60f0e83"
+        default: ""
       repo_url:
         description: "Override runtime ECHO64_REPO_URL embedded in echo64-keys (optional)"
         required: false
@@ -60,7 +60,6 @@ env:
   ALPINE_IMAGE: "docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
   APK_KEY_NAME: echo64-2026.rsa.pub
   BOOT_CACHE_REV: v1
-  DEFAULT_TECHO5_SHA: "47b866ba3a7ae56388c5dfd3362ab68cb60f0e83"
 
 jobs:
   # Job 1: Build reproducible Linux 6.12 boot FIT images (cannoli & churro), ZERO access to secrets.
@@ -128,18 +127,50 @@ jobs:
   build:
     needs: build-boot
     runs-on: ubuntu-24.04-arm
+    outputs:
+      techo5_pinned: ${{ steps.techo5-head.outputs.pinned }}
     steps:
       - name: Checkout echo64
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
-      - name: Checkout pinned b0bs0n/techo5 (for techo5-echod)
+      - name: Resolve techo5 commit from aports/techo5-echod/APKBUILD
+        id: techo5
+        env:
+          INPUT_TECHO5_REF: ${{ inputs.techo5_ref }}
+        run: |
+          set -euo pipefail
+          pin="$(sed -n 's/^_techo5_commit="\([0-9a-f]\{40\}\)"$/\1/p' aports/techo5-echod/APKBUILD)"
+          [ -n "$pin" ] || { echo "ERROR: no 40-hex _techo5_commit in aports/techo5-echod/APKBUILD" >&2; exit 1; }
+          ref="${INPUT_TECHO5_REF:-$pin}"
+          case "$ref" in
+            *[!A-Za-z0-9._/-]*|'') echo "ERROR: invalid techo5_ref" >&2; exit 1 ;;
+          esac
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+          echo "pin=${pin}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout b0bs0n/techo5 (for techo5-echod)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: b0bs0n/techo5
-          ref: ${{ inputs.techo5_ref || env.DEFAULT_TECHO5_SHA }}
+          ref: ${{ steps.techo5.outputs.ref }}
           path: techo5-src
+
+      # pkgrel does not encode the techo5 commit, so only the pinned commit may be signed and published.
+      - name: Check techo5 checkout against the pin
+        id: techo5-head
+        env:
+          PIN: ${{ steps.techo5.outputs.pin }}
+        run: |
+          set -euo pipefail
+          head="$(git -C techo5-src rev-parse HEAD)"
+          if [ "$head" = "$PIN" ]; then
+            echo "pinned=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::techo5-src is at ${head}, not the pinned ${PIN}; signing and publishing are disabled for this run."
+            echo "pinned=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Download built boot FIT images
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -183,6 +214,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           for board in cannoli churro; do
             for profile in base techo5; do
               docker run --rm \
@@ -190,6 +222,7 @@ jobs:
                 -v "$PWD/out/apk-repo":/repo:ro \
                 -e TARGET_DEVICE="$board" \
                 -e PROFILE="$profile" \
+                -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
                 -e ALPINE_BRANCH="$ALPINE_BRANCH" \
                 -e LOCAL_APK_REPO="/repo/${ALPINE_BRANCH}" \
                 -e TRUST_KEYS_DIR="/repo/keys" \
@@ -200,7 +233,7 @@ jobs:
           ls -lh out/system-*.sqfs
 
       - name: Upload built apk packages for isolated signing
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.techo5-head.outputs.pinned == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: built-apks
@@ -210,7 +243,7 @@ jobs:
   # Job 3: Isolated signing + SquashFS verification + Pages & Release staging (main-only, zero build code).
   sign-and-stage:
     needs: [build-boot, build]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.techo5_pinned == 'true'
     environment: apk-signing
     runs-on: ubuntu-24.04-arm
     outputs:
@@ -290,6 +323,7 @@ jobs:
         if: steps.sign.outputs.signed == 'true'
         run: |
           set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           for board in cannoli churro; do
             for profile in base techo5; do
               docker run --rm \
@@ -297,6 +331,7 @@ jobs:
                 -v "$PWD/out/apk-repo":/repo:ro \
                 -e TARGET_DEVICE="$board" \
                 -e PROFILE="$profile" \
+                -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
                 -e ALPINE_BRANCH="$ALPINE_BRANCH" \
                 -e LOCAL_APK_REPO="/repo/${ALPINE_BRANCH}" \
                 -e TRUST_KEYS_DIR="/work/keys" \

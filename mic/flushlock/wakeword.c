@@ -67,7 +67,7 @@ typedef struct {
     double feat_floor[MAX_SCAN_BEAMS];
     double rms_floor[MAX_SCAN_BEAMS];
     int speech_hangover[MAX_SCAN_BEAMS];
-    int step_idx[MAX_SCAN_BEAMS];
+    int64_t step_idx[MAX_SCAN_BEAMS];
     double last_flush_p[MAX_SCAN_BEAMS];
     int last_flush_age[MAX_SCAN_BEAMS];
     uint8_t flush_saved_vars[MWW_INLINE_VAR_BYTES];
@@ -399,7 +399,7 @@ static int wakeword_feed_hop(
                     /* Energy-gated, staggered silence-flush probe */
                     double p_flush_eff = 0.0;
                     if (d->cfg.enable_flush_probe) {
-                        int sidx = d->step_idx[b]++;
+                        int64_t sidx = d->step_idx[b]++;
                         bool active = (d->speech_hangover[b] > 0);
                         if (active) d->speech_hangover[b]--;
                         bool hot_beam = (p_raw >= 0.02f) || (d->last_flush_p[b] >= 0.05);

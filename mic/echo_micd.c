@@ -109,6 +109,7 @@ typedef struct {
 	uint32_t sliding_window;
 	int      force_lock_pending;
 	int      clean_scrub_req;
+	int      raw_scrub_req;   /* set with clean_scrub_req on persistent mute 0 -> 1 */
 	uint32_t xruns;
 
 	/* Owned heap-buffer model handoff (Thread 1 -> Thread 2 -> FlushLock MWWModel) */
@@ -181,6 +182,13 @@ static int effective_hw_mute(const daemon_t *d)
 {
 	return (__atomic_load_n(&d->hw_muted, __ATOMIC_ACQUIRE) ||
 		__atomic_load_n(&d->soft_muted, __ATOMIC_ACQUIRE)) ? 1 : 0;
+}
+
+/* Persistent mute just engaged: scrub both rings (T0 owns raw.ring, T2 owns clean.ring). */
+static void request_scrub(daemon_t *d)
+{
+	__atomic_store_n(&d->raw_scrub_req, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&d->clean_scrub_req, 1, __ATOMIC_RELEASE);
 }
 
 static void push_evt(daemon_t *d, uint16_t type, const void *payload)
@@ -302,12 +310,13 @@ static void *capture_thread_main(void *arg)
 	static int32_t raw_buf[MAX_RAW_FRAMES * ECHO_MIC_RAW_CHANNELS];
 	const uint32_t block_frames = echo_mic_hw_block_frames(d->hw);
 	const size_t block_bytes = (size_t)block_frames * ECHO_MIC_RAW_CHANNELS * sizeof(int32_t);
-	int prev_cut = effective_cut(d);
 	int fail_streak = 0;
 
 	while (!d->stop) {
 		int discont = 0;
 		if (echo_mic_hw_read_block(d->hw, raw_buf, &discont, &d->stop) < 0) {
+			if (__atomic_exchange_n(&d->raw_scrub_req, 0, __ATOMIC_ACQ_REL))
+				echo_mic_ring_scrub(&d->raw_ring, ECHO_MIC_RAW_CUT);
 			if (d->stop)
 				break;
 			if (++fail_streak >= 10) {
@@ -325,16 +334,11 @@ static void *capture_thread_main(void *arg)
 		if (discont)
 			__atomic_fetch_add(&d->xruns, 1u, __ATOMIC_RELAXED);
 
+		/* Persistent mute (hw or soft) scrubs history even if hush already cut capture.
+		 * Consume the request before sampling cut so this block observes the mute. */
+		if (__atomic_exchange_n(&d->raw_scrub_req, 0, __ATOMIC_ACQ_REL))
+			echo_mic_ring_scrub(&d->raw_ring, ECHO_MIC_RAW_CUT);
 		int cut = effective_cut(d);
-		int hw_cut = effective_hw_mute(d);
-		if (cut && !prev_cut) {
-			/* Only scrub history on persistent mute (hw or soft), not temporary software hush. */
-			if (hw_cut) {
-				echo_mic_ring_scrub(&d->raw_ring, ECHO_MIC_RAW_CUT);
-				__atomic_store_n(&d->clean_scrub_req, 1, __ATOMIC_RELEASE);
-			}
-		}
-		prev_cut = cut;
 
 		if (cut)
 			memset(raw_buf, 0, block_bytes);
@@ -781,16 +785,12 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 		if (req.mask & ECHO_MIC_SET_LEVELING)
 			__atomic_store_n(&d->leveling, (req.values & ECHO_MIC_SET_LEVELING) ? 1 : 0, __ATOMIC_RELEASE);
 		if (req.mask & ECHO_MIC_SET_GAIN_DB) {
-			int g = req.mic_gain_db;
-			if (g < 0) g = 0;
-			if (g > 59) g = 59;
+			int g = echo_mic_clamp_gain_db(req.mic_gain_db);
 			__atomic_store_n(&d->mic_gain_db, g, __ATOMIC_RELEASE);
 			(void)echo_mic_hw_set_gain(d->hw, g);
 		}
 		if (req.mask & ECHO_MIC_SET_THRESHOLD) {
-			float th = req.threshold;
-			if (!isfinite(th) || th < 0.0f) th = 0.0f;
-			if (th > 1.0f) th = 1.0f;
+			float th = echo_mic_clamp_threshold(req.threshold);
 			uint32_t bits;
 			memcpy(&bits, &th, sizeof(bits));
 			__atomic_store_n(&d->wake_threshold_bits, bits, __ATOMIC_RELEASE);
@@ -800,7 +800,7 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 		if (now_hw_cut != was_hw_cut) {
 			echo_mic_hw_set_codec_cut(d->hw, now_hw_cut);
 			if (now_hw_cut)
-				__atomic_store_n(&d->clean_scrub_req, 1, __ATOMIC_RELEASE);
+				request_scrub(d);
 		}
 		return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
 	}
@@ -846,9 +846,10 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 		pthread_mutex_unlock(&d->model_mu);
 
 		__atomic_store_n(&d->sliding_window, mhdr.sliding_window, __ATOMIC_RELEASE);
-		if (isfinite(mhdr.threshold) && mhdr.threshold > 0.0f && mhdr.threshold <= 1.0f) {
+		float load_th = echo_mic_clamp_threshold(mhdr.threshold);
+		if (load_th > 0.0f) {
 			uint32_t bits;
-			memcpy(&bits, &mhdr.threshold, sizeof(bits));
+			memcpy(&bits, &load_th, sizeof(bits));
 			__atomic_store_n(&d->wake_threshold_bits, bits, __ATOMIC_RELEASE);
 		}
 		/* Do not implicitly override enable_wake; callers control wake enable via SET_CTL. */
@@ -1062,7 +1063,7 @@ static void run_ctl_loop(daemon_t *d)
 					if (now_hw_cut != was_hw_cut) {
 						echo_mic_hw_set_codec_cut(d->hw, now_hw_cut);
 						if (now_hw_cut)
-							__atomic_store_n(&d->clean_scrub_req, 1, __ATOMIC_RELEASE);
+							request_scrub(d);
 					}
 				}
 			}
@@ -1133,7 +1134,7 @@ static void usage(void)
 		"  --gain <0..59>               initial mic gain dB (default 20)\n"
 		"  --start-muted                start soft-muted until cleared via ctl.sock\n"
 		"  --model <path.tflite>        preload wake word model at startup\n"
-		"  --threshold <0..1>           initial wake threshold\n"
+		"  --threshold <0.01..0.99>     initial wake threshold (0 = model default)\n"
 		"  --mock-rate <Hz>             host mock mode (96000, 48000, or 16000)\n"
 		"  --mock-file <raw_5ch_s32>    raw 5-ch S32_LE file for mock mode\n"
 		"  --mock-fast                  accelerated pacing for tests\n"
@@ -1218,13 +1219,13 @@ int main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--pcm") == 0 && i + 1 < argc) {
 			hw_cfg.alsa_pcm = argv[++i];
 		} else if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) {
-			hw_cfg.init_gain_db = atoi(argv[++i]);
+			hw_cfg.init_gain_db = echo_mic_clamp_gain_db(atoi(argv[++i]));
 		} else if (strcmp(argv[i], "--start-muted") == 0) {
 			start_muted = 1;
 		} else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
 			init_model_path = argv[++i];
 		} else if (strcmp(argv[i], "--threshold") == 0 && i + 1 < argc) {
-			init_threshold = strtof(argv[++i], NULL);
+			init_threshold = echo_mic_clamp_threshold(strtof(argv[++i], NULL));
 		} else if (strcmp(argv[i], "--mock-rate") == 0 && i + 1 < argc) {
 			hw_cfg.mock_mode = 1;
 			hw_cfg.mock_rate = (uint32_t)strtoul(argv[++i], NULL, 10);

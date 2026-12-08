@@ -179,81 +179,137 @@ enum {
     TFL_OP_ASSIGN_VARIABLE = 144
 };
 
-/* FlatBuffers little-endian readers */
-static inline uint16_t fb_u16(const uint8_t *b, uint32_t o) {
-    return (uint16_t)b[o] | ((uint16_t)b[o + 1] << 8);
+/* Bounds-checked FlatBuffers readers over an untrusted (buf, len) pair. Every access is
+ * validated overflow-safely; an out-of-range access returns 0 and sets the sticky `bad`
+ * flag, which makes the parser reject the model. */
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+    int bad;
+} FBuf;
+
+static inline int fb_in(FBuf *f, uint64_t off, uint64_t size) {
+    if (off <= (uint64_t)f->len && size <= (uint64_t)f->len - off) return 1;
+    f->bad = 1;
+    return 0;
 }
 
-static inline uint32_t fb_u32(const uint8_t *b, uint32_t o) {
-    return (uint32_t)b[o]
-         | ((uint32_t)b[o + 1] << 8)
-         | ((uint32_t)b[o + 2] << 16)
-         | ((uint32_t)b[o + 3] << 24);
+static inline uint8_t fb_u8(FBuf *f, uint64_t o) {
+    return fb_in(f, o, 1u) ? f->buf[o] : 0u;
 }
 
-static inline int32_t fb_i32(const uint8_t *b, uint32_t o) {
-    return (int32_t)fb_u32(b, o);
+static inline uint16_t fb_u16(FBuf *f, uint64_t o) {
+    if (!fb_in(f, o, 2u)) return 0u;
+    return (uint16_t)f->buf[o] | ((uint16_t)f->buf[o + 1u] << 8);
 }
 
-static inline int64_t fb_i64(const uint8_t *b, uint32_t o) {
-    uint64_t lo = fb_u32(b, o);
-    uint64_t hi = fb_u32(b, o + 4);
+static inline uint32_t fb_u32(FBuf *f, uint64_t o) {
+    if (!fb_in(f, o, 4u)) return 0u;
+    const uint8_t *p = f->buf + o;
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static inline int32_t fb_i32(FBuf *f, uint64_t o) {
+    return (int32_t)fb_u32(f, o);
+}
+
+static inline int64_t fb_i64(FBuf *f, uint64_t o) {
+    if (!fb_in(f, o, 8u)) return 0;
+    uint64_t lo = fb_u32(f, o);
+    uint64_t hi = fb_u32(f, o + 4u);
     return (int64_t)(lo | (hi << 32));
 }
 
-static inline float fb_f32(const uint8_t *b, uint32_t o) {
-    uint32_t u = fb_u32(b, o);
-    float f;
-    memcpy(&f, &u, sizeof(f));
-    return f;
+static inline float fb_f32(FBuf *f, uint64_t o) {
+    uint32_t u = fb_u32(f, o);
+    float x;
+    memcpy(&x, &u, sizeof(x));
+    return x;
 }
 
-static uint32_t fb_field_off(const uint8_t *b, uint32_t tbl, uint32_t fid) {
-    uint32_t vt = (uint32_t)((int32_t)tbl - fb_i32(b, tbl));
-    uint16_t vlen = fb_u16(b, vt);
-    uint32_t off = 4u + 2u * fid;
-    if (off >= vlen) return 0u;
-    uint16_t fo = fb_u16(b, vt + off);
-    return fo ? (tbl + (uint32_t)fo) : 0u;
-}
-
-static inline uint32_t fb_tbl_at(const uint8_t *b, uint32_t vec_ptr, uint32_t idx) {
-    uint32_t p = vec_ptr + 4u * idx;
-    return p + fb_u32(b, p);
-}
-
-static inline int fb_u8_opt(const uint8_t *b, uint32_t tbl, uint32_t fid, int def) {
-    uint32_t f = fb_field_off(b, tbl, fid);
-    return f ? (int)b[f] : def;
-}
-
-static inline int32_t fb_i32_opt(const uint8_t *b, uint32_t tbl, uint32_t fid, int32_t def) {
-    uint32_t f = fb_field_off(b, tbl, fid);
-    return f ? fb_i32(b, f) : def;
-}
-
-static void fb_vec(const uint8_t *b, uint32_t tbl, uint32_t fid, uint32_t *out_ptr, uint32_t *out_len) {
-    uint32_t p = fb_field_off(b, tbl, fid);
-    if (!p) {
-        *out_ptr = 0u;
-        *out_len = 0u;
-        return;
+/* Follow the uoffset stored at o; the target (table, vector, or string) must be 4-aligned
+ * and leave room for its 4-byte header. */
+static inline uint32_t fb_deref(FBuf *f, uint64_t o) {
+    uint64_t t = o + (uint64_t)fb_u32(f, o);
+    if (f->bad || (t & 3u) || !fb_in(f, t, 4u)) {
+        f->bad = 1;
+        return 0u;
     }
-    uint32_t v = p + fb_u32(b, p);
-    *out_len = fb_u32(b, v);
+    return (uint32_t)t;
+}
+
+/* Absolute offset of field `fid` (0 = absent). The signed vtable offset, the vtable, the
+ * inline table, and the field's `size` bytes must all lie inside the buffer. */
+static uint32_t fb_field_off(FBuf *f, uint32_t tbl, uint32_t fid, uint32_t size) {
+    if ((tbl & 3u) || !fb_in(f, tbl, 4u)) {
+        f->bad = 1;
+        return 0u;
+    }
+    int64_t vt = (int64_t)tbl - (int64_t)fb_i32(f, tbl);
+    if (vt < 0 || (vt & 1) || !fb_in(f, (uint64_t)vt, 4u)) {
+        f->bad = 1;
+        return 0u;
+    }
+    uint32_t vlen = fb_u16(f, (uint64_t)vt);
+    uint32_t tlen = fb_u16(f, (uint64_t)vt + 2u);
+    if (vlen < 4u || (vlen & 1u) || tlen < 4u ||
+        !fb_in(f, (uint64_t)vt, vlen) || !fb_in(f, tbl, tlen)) {
+        f->bad = 1;
+        return 0u;
+    }
+    uint32_t off = 4u + 2u * fid;
+    if (off + 2u > vlen) return 0u;
+    uint32_t fo = fb_u16(f, (uint64_t)vt + off);
+    if (!fo) return 0u;
+    if (fo + size > tlen) {
+        f->bad = 1;
+        return 0u;
+    }
+    return tbl + fo;
+}
+
+/* idx must be below the vector length returned by fb_vec (its data is already in-bounds). */
+static inline uint32_t fb_tbl_at(FBuf *f, uint32_t vec_ptr, uint32_t idx) {
+    return fb_deref(f, (uint64_t)vec_ptr + 4u * (uint64_t)idx);
+}
+
+static inline int fb_u8_opt(FBuf *f, uint32_t tbl, uint32_t fid, int def) {
+    uint32_t p = fb_field_off(f, tbl, fid, 1u);
+    return p ? (int)fb_u8(f, p) : def;
+}
+
+static inline int32_t fb_i32_opt(FBuf *f, uint32_t tbl, uint32_t fid, int32_t def) {
+    uint32_t p = fb_field_off(f, tbl, fid, 4u);
+    return p ? fb_i32(f, p) : def;
+}
+
+/* Vector field: length and data offset; all len * elem_size data bytes are verified. */
+static void fb_vec(FBuf *f, uint32_t tbl, uint32_t fid, uint32_t elem_size,
+                   uint32_t *out_ptr, uint32_t *out_len) {
+    *out_ptr = 0u;
+    *out_len = 0u;
+    uint32_t p = fb_field_off(f, tbl, fid, 4u);
+    if (!p) return;
+    uint32_t v = fb_deref(f, p);
+    if (f->bad) return;
+    uint32_t n = fb_u32(f, v);
+    if (!fb_in(f, (uint64_t)v + 4u, (uint64_t)n * elem_size)) return;
+    *out_len = n;
     *out_ptr = v + 4u;
 }
 
-static void fb_str(const uint8_t *b, uint32_t tbl, uint32_t fid, char *dst, size_t dst_sz) {
-    uint32_t p = fb_field_off(b, tbl, fid);
-    if (!p) {
-        dst[0] = '\0';
-        return;
-    }
-    uint32_t s = p + fb_u32(b, p);
-    uint32_t n = fb_u32(b, s);
+static void fb_str(FBuf *f, uint32_t tbl, uint32_t fid, char *dst, size_t dst_sz) {
+    dst[0] = '\0';
+    uint32_t p = fb_field_off(f, tbl, fid, 4u);
+    if (!p) return;
+    uint32_t s = fb_deref(f, p);
+    uint32_t n = fb_u32(f, s);
+    if (f->bad || !fb_in(f, (uint64_t)s + 4u, n)) return;
     if (n >= dst_sz) n = (uint32_t)(dst_sz - 1u);
-    memcpy(dst, b + s + 4u, n);
+    memcpy(dst, f->buf + s + 4u, n);
     dst[n] = '\0';
 }
 
@@ -376,42 +432,227 @@ static int tfl_elem_size(int type) {
     }
 }
 
+#define MWW_MAX_NUMEL      (1 << 24)
+#define MWW_MAX_CONV_DIM   65536
+#define MWW_MAX_STRIDE     64
+#define MWW_MAX_ZP         32767
+
+/* Readable bytes behind a tensor: its const data, or its arena slot (0 if unallocated). */
+static int64_t tfl_tensor_bytes(const TFLTensorDesc *td) {
+    if (td->is_const) return (int64_t)td->const_bytes;
+    if (td->type == TFL_RESOURCE || td->numel <= 0 || td->elem_size <= 0) return 0;
+    return (int64_t)td->numel * td->elem_size;
+}
+
+static int tfl_is_q8(const TFLTensorDesc *t) {
+    return t->type == TFL_INT8 || t->type == TFL_UINT8;
+}
+
+static int tfl_scale_ok(float s) {
+    return isfinite(s) && s > 0.0f;
+}
+
+/* Largest |q - zp| over the quantized range ([-128, 127] for int8, [0, 255] for uint8). */
+static int64_t tfl_q_span(int type, int32_t zp) {
+    int64_t lo = (type == TFL_UINT8) ? 0 : -128;
+    int64_t hi = (type == TFL_UINT8) ? 255 : 127;
+    int64_t a = (int64_t)zp - lo;
+    int64_t b = hi - (int64_t)zp;
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    return a > b ? a : b;
+}
+
+/* Kernels accumulate in int32: bias + taps * |x - x_zp| * |w - w_zp| (and the NEON
+ * zero-point split, at most twice that) must fit, or the model is rejected. */
+static int tfl_acc_fits(const TFLTensorDesc *tin, const TFLTensorDesc *tw, const TFLTensorDesc *tb,
+                        int out_c, int64_t taps) {
+    int per_ch = (tw->n_scales > 1);
+    if (tw->n_scales < 1 || (per_ch && tw->n_scales != out_c)) return 0;
+    if (tin->n_scales < 1 || !tfl_scale_ok(tin->scales[0])) return 0;
+    int64_t wmax = 0;
+    for (int oc = 0; oc < (per_ch ? out_c : 1); oc++) {
+        if (!isfinite(tw->scales[oc])) return 0;
+        int64_t s = tfl_q_span(tw->type, tw->zero_points[oc]);
+        if (s > wmax) wmax = s;
+    }
+    int64_t bmax = 0;
+    if (tb) {
+        if (!tb->is_const || tb->type != TFL_INT32 || tfl_tensor_bytes(tb) < 4 * (int64_t)out_c ||
+            ((uintptr_t)tb->const_data & 3u) != 0) {
+            return 0;
+        }
+        const int32_t *bp = (const int32_t *)tb->const_data;
+        for (int oc = 0; oc < out_c; oc++) {
+            int64_t v = bp[oc] < 0 ? -(int64_t)bp[oc] : (int64_t)bp[oc];
+            if (v > bmax) bmax = v;
+        }
+    }
+    return bmax + 2 * taps * tfl_q_span(tin->type, tin->zero_points[0]) * wmax <= INT32_MAX;
+}
+
+/* Check that every tensor an op's kernel touches exists and is large enough for the
+ * exact index ranges that kernel uses. Runs before any parse-time use of the op. */
+static int tfl_validate_op(const MWWModel *m, const TFLSubgraph *sg, const TFLOpDesc *od) {
+#define T(i) (&sg->tensors[(i)])
+    for (int k = 0; k < od->n_out; k++) {
+        if (od->outs[k] >= 0 && T(od->outs[k])->is_const) return -1;
+    }
+    switch (od->opcode) {
+        case TFL_OP_CONV_2D:
+        case TFL_OP_DEPTHWISE_CONV: {
+            if (od->n_in < 2 || od->n_out < 1 || od->ins[0] < 0 || od->ins[1] < 0 || od->outs[0] < 0) return -1;
+            const TFLTensorDesc *tin = T(od->ins[0]), *tw = T(od->ins[1]), *tout = T(od->outs[0]);
+            const TFLTensorDesc *tb = (od->n_in >= 3 && od->ins[2] >= 0) ? T(od->ins[2]) : NULL;
+            if (tin->ndim != 4 || tw->ndim != 4 || tout->ndim != 4) return -1;
+            if (!tfl_is_q8(tin) || !tfl_is_q8(tout) || tw->type != TFL_INT8) return -1;
+            for (int d = 0; d < 4; d++) {
+                if (tin->dims[d] < 1 || tin->dims[d] > MWW_MAX_CONV_DIM ||
+                    tw->dims[d] < 1 || tw->dims[d] > MWW_MAX_CONV_DIM ||
+                    tout->dims[d] < 1 || tout->dims[d] > MWW_MAX_CONV_DIM) return -1;
+            }
+            if (od->stride_h < 1 || od->stride_h > MWW_MAX_STRIDE ||
+                od->stride_w < 1 || od->stride_w > MWW_MAX_STRIDE ||
+                od->dilation_h < 1 || od->dilation_h > MWW_MAX_STRIDE ||
+                od->dilation_w < 1 || od->dilation_w > MWW_MAX_STRIDE) return -1;
+            int dw = (od->opcode == TFL_OP_DEPTHWISE_CONV);
+            int in_c = tin->dims[3], kh = tw->dims[1], kw = tw->dims[2];
+            int out_c = dw ? tw->dims[3] : tw->dims[0];
+            if (out_c > MWW_MAX_Q_CH || tout->dims[0] != tin->dims[0] || tout->dims[3] != out_c) return -1;
+            int64_t w_need, taps;
+            if (dw) {
+                if (od->depth_mult < 1 || od->depth_mult > MWW_MAX_Q_CH ||
+                    (int64_t)in_c * od->depth_mult != out_c) return -1;
+                w_need = (int64_t)kh * kw * out_c;
+                taps = (int64_t)kh * kw;
+            } else {
+                if (tw->dims[3] != in_c) return -1;
+                w_need = (int64_t)out_c * kh * kw * in_c;
+                taps = (int64_t)kh * kw * in_c;
+            }
+            if (tfl_tensor_bytes(tw) < w_need) return -1;
+            if (tout->n_scales < 1 || !tfl_scale_ok(tout->scales[0])) return -1;
+            return tfl_acc_fits(tin, tw, tb, out_c, taps) ? 0 : -1;
+        }
+        case TFL_OP_FULLY_CONNECTED: {
+            if (od->n_in < 2 || od->n_out < 1 || od->ins[0] < 0 || od->ins[1] < 0 || od->outs[0] < 0) return -1;
+            const TFLTensorDesc *tin = T(od->ins[0]), *tw = T(od->ins[1]), *tout = T(od->outs[0]);
+            const TFLTensorDesc *tb = (od->n_in >= 3 && od->ins[2] >= 0) ? T(od->ins[2]) : NULL;
+            if (tw->ndim != 2 || tw->type != TFL_INT8 || !tfl_is_q8(tin) || !tfl_is_q8(tout)) return -1;
+            int out_c = tw->dims[0], in_c = tw->dims[1];
+            if (out_c < 1 || out_c > MWW_MAX_Q_CH || in_c < 1) return -1;
+            int64_t batch = tin->numel / in_c;
+            if (tfl_tensor_bytes(tout) < batch * out_c) return -1;
+            if (tout->n_scales < 1 || !tfl_scale_ok(tout->scales[0])) return -1;
+            return tfl_acc_fits(tin, tw, tb, out_c, in_c) ? 0 : -1;
+        }
+        case TFL_OP_LOGISTIC:
+        case TFL_OP_QUANTIZE: {
+            if (od->n_in < 1 || od->n_out < 1 || od->ins[0] < 0 || od->outs[0] < 0) return -1;
+            const TFLTensorDesc *tin = T(od->ins[0]), *tout = T(od->outs[0]);
+            if (tin->elem_size < 1 || tout->elem_size < 1) return -1;
+            return (tfl_tensor_bytes(tin) >= tin->numel && tfl_tensor_bytes(tout) >= tin->numel) ? 0 : -1;
+        }
+        case TFL_OP_RESHAPE: {
+            if (od->n_in < 1 || od->n_out < 1 || od->ins[0] < 0 || od->outs[0] < 0) return -1;
+            const TFLTensorDesc *tin = T(od->ins[0]), *tout = T(od->outs[0]);
+            return tfl_tensor_bytes(tout) >= (int64_t)tin->numel * tin->elem_size ? 0 : -1;
+        }
+        case TFL_OP_CONCAT: {
+            if (od->n_in < 1 || od->n_out < 1 || od->outs[0] < 0) return -1;
+            const TFLTensorDesc *tout = T(od->outs[0]);
+            int axis = od->axis;
+            if (axis < 0) axis += tout->ndim;
+            if (tout->ndim < 1 || axis < 0 || axis >= tout->ndim) return -1;
+            int64_t sum = 0;
+            for (int i = 0; i < od->n_in; i++) {
+                if (od->ins[i] < 0) return -1;
+                const TFLTensorDesc *tin = T(od->ins[i]);
+                if (tin->ndim != tout->ndim || tin->elem_size != tout->elem_size) return -1;
+                for (int d = 0; d < tout->ndim; d++) {
+                    if (d != axis && tin->dims[d] != tout->dims[d]) return -1;
+                }
+                sum += tin->dims[axis];
+            }
+            return sum == tout->dims[axis] ? 0 : -1;
+        }
+        case TFL_OP_SPLIT_V: {
+            if (od->n_in < 3 || od->n_out < 1 || od->ins[0] < 0 || od->ins[1] < 0 || od->ins[2] < 0) return -1;
+            const TFLTensorDesc *tin = T(od->ins[0]);
+            if (tin->ndim < 1 || tfl_tensor_bytes(T(od->ins[1])) < 4 * (int64_t)od->n_out ||
+                tfl_tensor_bytes(T(od->ins[2])) < 4) return -1;
+            for (int i = 0; i < od->n_out; i++) {
+                if (od->outs[i] < 0 || T(od->outs[i])->elem_size != tin->elem_size) return -1;
+            }
+            return 0;
+        }
+        case TFL_OP_STRIDED_SLICE: {
+            if (od->n_in < 4 || od->n_out < 1 || od->outs[0] < 0) return -1;
+            for (int i = 0; i < 4; i++) {
+                if (od->ins[i] < 0) return -1;
+            }
+            const TFLTensorDesc *tin = T(od->ins[0]), *tout = T(od->outs[0]);
+            if (tin->ndim < 1 || tout->elem_size != tin->elem_size) return -1;
+            for (int i = 1; i < 4; i++) {
+                const TFLTensorDesc *tp = T(od->ins[i]);
+                if (tp->type != TFL_INT32 || tfl_tensor_bytes(tp) < 4 * (int64_t)tin->ndim) return -1;
+                if (tp->is_const && ((uintptr_t)tp->const_data & 3u) != 0) return -1;
+            }
+            return 0;
+        }
+        case TFL_OP_READ_VARIABLE:
+            return (od->n_in >= 1 && od->n_out >= 1 && od->ins[0] >= 0 && od->outs[0] >= 0) ? 0 : -1;
+        case TFL_OP_ASSIGN_VARIABLE:
+            return (od->n_in >= 2 && od->ins[0] >= 0 && od->ins[1] >= 0) ? 0 : -1;
+        case TFL_OP_VAR_HANDLE:
+            return (od->n_out >= 1 && od->outs[0] >= 0) ? 0 : -1;
+        case TFL_OP_CALL_ONCE:
+            return (od->init_subgraph_idx >= 0 && od->init_subgraph_idx < m->n_subgraphs) ? 0 : -1;
+        default:
+            return -1;
+    }
+#undef T
+}
+
 static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
-    if (!data || size < 16 || memcmp(data + 4, "TFL3", 4) != 0) {
+    if (!data || size < 16 || size > 0x7FFFFFFFu || memcmp(data + 4, "TFL3", 4) != 0) {
         fprintf(stderr, "mww_tflite: invalid TFLite FlatBuffer magic\n");
         return -1;
     }
     m->data = data;
     m->size = size;
+    FBuf fbuf = { data, size, 0 };
+    FBuf *f = &fbuf;
 
-    uint32_t root = fb_u32(data, 0);
-    if (root + 4u > size) {
+    uint32_t root = fb_deref(f, 0);
+    if (f->bad) {
         fprintf(stderr, "mww_tflite: truncated FlatBuffer root\n");
         return -1;
     }
 
     /* Operator codes */
     uint32_t oc_ptr = 0, n_oc = 0;
-    fb_vec(data, root, 1, &oc_ptr, &n_oc);
+    fb_vec(f, root, 1, 4u, &oc_ptr, &n_oc);
     if (n_oc > MWW_MAX_OPCODES) {
         fprintf(stderr, "mww_tflite: too many opcodes (%u)\n", n_oc);
         return -1;
     }
     m->n_opcodes = (int)n_oc;
     for (uint32_t i = 0; i < n_oc; i++) {
-        uint32_t oc = fb_tbl_at(data, oc_ptr, i);
-        int dep = fb_u8_opt(data, oc, 0, 0);
-        int ext = (int)fb_i32_opt(data, oc, 3, 0);
+        uint32_t oc = fb_tbl_at(f, oc_ptr, i);
+        int dep = fb_u8_opt(f, oc, 0, 0);
+        int ext = (int)fb_i32_opt(f, oc, 3, 0);
         m->opcodes[i] = ext ? ext : dep;
     }
 
     /* Buffers table */
     uint32_t bufs_ptr = 0, n_bufs = 0;
-    fb_vec(data, root, 4, &bufs_ptr, &n_bufs);
+    fb_vec(f, root, 4, 4u, &bufs_ptr, &n_bufs);
 
     /* Subgraphs */
     uint32_t sgs_ptr = 0, n_sgs = 0;
-    fb_vec(data, root, 2, &sgs_ptr, &n_sgs);
+    fb_vec(f, root, 2, 4u, &sgs_ptr, &n_sgs);
+    if (f->bad) goto malformed;
     if (n_sgs == 0 || n_sgs > MWW_MAX_SUBGRAPHS) {
         fprintf(stderr, "mww_tflite: unsupported subgraph count (%u)\n", n_sgs);
         return -1;
@@ -420,11 +661,11 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
 
     for (uint32_t s = 0; s < n_sgs; s++) {
         TFLSubgraph *sg = &m->subgraphs[s];
-        uint32_t sg_tbl = sgs_ptr + 4u * s + fb_u32(data, sgs_ptr + 4u * s);
+        uint32_t sg_tbl = fb_tbl_at(f, sgs_ptr, s);
 
         /* Tensors */
         uint32_t ts_ptr = 0, n_ts = 0;
-        fb_vec(data, sg_tbl, 0, &ts_ptr, &n_ts);
+        fb_vec(f, sg_tbl, 0, 4u, &ts_ptr, &n_ts);
         if (n_ts > MWW_MAX_TENSORS) {
             fprintf(stderr, "mww_tflite: too many tensors (%u)\n", n_ts);
             return -1;
@@ -434,53 +675,67 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
 
         for (uint32_t i = 0; i < n_ts; i++) {
             TFLTensorDesc *td = &sg->tensors[i];
-            uint32_t t_tbl = ts_ptr + 4u * i + fb_u32(data, ts_ptr + 4u * i);
+            uint32_t t_tbl = fb_tbl_at(f, ts_ptr, i);
 
             uint32_t sh_ptr = 0, sh_len = 0;
-            fb_vec(data, t_tbl, 0, &sh_ptr, &sh_len);
-            td->ndim = (int)(sh_len <= MWW_MAX_DIMS ? sh_len : MWW_MAX_DIMS);
-            int numel = (td->ndim > 0) ? 1 : 0;
-            for (int d = 0; d < td->ndim; d++) {
-                td->dims[d] = fb_i32(data, sh_ptr + 4u * (uint32_t)d);
-                numel *= td->dims[d];
+            fb_vec(f, t_tbl, 0, 4u, &sh_ptr, &sh_len);
+            if (sh_len > MWW_MAX_DIMS) {
+                fprintf(stderr, "mww_tflite: tensor rank %u unsupported\n", sh_len);
+                return -1;
             }
-            td->numel = numel;
+            td->ndim = (int)sh_len;
+            int64_t numel = (td->ndim > 0) ? 1 : 0;
+            for (int d = 0; d < td->ndim; d++) {
+                td->dims[d] = fb_i32(f, sh_ptr + 4u * (uint32_t)d);
+                if (td->dims[d] < 0) goto malformed;
+                numel *= td->dims[d];
+                if (numel > MWW_MAX_NUMEL) goto malformed;
+            }
+            td->numel = (int)numel;
 
-            uint32_t f_tp = fb_field_off(data, t_tbl, 1);
-            td->type = f_tp ? (int)data[f_tp] : TFL_FLOAT32;
+            uint32_t f_tp = fb_field_off(f, t_tbl, 1, 1u);
+            td->type = f_tp ? (int)fb_u8(f, f_tp) : TFL_FLOAT32;
             td->elem_size = tfl_elem_size(td->type);
 
-            uint32_t f_buf = fb_field_off(data, t_tbl, 2);
-            uint32_t bi = f_buf ? fb_u32(data, f_buf) : 0u;
+            uint32_t f_buf = fb_field_off(f, t_tbl, 2, 4u);
+            uint32_t bi = f_buf ? fb_u32(f, f_buf) : 0u;
             if (bi < n_bufs) {
-                uint32_t b_tbl = bufs_ptr + 4u * bi + fb_u32(data, bufs_ptr + 4u * bi);
+                uint32_t b_tbl = fb_tbl_at(f, bufs_ptr, bi);
                 uint32_t bp = 0, bn = 0;
-                fb_vec(data, b_tbl, 0, &bp, &bn);
+                fb_vec(f, b_tbl, 0, 1u, &bp, &bn);
                 if (bn > 0) {
                     td->is_const = 1;
                     td->const_data = data + bp;
                     td->const_bytes = bn;
+                    /* Weights/biases are read in place: require full size and natural alignment. */
+                    uintptr_t align = td->elem_size >= 4 ? 4u : (uintptr_t)(td->elem_size > 0 ? td->elem_size : 1);
+                    if ((int64_t)bn < numel * td->elem_size || ((uintptr_t)td->const_data & (align - 1u)) != 0) {
+                        fprintf(stderr, "mww_tflite: tensor %u buffer too small or misaligned\n", i);
+                        return -1;
+                    }
                 }
             }
 
             /* Quantization parameters */
-            uint32_t f_qp = fb_field_off(data, t_tbl, 4);
+            uint32_t f_qp = fb_field_off(f, t_tbl, 4, 4u);
             if (f_qp) {
-                uint32_t q_tbl = f_qp + fb_u32(data, f_qp);
+                uint32_t q_tbl = fb_deref(f, f_qp);
                 uint32_t sp = 0, sn = 0;
-                fb_vec(data, q_tbl, 2, &sp, &sn);
+                fb_vec(f, q_tbl, 2, 4u, &sp, &sn);
                 uint32_t zp = 0, zn = 0;
-                fb_vec(data, q_tbl, 3, &zp, &zn);
-                uint32_t f_qd = fb_field_off(data, q_tbl, 5);
-                td->quant_dim = f_qd ? fb_i32(data, f_qd) : 0;
+                fb_vec(f, q_tbl, 3, 8u, &zp, &zn);
+                uint32_t f_qd = fb_field_off(f, q_tbl, 5, 4u);
+                td->quant_dim = f_qd ? fb_i32(f, f_qd) : 0;
                 if (sn > MWW_MAX_Q_CH) {
                     fprintf(stderr, "mww_tflite: too many quant channels (%u)\n", sn);
                     return -1;
                 }
                 td->n_scales = (int)sn;
                 for (uint32_t k = 0; k < sn; k++) {
-                    td->scales[k] = fb_f32(data, sp + 4u * k);
-                    td->zero_points[k] = (k < zn) ? (int32_t)fb_i64(data, zp + 8u * k) : 0;
+                    td->scales[k] = fb_f32(f, sp + 4u * k);
+                    int64_t z = (k < zn) ? fb_i64(f, zp + 8u * k) : 0;
+                    if (z < -MWW_MAX_ZP - 1 || z > MWW_MAX_ZP) goto malformed;
+                    td->zero_points[k] = (int32_t)z;
                 }
             }
 
@@ -489,22 +744,29 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
                 arena = (arena + 15u) & ~(size_t)15u;
                 td->arena_offset = arena;
                 arena += (size_t)td->numel * (size_t)td->elem_size;
+                if (arena > 1024u * 1024u) {
+                    fprintf(stderr, "mww_tflite: arena too large (%zu)\n", arena);
+                    return -1;
+                }
             }
+            if (f->bad) goto malformed;
         }
         sg->arena_bytes = (arena + 15u) & ~(size_t)15u;
 
         /* Subgraph inputs/outputs */
         uint32_t ins_ptr = 0, n_ins = 0;
-        fb_vec(data, sg_tbl, 1, &ins_ptr, &n_ins);
-        sg->input_tensor = (n_ins > 0) ? fb_i32(data, ins_ptr) : -1;
+        fb_vec(f, sg_tbl, 1, 4u, &ins_ptr, &n_ins);
+        sg->input_tensor = (n_ins > 0) ? fb_i32(f, ins_ptr) : -1;
 
         uint32_t outs_ptr = 0, n_outs = 0;
-        fb_vec(data, sg_tbl, 2, &outs_ptr, &n_outs);
-        sg->output_tensor = (n_outs > 0) ? fb_i32(data, outs_ptr) : -1;
+        fb_vec(f, sg_tbl, 2, 4u, &outs_ptr, &n_outs);
+        sg->output_tensor = (n_outs > 0) ? fb_i32(f, outs_ptr) : -1;
+        if (sg->input_tensor < -1 || sg->input_tensor >= sg->n_tensors ||
+            sg->output_tensor < -1 || sg->output_tensor >= sg->n_tensors) goto malformed;
 
         /* Operators */
         uint32_t ops_ptr = 0, n_ops = 0;
-        fb_vec(data, sg_tbl, 3, &ops_ptr, &n_ops);
+        fb_vec(f, sg_tbl, 3, 4u, &ops_ptr, &n_ops);
         if (n_ops > MWW_MAX_OPS) {
             fprintf(stderr, "mww_tflite: too many ops (%u)\n", n_ops);
             return -1;
@@ -513,66 +775,77 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
 
         for (uint32_t o = 0; o < n_ops; o++) {
             TFLOpDesc *od = &sg->ops[o];
-            uint32_t op_tbl = ops_ptr + 4u * o + fb_u32(data, ops_ptr + 4u * o);
-            uint32_t f_oci = fb_field_off(data, op_tbl, 0);
-            uint32_t oci = f_oci ? fb_u32(data, f_oci) : 0u;
+            uint32_t op_tbl = fb_tbl_at(f, ops_ptr, o);
+            uint32_t f_oci = fb_field_off(f, op_tbl, 0, 4u);
+            uint32_t oci = f_oci ? fb_u32(f, f_oci) : 0u;
             od->opcode = (oci < n_oc) ? m->opcodes[oci] : -1;
 
+            /* Every tensor index must be -1 (optional) or name a tensor of this subgraph. */
             uint32_t ip = 0, in_n = 0;
-            fb_vec(data, op_tbl, 1, &ip, &in_n);
-            od->n_in = (int)(in_n <= MWW_MAX_OP_IO ? in_n : MWW_MAX_OP_IO);
-            for (int k = 0; k < od->n_in; k++) od->ins[k] = fb_i32(data, ip + 4u * (uint32_t)k);
-
+            fb_vec(f, op_tbl, 1, 4u, &ip, &in_n);
             uint32_t op_p = 0, out_n = 0;
-            fb_vec(data, op_tbl, 2, &op_p, &out_n);
-            od->n_out = (int)(out_n <= MWW_MAX_OP_IO ? out_n : MWW_MAX_OP_IO);
-            for (int k = 0; k < od->n_out; k++) od->outs[k] = fb_i32(data, op_p + 4u * (uint32_t)k);
+            fb_vec(f, op_tbl, 2, 4u, &op_p, &out_n);
+            if (in_n > MWW_MAX_OP_IO || out_n > MWW_MAX_OP_IO) {
+                fprintf(stderr, "mww_tflite: op %u has too many inputs/outputs\n", o);
+                return -1;
+            }
+            od->n_in = (int)in_n;
+            od->n_out = (int)out_n;
+            for (int k = 0; k < od->n_in; k++) {
+                od->ins[k] = fb_i32(f, ip + 4u * (uint32_t)k);
+                if (od->ins[k] < -1 || od->ins[k] >= sg->n_tensors) goto malformed;
+            }
+            for (int k = 0; k < od->n_out; k++) {
+                od->outs[k] = fb_i32(f, op_p + 4u * (uint32_t)k);
+                if (od->outs[k] < -1 || od->outs[k] >= sg->n_tensors) goto malformed;
+            }
 
             od->stride_h = 1; od->stride_w = 1;
             od->dilation_h = 1; od->dilation_w = 1;
             od->depth_mult = 1;
             od->var_id = -1;
 
-            uint32_t f_bo = fb_field_off(data, op_tbl, 4);
+            uint32_t f_bo = fb_field_off(f, op_tbl, 4, 4u);
             if (f_bo) {
-                uint32_t bo = f_bo + fb_u32(data, f_bo);
+                uint32_t bo = fb_deref(f, f_bo);
+                if (f->bad) goto malformed;
                 switch (od->opcode) {
                     case TFL_OP_CONV_2D:
-                        od->pad        = fb_u8_opt(data, bo, 0, 0);
-                        od->stride_w   = fb_i32_opt(data, bo, 1, 1);
-                        od->stride_h   = fb_i32_opt(data, bo, 2, 1);
-                        od->act        = fb_u8_opt(data, bo, 3, 0);
-                        od->dilation_w = fb_i32_opt(data, bo, 4, 1);
-                        od->dilation_h = fb_i32_opt(data, bo, 5, 1);
+                        od->pad        = fb_u8_opt(f, bo, 0, 0);
+                        od->stride_w   = fb_i32_opt(f, bo, 1, 1);
+                        od->stride_h   = fb_i32_opt(f, bo, 2, 1);
+                        od->act        = fb_u8_opt(f, bo, 3, 0);
+                        od->dilation_w = fb_i32_opt(f, bo, 4, 1);
+                        od->dilation_h = fb_i32_opt(f, bo, 5, 1);
                         break;
                     case TFL_OP_DEPTHWISE_CONV:
-                        od->pad        = fb_u8_opt(data, bo, 0, 0);
-                        od->stride_w   = fb_i32_opt(data, bo, 1, 1);
-                        od->stride_h   = fb_i32_opt(data, bo, 2, 1);
-                        od->depth_mult = fb_i32_opt(data, bo, 3, 1);
-                        od->act        = fb_u8_opt(data, bo, 4, 0);
-                        od->dilation_w = fb_i32_opt(data, bo, 5, 1);
-                        od->dilation_h = fb_i32_opt(data, bo, 6, 1);
+                        od->pad        = fb_u8_opt(f, bo, 0, 0);
+                        od->stride_w   = fb_i32_opt(f, bo, 1, 1);
+                        od->stride_h   = fb_i32_opt(f, bo, 2, 1);
+                        od->depth_mult = fb_i32_opt(f, bo, 3, 1);
+                        od->act        = fb_u8_opt(f, bo, 4, 0);
+                        od->dilation_w = fb_i32_opt(f, bo, 5, 1);
+                        od->dilation_h = fb_i32_opt(f, bo, 6, 1);
                         break;
                     case TFL_OP_CONCAT:
-                        od->axis = fb_i32_opt(data, bo, 0, 0);
-                        od->act  = fb_u8_opt(data, bo, 1, 0);
+                        od->axis = fb_i32_opt(f, bo, 0, 0);
+                        od->act  = fb_u8_opt(f, bo, 1, 0);
                         break;
                     case TFL_OP_STRIDED_SLICE:
-                        od->begin_mask       = fb_i32_opt(data, bo, 0, 0);
-                        od->end_mask         = fb_i32_opt(data, bo, 1, 0);
-                        od->shrink_axis_mask = fb_i32_opt(data, bo, 4, 0);
+                        od->begin_mask       = fb_i32_opt(f, bo, 0, 0);
+                        od->end_mask         = fb_i32_opt(f, bo, 1, 0);
+                        od->shrink_axis_mask = fb_i32_opt(f, bo, 4, 0);
                         break;
                     case TFL_OP_FULLY_CONNECTED:
-                        od->act = fb_u8_opt(data, bo, 0, 0);
+                        od->act = fb_u8_opt(f, bo, 0, 0);
                         break;
                     case TFL_OP_CALL_ONCE:
-                        od->init_subgraph_idx = fb_i32_opt(data, bo, 0, 0);
+                        od->init_subgraph_idx = fb_i32_opt(f, bo, 0, 0);
                         break;
                     case TFL_OP_VAR_HANDLE: {
                         char c_name[48], s_name[48], full[96];
-                        fb_str(data, bo, 0, c_name, sizeof(c_name));
-                        fb_str(data, bo, 1, s_name, sizeof(s_name));
+                        fb_str(f, bo, 0, c_name, sizeof(c_name));
+                        fb_str(f, bo, 1, s_name, sizeof(s_name));
                         snprintf(full, sizeof(full), "%s/%s", c_name, s_name);
                         od->var_id = mww_model_find_or_add_var(m, full);
                         break;
@@ -581,8 +854,14 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
                         break;
                 }
             }
+            if (f->bad) goto malformed;
+            if (tfl_validate_op(m, sg, od) != 0) {
+                fprintf(stderr, "mww_tflite: unsupported or inconsistent op %u (opcode %d)\n", o, od->opcode);
+                return -1;
+            }
         }
     }
+    if (f->bad) goto malformed;
 
     /* Determine variable buffer sizes + pre-resolve var_ids & precompute Conv2D/FC eff_bias */
     for (int s = 0; s < m->n_subgraphs; s++) {
@@ -593,7 +872,9 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
             TFLOpDesc *od = &sg->ops[o];
             od->resolved_var_id = -1;
             if (od->opcode == TFL_OP_VAR_HANDLE && od->n_out >= 1) {
-                res_to_var[od->outs[0]] = od->var_id;
+                int ri = od->outs[0];
+                if (ri < 0 || ri >= sg->n_tensors || ri >= MWW_MAX_TENSORS) goto malformed;
+                res_to_var[ri] = od->var_id;
             } else if (od->opcode == TFL_OP_ASSIGN_VARIABLE && od->n_in >= 2) {
                 int vid = res_to_var[od->ins[0]];
                 od->resolved_var_id = vid;
@@ -676,36 +957,6 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
         v_off += m->var_bytes[v];
     }
     m->total_var_bytes = (v_off + 15u) & ~(size_t)15u;
-
-    /* Validate that all ops are supported and input/output tensors match microWakeWord */
-    for (int s = 0; s < m->n_subgraphs; s++) {
-        const TFLSubgraph *sg = &m->subgraphs[s];
-        if (sg->arena_bytes > 1024u * 1024u) {
-            fprintf(stderr, "mww_tflite: arena too large (%zu)\n", sg->arena_bytes);
-            return -1;
-        }
-        for (int o = 0; o < sg->n_ops; o++) {
-            switch (sg->ops[o].opcode) {
-                case TFL_OP_CONCAT:
-                case TFL_OP_CONV_2D:
-                case TFL_OP_DEPTHWISE_CONV:
-                case TFL_OP_FULLY_CONNECTED:
-                case TFL_OP_LOGISTIC:
-                case TFL_OP_RESHAPE:
-                case TFL_OP_STRIDED_SLICE:
-                case TFL_OP_SPLIT_V:
-                case TFL_OP_QUANTIZE:
-                case TFL_OP_CALL_ONCE:
-                case TFL_OP_VAR_HANDLE:
-                case TFL_OP_READ_VARIABLE:
-                case TFL_OP_ASSIGN_VARIABLE:
-                    break;
-                default:
-                    fprintf(stderr, "mww_tflite: unsupported opcode %d\n", sg->ops[o].opcode);
-                    return -1;
-            }
-        }
-    }
     if (m->total_var_bytes > 256u * 1024u) {
         fprintf(stderr, "mww_tflite: var state too large (%zu)\n", m->total_var_bytes);
         return -1;
@@ -728,7 +979,7 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
     m->output_zp = (tout->n_scales > 0) ? tout->zero_points[0] : 0;
     m->output_type = tout->type;
     if (m->input_features != MWW_CHANNELS || m->input_stride < 1 || m->input_stride > 8 ||
-        tin->numel != m->input_stride * MWW_CHANNELS || tout->numel != 1 ||
+        tin->numel != m->input_stride * MWW_CHANNELS || tout->numel != 1 || tin->is_const ||
         (m->input_type != TFL_INT8 && m->input_type != TFL_UINT8) ||
         (m->output_type != TFL_INT8 && m->output_type != TFL_UINT8)) {
         fprintf(stderr, "mww_tflite: incompatible IO shape/type (stride=%d feat=%d out=%d)\n",
@@ -805,6 +1056,10 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
 
     m->valid = 1;
     return 0;
+
+malformed:
+    fprintf(stderr, "mww_tflite: malformed FlatBuffer\n");
+    return -1;
 }
 
 /* Parse a heap-allocated .tflite buffer and take ownership of owned_buf (freed on error or mww_model_free). */
@@ -821,6 +1076,16 @@ static int mww_model_load_owned_buffer(MWWModel *m, uint8_t *owned_buf, size_t l
         return -1;
     }
     return 0;
+}
+
+/* Copy and parse an untrusted .tflite buffer; the caller keeps ownership of data. */
+static int mww_model_load_buffer(MWWModel *m, const uint8_t *data, size_t len) {
+    memset(m, 0, sizeof(*m));
+    if (!data || len < 64u || len > 0x7FFFFFFFu) return -1;
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) return -1;
+    memcpy(copy, data, len);
+    return mww_model_load_owned_buffer(m, copy, len);
 }
 
 #ifndef ASP_DAEMON_ONLY
@@ -884,6 +1149,15 @@ static inline int32_t tfl_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
     return v;
 }
 
+/* Round to nearest; saturates at +-2^30 and maps NaN to 0 so a hostile scale cannot push
+ * q + zero_point past int32 (identical to lrintf for every in-range value). */
+static inline int32_t tfl_round_f32(float x) {
+    if (!(x == x)) return 0;
+    if (x > 1073741824.0f) x = 1073741824.0f;
+    else if (x < -1073741824.0f) x = -1073741824.0f;
+    return (int32_t)lrintf(x);
+}
+
 static inline void tfl_act_bounds(int act, int type, float out_scale, int32_t out_zp,
                                   int32_t *lo_out, int32_t *hi_out) {
     int32_t lo = (type == TFL_UINT8) ? 0 : -128;
@@ -892,21 +1166,16 @@ static inline void tfl_act_bounds(int act, int type, float out_scale, int32_t ou
         if (out_zp > lo) lo = out_zp;
     } else if (act == TFL_ACT_RELU6) {
         if (out_zp > lo) lo = out_zp;
-        int32_t six = out_zp + (int32_t)lrintf(6.0f / out_scale);
+        int32_t six = out_zp + tfl_round_f32(6.0f / out_scale);
         if (six < hi) hi = six;
     } else if (act == TFL_ACT_RELU1) {
-        int32_t m1 = out_zp + (int32_t)lrintf(-1.0f / out_scale);
-        int32_t p1 = out_zp + (int32_t)lrintf(1.0f / out_scale);
+        int32_t m1 = out_zp + tfl_round_f32(-1.0f / out_scale);
+        int32_t p1 = out_zp + tfl_round_f32(1.0f / out_scale);
         if (m1 > lo) lo = m1;
         if (p1 < hi) hi = p1;
     }
     *lo_out = lo;
     *hi_out = hi;
-}
-
-static inline int32_t tfl_round_f32(float x) {
-    /* Round half away from zero / nearest matching TFLite MultiplyByQuantizedMultiplier closely */
-    return (int32_t)lrintf(x);
 }
 
 /* 4-channel NEON requantize + clamp -> 4 contiguous int8 outputs */
@@ -978,7 +1247,8 @@ static void tfl_op_split_v(MWWInstance *inst, const TFLSubgraph *sg, const TFLOp
     int in_axis_bytes = tin->dims[axis] * inner;
 
     int splits[MWW_MAX_OP_IO];
-    int infer_idx = -1, known_sum = 0;
+    int infer_idx = -1;
+    int64_t known_sum = 0;
     for (int i = 0; i < od->n_out; i++) {
         int32_t sv = 0;
         memcpy(&sv, sp_p + (size_t)i * 4u, sizeof(sv));
@@ -986,7 +1256,19 @@ static void tfl_op_split_v(MWWInstance *inst, const TFLSubgraph *sg, const TFLOp
         if (splits[i] == -1) infer_idx = i;
         else known_sum += splits[i];
     }
-    if (infer_idx >= 0) splits[infer_idx] = tin->dims[axis] - known_sum;
+    if (infer_idx >= 0) {
+        int64_t rest = (int64_t)tin->dims[axis] - known_sum;
+        if (rest < 0 || rest > tin->dims[axis]) return;
+        splits[infer_idx] = (int)rest;
+    }
+    /* Split sizes are tensor data: reject any set that would read or write out of bounds. */
+    int64_t total = 0;
+    for (int i = 0; i < od->n_out; i++) {
+        if (splits[i] < 0) return;
+        total += splits[i];
+        if ((int64_t)outer * splits[i] * inner > tfl_tensor_bytes(&sg->tensors[od->outs[i]])) return;
+    }
+    if (total > tin->dims[axis]) return;
 
     int src_axis_off = 0;
     for (int i = 0; i < od->n_out; i++) {
@@ -1043,6 +1325,16 @@ static void tfl_op_strided_slice(MWWInstance *inst, const TFLSubgraph *sg, const
             if (e[d] > dim) e[d] = dim;
         }
     }
+
+    /* Begin/end/strides are tensor data: require positive strides, in-range ends, and an
+     * output that fits; strides above the dim are equivalent to the dim. */
+    int64_t count = 1;
+    for (int d = 0; d < 4; d++) {
+        if (st[d] < 1 || e[d] > idims[d]) return;
+        if (st[d] > idims[d]) st[d] = idims[d] > 0 ? idims[d] : 1;
+        count *= (e[d] > b[d]) ? ((int64_t)e[d] - b[d] + st[d] - 1) / st[d] : 0;
+    }
+    if (count == 0 || count * tin->elem_size > tfl_tensor_bytes(tout)) return;
 
     const uint8_t *in_p = tfl_tensor_ptr(inst, tin);
     uint8_t *out_p = tfl_tensor_ptr(inst, tout);

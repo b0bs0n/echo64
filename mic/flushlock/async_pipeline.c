@@ -44,7 +44,7 @@ typedef struct {
     float ref_hp[STFT_H];
     int64_t sample_cursor;
     double ref_peak_rms;
-    int bg_frame_count;
+    int64_t bg_frame_count;
     bool quiet_idle;
     bool is_locked;
 } AsyncWWPacket;
@@ -58,7 +58,7 @@ typedef struct {
     double scores[MAX_SCAN_BEAMS];
     int64_t sample_cursor;
     double ref_peak_rms;
-    int bg_frame_count;
+    int64_t bg_frame_count;
     int ww_sw;
     int ww_stride;
     double ww_th;
@@ -100,8 +100,8 @@ typedef struct {
     pthread_mutex_t m10_mu;
     c64 w_omni_snap[STFT_F][MAX_MICS];
     uint32_t w_omni_gen;
-    int bg_updates_snap;
-    int echo_resid_updates_snap;
+    int64_t bg_updates_snap;
+    int64_t echo_resid_updates_snap;
     double tr_bg_sb_snap;
     int64_t bg_freeze_until_sample;
     bool has_pending_lock;
@@ -503,8 +503,9 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
             ? 0.0
             : (0.005 * (double)stride * (double)(sw > 1 ? (sw - 1) : 0));
         int extra_delay_frames = (int)llround(mww_gd_s * (double)p->sr / (double)STFT_H);
-        int lag_frames = s->frame_count - msg->bg_frame_count;
-        if (lag_frames < 0) lag_frames = 0;
+        int64_t lag64 = s->frame_count - msg->bg_frame_count;
+        /* Lags past the STFT ring are equivalent; cap keeps the int sum below safe. */
+        int lag_frames = lag64 < 0 ? 0 : (lag64 > 1000000 ? 1000000 : (int)lag64);
         int confirm_frames = p->cfg.wakeword.instant_trigger
             ? 0
             : (p->cfg.wakeword.peak_confirm_chunks * p->hops_per_ww_chunk);
@@ -942,8 +943,8 @@ static bool async_pipeline_process_hop(
 
     /* 1. Pull latest lightweight BG snapshot & any ready LockCommit / Trigger from Thread 1 */
     bool trig_fired = false;
-    int bg_updates_snap = 0;
-    int echo_resid_updates_snap = 0;
+    int64_t bg_updates_snap = 0;
+    int64_t echo_resid_updates_snap = 0;
     double tr_bg_sb_snap = 1e-8;
     int64_t bg_freeze_until = -1;
 

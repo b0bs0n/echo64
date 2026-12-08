@@ -61,9 +61,10 @@ test_echo_mic_dsp: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h $(FL_DEPS) 
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=3 \
 		test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
 
-test-unit: test_echo_mic_ring test_echo_mic_dsp
+test-unit: test_echo_mic_ring test_echo_mic_dsp $(TB)/test_w1_safety
 	./test_echo_mic_ring
 	./test_echo_mic_dsp
+	./$(TB)/test_w1_safety
 
 test: all test-unit
 	python3 test_echo_mic_e2e.py
@@ -86,6 +87,11 @@ $(TB)/fl_replay_fast: $(FL_REPLAY_SRC) echo_mic_dsp.h $(FL_DEPS) echo_mic_abi.h 
 $(TB)/test_echo_mic_dsp_fast: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h $(FL_DEPS) echo_mic_abi.h | $(TB)
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=3 \
 		test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
+
+# Counter-wrap + .tflite fuzz safety test; any sanitizer report aborts.
+$(TB)/test_w1_safety: tests/test_w1_safety.c $(FL_DEPS) echo_mic_abi.h | $(TB)
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -fno-sanitize-recover=all -DFL_LOCKSTEP -DMAX_MICS=3 \
+		tests/test_w1_safety.c -lm -lpthread -o $@
 
 $(TB)/test_mixer_plan: tests/test_mixer_plan.c echo_mic_hw.c echo_mic_hw.h echo_mic_abi.h $(MIXER_SHIM_DEPS) | $(TB)
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DECHO_MIC_USE_ALSA $(MIXER_SHIM_INC) tests/test_mixer_plan.c -lm -lpthread -o $@

@@ -262,12 +262,12 @@ typedef struct {
     c64 Z_wpe_ring[STFT_RING_LEN][STFT_F][MAX_MICS];
     double echo_pwr_ring[STFT_RING_LEN][STFT_F];
     int ring_ptr;
-    int frame_count;
+    int64_t frame_count;            /* 64-bit: 32-bit hop counters overflow after ~397 days */
 
     /* Compact RT ring for locked WPD lags (owned exclusively by RT thread in async mode) */
     c64 Z_wpe_rt_ring[16][STFT_F][MAX_MICS];
     int rt_ring_ptr;
-    int rt_frame_count;
+    int64_t rt_frame_count;
 
     CausalMultiChannelWPE wpe;
 
@@ -285,11 +285,11 @@ typedef struct {
     c64 *R_bg_wpd_locked; /* [STFT_F * Kl * Kl] tightly packed (lower triangle maintained) */
 
     c64 R_echo_1[STFT_F][MAX_MICS * MAX_MICS];
-    int echo_resid_updates;
+    int64_t echo_resid_updates;
     double scan_res_gain[STFT_F][MAX_SCAN_BEAMS];
     double scan_echo_ema[STFT_F];
-    int bg_updates;
-    int bg_elevated_frames;
+    int64_t bg_updates;
+    int64_t bg_elevated_frames;
 
     c64 W_scan[STFT_F][MAX_SCAN_BEAMS][MAX_WPD_DIM];
 #if BF_HAVE_FP16
@@ -318,7 +318,7 @@ typedef struct {
     double last_off_axis_prob;
     double last_tar_rel;
     int on_axis_hangover;
-    int off_axis_sustained_frames;
+    int64_t off_axis_sustained_frames;
     int off_axis_sustained_thresh;
     double w_norm2_med;
 
@@ -1015,7 +1015,7 @@ static DOAEstimate spatial_lock_from_wakeword(
     size_t ks2 = (size_t)Ks * (size_t)Ks;
     int ww_frames = (int)llround(s->cfg.ww_window_s * (double)s->geom.sample_rate / (double)STFT_H);
     int end_margin = (int)llround(s->cfg.ww_end_margin_s * (double)s->geom.sample_rate / (double)STFT_H) + pause_frames_after_peak;
-    int avail = s->frame_count < (s->ring_len - s->max_lag) ? s->frame_count : (s->ring_len - s->max_lag);
+    int avail = s->frame_count < (s->ring_len - s->max_lag) ? (int)s->frame_count : (s->ring_len - s->max_lag);
     int max_eo = avail - 8;
     if (max_eo < 0) max_eo = 0;
     int end_offset = end_margin < max_eo ? end_margin : max_eo;
@@ -1312,7 +1312,7 @@ static DOAEstimate spatial_lock_from_external_trigger(SpatialFrontEnd *s) {
     int Ks = s->K_scan;
     size_t ks2 = (size_t)Ks * (size_t)Ks;
     int ww_frames = (int)llround(s->cfg.ww_window_s * (double)s->geom.sample_rate / (double)STFT_H);
-    int avail = s->frame_count < (s->ring_len - s->max_lag) ? s->frame_count : (s->ring_len - s->max_lag);
+    int avail = s->frame_count < (s->ring_len - s->max_lag) ? (int)s->frame_count : (s->ring_len - s->max_lag);
     int n_use = avail < ww_frames ? avail : ww_frames;
     if (n_use < 4) {
         DOAEstimate empty;
@@ -1587,8 +1587,8 @@ static void spatial_rt_step(
     const double *echo_hop,
     bool freeze_bg,
     bool skip_wpe,
-    int bg_updates_snap,
-    int echo_resid_updates_snap,
+    int64_t bg_updates_snap,
+    int64_t echo_resid_updates_snap,
     const c64 w_omni_snap[STFT_F][MAX_MICS],
     double tr_bg_sb_snap,
     int *boot_req_out, /* 0=none, 1=full boot, 2=0.25 blend */

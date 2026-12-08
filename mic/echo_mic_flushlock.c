@@ -190,9 +190,7 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 
 	/* Normalize live ADC PGA gain back to the 0 dB (~-91 dBFS floor) operating point
 	 * so quiet-room linear bypass (nr_wet), wake AGC, SRP, and echo gates match offline tuning. */
-	int eff_db = ctrl->mic_gain_db;
-	if (eff_db < 0) eff_db = 0;
-	if (eff_db > 59) eff_db = 59;
+	int eff_db = echo_mic_clamp_gain_db(ctrl->mic_gain_db);
 	double mic_norm = pow(10.0, -(double)eff_db / 20.0);
 	double inv_mic_norm = 1.0 / mic_norm;
 
@@ -201,7 +199,7 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 
 	bool want_muted = ctrl->muted != 0;
 	bool wake_en = ctrl->enable_wake && !want_muted && g_loaded_model_gen > 0 && !g_model_parse_err;
-	async_pipeline_set_ctrl(&g_fl_async, wake_en, ctrl->wake_threshold);
+	async_pipeline_set_ctrl(&g_fl_async, wake_en, echo_mic_clamp_threshold(ctrl->wake_threshold));
 
 	/* Track playback reference presence (1 s holdover). */
 	double ref_eff[ECHO_MIC_CLEAN_BLOCK];

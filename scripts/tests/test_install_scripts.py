@@ -4,14 +4,20 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import importlib.util
+import io
+import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -352,6 +358,181 @@ class TestInstallUsb(unittest.TestCase):
             self.assertEqual(bytes(mock._remote_files["/tmp/e64/payload.bin"]), payload)
         con.close()
         self.assertTrue(mock.closed)
+
+
+class FakeInstallConsole:
+    """Scripted installer console: one cannoli ubi0 with uboot_a/boot_a/system_a and no tee volumes."""
+
+    port_path = "/dev/fake-gadget"
+
+    def __init__(self, orig_uboot: bytes) -> None:
+        self.orig_uboot = orig_uboot
+        self.closed = False
+
+    def checked(self, cmd: str, what: str, timeout_s: float = 60.0) -> str:
+        if "/proc/device-tree/compatible" in cmd:
+            return "amazon,cannoli"
+        if "ro_mode" in cmd:
+            return "0"
+        if cmd.startswith("command -v"):
+            return "/usr/sbin/ubiupdatevol"
+        if "/sys/class/ubi/ubi0/ubi0_*" in cmd:
+            return (
+                f"ubi0_0 uboot_a {len(self.orig_uboot)} 4 258048 0\n"
+                "ubi0_7 boot_a 4096 53 258048 0\n"
+                "ubi0_9 system_a 4096 508 258048 0\n"
+            )
+        return ""
+
+    def run(self, cmd: str, timeout_s: float = 60.0) -> tuple[int, str]:
+        return 0, ""
+
+    def pull_volume(self, dev_node: str, size_bytes: int, dest: Path, chunk_bytes: int = 0) -> str:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(self.orig_uboot[:size_bytes])
+        return hashlib.sha256(self.orig_uboot[:size_bytes]).hexdigest()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestInstallNoBackupRollback(unittest.TestCase):
+    """--no-backup keeps the only uboot_a rollback copy when flashing fails partway."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.cwd = self.root / "cwd"
+        self.tmp = self.root / "tmp"
+        self.cwd.mkdir()
+        self.tmp.mkdir()
+        spec = inst.BOARDS["cannoli"]
+        dtb = build_minimal_fdt(
+            [("", [], [("chosen", [("echo64,install-mode", struct.pack(">I", 0))], [])])]
+        )
+        fit = build_minimal_fdt(
+            [("", [], [("images", [], [("fdt-1", [("data", dtb)], [])])])]
+        )
+        self.boot = self.root / "boot.itb"
+        self.boot.write_bytes(fit)
+        self.system = self.root / "system.sqfs"
+        self.system.write_bytes(b"hsqs" + b"\0" * 4092)
+        self.uboot = self.root / "uboot_a.img"
+        self.uboot.write_bytes(
+            make_synthetic_uboot(
+                payload_len=spec.uboot_payload_len, hash_at=spec.uboot_hash_at, unlock_bytes=inst.UNLOCK_NEW
+            )
+        )
+        # Synthetic "original" uboot_a on the unit, distinct from the new image.
+        self.orig_uboot = bytes((i * 31 + 7) & 0xFF for i in range(inst.UBOOT_SIZE))
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _run_main(self, fail_on: str | None) -> tuple[BaseException | None, str, list[str]]:
+        con = FakeInstallConsole(self.orig_uboot)
+        flashed: list[str] = []
+
+        def fake_flash(_con, _dev, vol_name, _local, _stage, *, rollback_file=None):
+            flashed.append(vol_name)
+            if vol_name == fail_on:
+                raise SystemExit(f"CRITICAL: {vol_name} write/readback failed!")
+            return "0" * 64
+
+        argv = [
+            "echo64-install.py", "--device", "cannoli",
+            "--boot", str(self.boot), "--system", str(self.system), "--uboot-a", str(self.uboot),
+            "--tty", con.port_path, "--no-backup", "--allow-old-tee", "--yes",
+        ]
+        real_mkdtemp = tempfile.mkdtemp
+        err = io.StringIO()
+        exc: BaseException | None = None
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd)
+        try:
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(inst, "wait_for_gadget_console", lambda *_a: con), \
+                 mock.patch.object(inst, "flash_volume_usb", fake_flash), \
+                 mock.patch.object(inst.tempfile, "mkdtemp", lambda prefix="": real_mkdtemp(prefix=prefix, dir=self.tmp)), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                try:
+                    inst.main()
+                except SystemExit as e:
+                    exc = e
+        finally:
+            os.chdir(old_cwd)
+        self.assertTrue(con.closed)
+        self.assertEqual(list(self.tmp.iterdir()), [], "temporary rollback dir must be removed")
+        return exc, err.getvalue(), flashed
+
+    def test_mid_flash_failure_preserves_original_uboot_a(self) -> None:
+        for fail_on in ("boot_a", "system_a", "uboot_a"):
+            with self.subTest(fail_on=fail_on):
+                for d in self.cwd.iterdir():
+                    for f in d.iterdir():
+                        f.unlink()
+                    d.rmdir()
+                exc, err, flashed = self._run_main(fail_on)
+                self.assertIsInstance(exc, SystemExit)
+                self.assertEqual(flashed[-1], fail_on)
+                kept = list(self.cwd.glob("echo64-uboot-rollback-*/uboot_a.bin"))
+                self.assertEqual(len(kept), 1, f"expected one preserved rollback copy, got {kept}")
+                self.assertEqual(kept[0].read_bytes(), self.orig_uboot)
+                self.assertIn(str(kept[0].resolve()), err)
+
+    def test_successful_install_leaves_no_rollback_dir(self) -> None:
+        exc, _err, flashed = self._run_main(None)
+        self.assertIsNone(exc)
+        self.assertEqual(flashed, ["boot_a", "system_a", "uboot_a"])
+        self.assertEqual(list(self.cwd.iterdir()), [])
+
+
+class TestPackagingPins(unittest.TestCase):
+    """Per-package pkgrel inputs in build-aports.sh and the single techo5 commit pin."""
+
+    REPO = SCRIPTS.parent
+
+    def _shell_func(self, name: str) -> str:
+        src = (SCRIPTS / "build-aports.sh").read_text()
+        m = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", src, re.S | re.M)
+        assert m is not None, f"{name}() not found in build-aports.sh"
+        return m.group(0)
+
+    def _pkgs(self) -> list[str]:
+        return sorted(p.parent.name for p in (self.REPO / "aports").glob("*/APKBUILD"))
+
+    @unittest.skipUnless((SCRIPTS.parent / ".git").exists() and shutil.which("git"), "needs a git checkout")
+    def test_every_package_has_existing_inputs_and_numeric_pkgrel(self) -> None:
+        script = (
+            self._shell_func("pkg_inputs") + self._shell_func("pkgrel_for")
+            + 'set -eu\nPKGREL_FROM_GIT=1\nfor p in "$@"; do r="$(pkgrel_for "$p")" || exit 1; echo "$p $r"; done\n'
+        )
+        env = dict(os.environ, WORK_ROOT=str(self.REPO))
+        r = subprocess.run(["sh", "-c", script, "sh", *self._pkgs()], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = dict(line.split() for line in r.stdout.splitlines())
+        self.assertEqual(sorted(got), self._pkgs())
+        for pkg, rel in got.items():
+            self.assertTrue(rel.isdigit() and int(rel) > 0, f"{pkg} pkgrel={rel!r}")
+
+    def test_unknown_package_is_rejected(self) -> None:
+        script = self._shell_func("pkg_inputs") + 'pkg_inputs not-a-package\n'
+        self.assertNotEqual(subprocess.run(["sh", "-c", script], capture_output=True).returncode, 0)
+
+    def test_techo5_commit_pinned_only_in_apkbuild(self) -> None:
+        apkbuild = (self.REPO / "aports" / "techo5-echod" / "APKBUILD").read_text()
+        m = re.search(r'^_techo5_commit="([0-9a-f]{40})"$', apkbuild, re.M)
+        self.assertIsNotNone(m)
+        workflow = (self.REPO / ".github" / "workflows" / "apk-repo.yml").read_text()
+        self.assertNotIn(m.group(1), workflow)
+        # The workflow's own extraction must yield exactly the pinned SHA.
+        sed_m = re.search(r"""pin="\$\(sed -n '([^']+)' aports/techo5-echod/APKBUILD\)\"""", workflow)
+        self.assertIsNotNone(sed_m, "pin extraction not found in apk-repo.yml")
+        r = subprocess.run(
+            ["sed", "-n", sed_m.group(1), str(self.REPO / "aports" / "techo5-echod" / "APKBUILD")],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(r.stdout.strip(), m.group(1))
 
 
 if __name__ == "__main__":

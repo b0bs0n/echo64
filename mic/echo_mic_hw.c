@@ -243,8 +243,7 @@ static int apply_gain_locked(echo_mic_hw_t *hw, int db)
 {
 	if (!hw->ctl)
 		return 0;
-	if (db < 0) db = 0;
-	if (db > 59) db = 59;
+	db = echo_mic_clamp_gain_db(db);
 
 	switch (hw->sku) {
 	case ECHO_MIC_SKU_AK5704: {
@@ -363,7 +362,7 @@ echo_mic_hw_t *echo_mic_hw_open(const echo_mic_hw_cfg_t *cfg, char *err, size_t 
 	hw->evdev_fd = -1;
 
 	hw->board_id = (cfg && cfg->board_id) ? cfg->board_id : echo_mic_detect_board();
-	int gain_db = (cfg && cfg->init_gain_db >= 0) ? cfg->init_gain_db : 20;
+	int gain_db = cfg ? echo_mic_clamp_gain_db(cfg->init_gain_db) : 20;
 
 	if (cfg && cfg->mock_mode) {
 		hw->mock_mode = 1;

@@ -16,6 +16,7 @@
 #   TRUST_KEYS_DIR    dir containing echo64 *.pub keys trusted during apk add
 #                     (default: /work/out/apk-repo/keys if present, else /work/keys)
 #   SQFS_OUT          output SquashFS path
+#   SOURCE_DATE_EPOCH build timestamp for the image (default: last commit time, else 0)
 set -eu
 
 TARGET_DEVICE="${TARGET_DEVICE:-cannoli}"
@@ -39,6 +40,16 @@ case "${TARGET_DEVICE}" in
 	cannoli|churro) ;;
 	*) echo "ERROR: TARGET_DEVICE must be 'cannoli' or 'churro'" >&2; exit 1 ;;
 esac
+
+# Fixed build time so identical inputs give an identical image
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+	SOURCE_DATE_EPOCH="$(git -c safe.directory="${WORK_ROOT}" -C "${WORK_ROOT}" log -1 --format=%ct 2>/dev/null || true)"
+	SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
+fi
+case "${SOURCE_DATE_EPOCH}" in
+	*[!0-9]*) echo "ERROR: SOURCE_DATE_EPOCH must be a numeric Unix time ('${SOURCE_DATE_EPOCH}')" >&2; exit 1 ;;
+esac
+echo "[image] SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
 
 if [ "$(uname -m)" != "aarch64" ]; then
 	echo "ERROR: build-image-from-apk.sh expects an aarch64 container (--platform linux/arm64)" >&2
@@ -146,7 +157,7 @@ fi
 	exit 1
 }
 printf 'board=%s\nprofile=%s\nbuilt=%s\n' \
-	"${TARGET_DEVICE}" "${PROFILE}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+	"${TARGET_DEVICE}" "${PROFILE}" "$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)" \
 	> "${ROOTFS_DIR}/etc/echo64-release"
 
 rm -f "${ROOTFS_DIR}/root/.ssh/authorized_keys" \
@@ -161,8 +172,11 @@ apk --root "${ROOTFS_DIR}" --no-network info -vv | sort
 
 mkdir -p "$(dirname "${SQFS_OUT}")"
 rm -f "${SQFS_OUT}"
-mksquashfs "${ROOTFS_DIR}" "${SQFS_OUT}" \
-	-comp zstd -Xcompression-level 19 -b 262144 -no-exports -noappend
+# Time comes from flags only: mksquashfs also reads SOURCE_DATE_EPOCH from the environment
+# and refuses it together with -mkfs-time.
+env -u SOURCE_DATE_EPOCH mksquashfs "${ROOTFS_DIR}" "${SQFS_OUT}" \
+	-comp zstd -Xcompression-level 19 -b 262144 -no-exports -noappend \
+	-reproducible -mkfs-time "${SOURCE_DATE_EPOCH}"
 
 if unsquashfs -l "${SQFS_OUT}" | grep -Eq '(/authorized_keys|/etc/wpa_supplicant/wpa_supplicant\.conf|/dropbear_.*_host_key)$'; then
 	echo "ERROR: ${SQFS_OUT} contains baked-in credentials or host keys!" >&2

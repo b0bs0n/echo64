@@ -12,7 +12,7 @@
 #   APK_SIGN_KEY         (path to RSA private key; ephemeral dev key generated if omitted)
 #   APK_KEY_NAME         (public key basename, default: echo64-2026.rsa.pub)
 #   ECHO64_DEV_KEYS      (set to 1 for local/PR dev builds without APK_SIGN_KEY to embed ephemeral key)
-#   ECHO64_PKGREL        (override auto-derived git commit count pkgrel)
+#   ECHO64_PKGREL        (override the per-package pkgrel derived from git history of its inputs)
 #   ECHO64_REPO_URL      (override repo URL written into echo64-keys/echo64.list)
 #   TECHO5_SRC           (path to techo5 checkout when building techo5-echod)
 #   ECHO64_BOOT_DIR      (dir containing <board>-612-boot-a.itb when building echo64-boot)
@@ -69,22 +69,62 @@ echo "[aports] Installing build toolchain..."
 # shellcheck disable=SC2086
 apk add --cache-dir "${CACHE_DIR}/apk" ${BUILD_TOOLS} >/dev/null
 
-# Derive monotonic pkgrel from git commit count unless explicitly overridden
-if [ -z "${ECHO64_PKGREL:-}" ]; then
-	if [ -e "${WORK_ROOT}/.git" ]; then
-		ECHO64_PKGREL="$(git -c safe.directory="${WORK_ROOT}" -C "${WORK_ROOT}" rev-list --count HEAD)"
-		case "${ECHO64_PKGREL}" in
-			''|*[!0-9]*)
-				echo "ERROR: failed to derive numeric pkgrel from git ('${ECHO64_PKGREL}')" >&2
-				exit 1
-				;;
-		esac
+# Repo paths that feed each package. pkgrel counts only commits touching these, so an
+# unrelated change never republishes an identical package under a new version.
+pkg_inputs() {
+	case "$1" in
+		echo64-keys) echo "aports/echo64-keys keys" ;;
+		echo64-firmware-mt7663) echo "aports/echo64-firmware-mt7663" ;;
+		echo64-base) echo "aports/echo64-base scripts/reboot-bootloader-arm64.S" ;;
+		echo64-bluetooth) echo "aports/echo64-bluetooth" ;;
+		echo64-debug) echo "aports/echo64-debug" ;;
+		echo64-dsp) echo "aports/echo64-dsp dsp" ;;
+		echo64-mic) echo "aports/echo64-mic mic" ;;
+		echo64-board) echo "aports/echo64-board mic/asound.cannoli.mic.conf mic/asound.churro.mic.conf" ;;
+		echo64-boot) echo "aports/echo64-boot configs dts patches/mt8519-612 scripts/build-boot-fit.sh scripts/stage1-init.sh scripts/reboot-bootloader-arm64.S" ;;
+		techo5-airplay2) echo "aports/techo5-airplay2 patches/airplay2" ;;
+		# _techo5_commit lives in the APKBUILD, so bumping the pin bumps pkgrel
+		techo5-echod) echo "aports/techo5-echod" ;;
+		*) return 1 ;;
+	esac
+}
+
+PKGREL_FROM_GIT=1
+if [ -n "${ECHO64_PKGREL:-}" ]; then
+	case "${ECHO64_PKGREL}" in
+		*[!0-9]*) echo "ERROR: ECHO64_PKGREL must be numeric ('${ECHO64_PKGREL}')" >&2; exit 1 ;;
+	esac
+	PKGREL_FROM_GIT=0
+	echo "[aports] Using pkgrel=${ECHO64_PKGREL} for all packages (ECHO64_PKGREL)"
+elif [ ! -e "${WORK_ROOT}/.git" ] || ! command -v git >/dev/null 2>&1; then
+	if [ "${ECHO64_DEV_KEYS:-0}" = "1" ]; then
+		PKGREL_FROM_GIT=0
+		ECHO64_PKGREL=0
+		echo "[aports] WARNING: ${WORK_ROOT} has no usable git history; using pkgrel=0 (dev build)" >&2
 	else
-		echo "ERROR: ${WORK_ROOT} is not a git checkout and ECHO64_PKGREL is not set" >&2
+		echo "ERROR: ${WORK_ROOT} has no usable git history; pass ECHO64_PKGREL=<n> or ECHO64_DEV_KEYS=1" >&2
 		exit 1
 	fi
+elif [ "$(git -c safe.directory="${WORK_ROOT}" -C "${WORK_ROOT}" rev-parse --is-shallow-repository)" = "true" ]; then
+	echo "[aports] WARNING: shallow checkout; per-package pkgrel will be too low (fetch full history)" >&2
 fi
-echo "[aports] Using pkgrel=${ECHO64_PKGREL}"
+
+pkgrel_for() {
+	if [ "${PKGREL_FROM_GIT}" = "0" ]; then
+		echo "${ECHO64_PKGREL}"
+		return 0
+	fi
+	inputs="$(pkg_inputs "$1")" || { echo "ERROR: no pkgrel input paths mapped for package '$1'" >&2; return 1; }
+	for path in ${inputs}; do
+		[ -e "${WORK_ROOT}/${path}" ] || { echo "ERROR: pkgrel input '${path}' for $1 does not exist" >&2; return 1; }
+	done
+	# shellcheck disable=SC2086
+	rel="$(git -c safe.directory="${WORK_ROOT}" -C "${WORK_ROOT}" rev-list --full-history --count HEAD -- ${inputs})" || return 1
+	case "${rel}" in
+		''|*[!0-9]*) echo "ERROR: failed to derive numeric pkgrel for $1 ('${rel}')" >&2; return 1 ;;
+	esac
+	echo "${rel}"
+}
 
 if ! id builder >/dev/null 2>&1; then
 	adduser -D -G abuild builder
@@ -160,10 +200,11 @@ if [ -n "${ECHO64_REPO_URL:-}" ]; then
 	printf '%s\n' "${ECHO64_REPO_URL}" > "${WORK_DIR}/stage/echo64/echo64-keys/echo64.list"
 fi
 
-# Inject monotonic pkgrel into staged APKBUILDs
+# Inject per-package monotonic pkgrel into staged APKBUILDs
 for p in ${PKGS}; do
 	if [ -f "${WORK_DIR}/stage/echo64/${p}/APKBUILD" ]; then
-		sed -i "s/^pkgrel=.*/pkgrel=${ECHO64_PKGREL}/" "${WORK_DIR}/stage/echo64/${p}/APKBUILD"
+		rel="$(pkgrel_for "${p}")" || exit 1
+		sed -i "s/^pkgrel=.*/pkgrel=${rel}/" "${WORK_DIR}/stage/echo64/${p}/APKBUILD"
 	fi
 done
 
@@ -175,7 +216,7 @@ for pkg in ${PKGS}; do
 		echo "ERROR: APKBUILD not found for package '${pkg}' (${pdir})" >&2
 		exit 1
 	fi
-	echo "[aports] === Building ${pkg} (pkgrel=${ECHO64_PKGREL}) ==="
+	echo "[aports] === Building ${pkg} (pkgrel=$(sed -n 's/^pkgrel=//p' "${pdir}/APKBUILD")) ==="
 	su -s /bin/sh builder -c "
 		set -eu
 		export ECHO64_SRC='${WORK_ROOT}'

@@ -299,6 +299,16 @@ def safe_backup_path(backup_dir: Path, filename: str, data_path_or_none: Path | 
     return target
 
 
+def preserve_rollback_copy(src: Path, dest_root: Path) -> Path:
+    """Copy the only uboot_a rollback image out of a temp dir into a persistent, verified location."""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dest = safe_backup_path(dest_root / f"echo64-uboot-rollback-{stamp}", "uboot_a.bin").resolve()
+    shutil.copyfile(src, dest)
+    if sha256_file(dest) != sha256_file(src):
+        raise OSError(f"copy of {src} to {dest} does not match")
+    return dest
+
+
 class GadgetConsole:
     """Framed shell & fixed-length chunked base64 transfer over Linux USB CDC-ACM (/dev/ttyGS0)."""
 
@@ -657,7 +667,8 @@ def main() -> int:
     ap.add_argument("--skip-bl2", action="store_true", help="Unit is already in unlocked fastboot; skip BL2 RAM upload")
     ap.add_argument("--tty", default=None, help="Attach directly to an already-booted USB rescue console")
     ap.add_argument("--backup", type=Path, default=None, help="Directory to store pre-flash UBI backup (required unless --no-backup)")
-    ap.add_argument("--no-backup", action="store_true", help="Skip pre-flash UBI volume backup (still saves uboot_a rollback copy)")
+    ap.add_argument("--no-backup", action="store_true", help="Skip pre-flash UBI volume backup (still saves a uboot_a rollback copy, kept in "
+        "./echo64-uboot-rollback-<UTC time>/ if flashing fails)")
     ap.add_argument("--backup-system", action="store_true", help="Also back up stock system_a (~100+ MiB, slower)")
     ap.add_argument("--tee", type=Path, default=None, help="Optional 8349 tee1/tee2 image to upgrade old BL31 if mismatched")
     ap.add_argument("--allow-old-tee", action="store_true", help="Proceed even if tee1/tee2 do not match 8349")
@@ -718,6 +729,9 @@ def main() -> int:
         print(f"[2-3/6] Attaching directly to rescue console {args.tty}...", flush=True)
 
     temp_backup_dir: Path | None = None
+    orig_uboot_path: Path | None = None
+    flash_started = False
+    install_ok = False
     con = wait_for_gadget_console(args.tty, args.wait)
     try:
         print(f"[4/6] Connected to USB installer console ({con.port_path}); verifying hardware & UBI...", flush=True)
@@ -777,7 +791,6 @@ def main() -> int:
             backup_dir.mkdir(parents=True, exist_ok=True)
 
         uboot_vol = vols["uboot_a"]
-        orig_uboot_path: Path | None = None
         if not uboot_vol.updating and uboot_vol.used > 0:
             orig_uboot_path = safe_backup_path(backup_dir, "uboot_a.orig.img")
             if args.no_backup:
@@ -813,6 +826,7 @@ def main() -> int:
         try:
             print("[5/6] Flashing echo64 to slot A (boot_a -> system_a -> uboot_a LAST)...", flush=True)
             con.checked("mkdir -p /tmp/e64", "create tmp dir")
+            flash_started = True
             flash_volume_usb(con, vols["boot_a"].dev, "boot_a", args.boot, "/tmp/e64/boot_a.itb")
             flash_volume_usb(con, vols["system_a"].dev, "system_a", args.system, "/tmp/e64/system_a.sqfs")
 
@@ -846,6 +860,7 @@ def main() -> int:
                 "/tmp/e64/uboot_a.img",
                 rollback_file=orig_uboot_path,
             )
+            install_ok = True
         finally:
             signal.signal(signal.SIGINT, old_sigint)
 
@@ -859,7 +874,21 @@ def main() -> int:
     finally:
         con.close()
         if temp_backup_dir is not None:
-            shutil.rmtree(temp_backup_dir, ignore_errors=True)
+            keep_temp = False
+            # Flash state is unknown after a failed write: the temp copy may be the only original uboot_a.
+            if flash_started and not install_ok and orig_uboot_path is not None and orig_uboot_path.is_file():
+                try:
+                    kept = preserve_rollback_copy(orig_uboot_path, Path.cwd())
+                    print(f"IMPORTANT: original uboot_a saved to {kept}", file=sys.stderr, flush=True)
+                except OSError as exc:
+                    keep_temp = True
+                    print(
+                        f"IMPORTANT: could not copy original uboot_a ({exc}); it remains at {orig_uboot_path}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if not keep_temp:
+                shutil.rmtree(temp_backup_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

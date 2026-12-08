@@ -34,7 +34,7 @@ typedef struct {
     WPEConfig cfg;
 
     int ptr;
-    int count;
+    int64_t count;  /* 64-bit: per-hop counter overflows int32 after ~397 days */
     c64 ring[MAX_WPE_HIST][STFT_F][MAX_MICS];
 #if MAX_MICS <= 4
     c64 P_buf[STFT_F * MAX_WPE_DIM * ((MAX_WPE_DIM + 3) & ~3)];

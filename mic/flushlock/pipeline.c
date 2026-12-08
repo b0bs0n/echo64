@@ -74,7 +74,7 @@ typedef struct {
 } VoiceIsolationPipeline;
 
 static inline void pipeline_apply_wake_threshold(VoiceIsolationPipeline *p, float th) {
-    if (th > 0.05f && th <= 1.0f) {
+    if (th >= 0.01f && th <= 1.0f) {
         double d = (double)th;
         double fth = d + 0.045;
         if (fth > 0.999) fth = 0.999;

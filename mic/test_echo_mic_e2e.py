@@ -79,7 +79,127 @@ def ctl(run_dir: Path, *args: str) -> str:
     return res.stdout
 
 
+def start_daemon(run_dir: Path, *extra: str) -> subprocess.Popen:
+    daemon = subprocess.Popen(
+        [
+            str(MICD),
+            "--run-dir", str(run_dir),
+            "--board", "cannoli",
+            "--mock-rate", "96000",
+            "--allow-unprivileged-ctl",
+            *extra,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    for _ in range(150):
+        if (run_dir / "ctl.sock").exists():
+            break
+        time.sleep(0.02)
+    if not (run_dir / "ctl.sock").exists():
+        stop_daemon(daemon)
+        raise AssertionError("ctl.sock did not appear")
+    return daemon
+
+
+def stop_daemon(daemon: subprocess.Popen) -> None:
+    daemon.send_signal(signal.SIGTERM)
+    try:
+        daemon.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        daemon.kill()
+        daemon.wait()
+
+
+def status_field(st: str, key: str) -> str:
+    for tok in st.split():
+        if tok.startswith(key + "="):
+            return tok.split("=", 1)[1]
+    raise AssertionError(f"{key} missing from status: {st}")
+
+
+def test_hush_then_mute_scrubs_raw(tmp: Path) -> None:
+    """Mute engaged while already hushed must still scrub pre-hush raw.ring history."""
+    run_dir = tmp / "run_scrub"
+    # Real-time 20 ms pacing: 32 raw slots hold 640 ms, so pre-hush blocks survive the hush.
+    daemon = start_daemon(run_dir)
+    try:
+        rsock, rnot, rfd, _ = sub_ring(run_dir, RING_RAW)
+        rmm = mmap.mmap(rfd, 0, access=mmap.ACCESS_READ)
+        try:
+            time.sleep(0.40)
+            rh = read_ring_header(rmm)
+            assert rh["latest_block"] >= 8, rh
+            live = [read_slot(rmm, rh, b) for b in range(rh["latest_block"] - 4, rh["latest_block"])]
+            assert any(s["pcm"] != b"\x00" * len(s["pcm"]) for s in live), "mock raw audio is silent"
+
+            ctl(run_dir, "hush", "1")
+            time.sleep(0.10)
+            ctl(run_dir, "mute", "1")
+            time.sleep(0.10)
+
+            rh = read_ring_header(rmm)
+            for idx in range(rh["slot_count"]):
+                off = 128 + idx * rh["slot_stride"]
+                seq_begin = struct.unpack_from("<Q", rmm, off)[0]
+                if seq_begin in (0, 0xFFFFFFFFFFFFFFFF):
+                    continue
+                pcm_bytes = rh["block_frames"] * rh["frame_bytes"]
+                pcm = rmm[off + 64 : off + 64 + pcm_bytes]
+                assert pcm == b"\x00" * pcm_bytes, (
+                    f"raw.ring slot {idx} (seq_begin={seq_begin}) still holds pre-hush audio after mute")
+        finally:
+            rmm.close()
+            for fd in (rnot, rfd):
+                os.close(fd)
+            rsock.close()
+    finally:
+        stop_daemon(daemon)
+
+
+def test_gain_threshold_clamp(tmp: Path) -> None:
+    """CLI and SET_CTL gain/threshold are clamped so hw, state, and FlushLock agree."""
+    cases = [
+        (["--gain", "-5", "--threshold", "5.0"], "0dB", "0.990"),
+        (["--gain", "99", "--threshold", "0.001"], "59dB", "0.010"),
+    ]
+    for i, (args, want_gain, want_th) in enumerate(cases):
+        run_dir = tmp / f"run_clamp{i}"
+        daemon = start_daemon(run_dir, "--mock-fast", *args)
+        try:
+            st = ctl(run_dir, "status")
+            assert status_field(st, "gain_hw") == want_gain, st
+            assert status_field(st, "threshold") == want_th, st
+        finally:
+            stop_daemon(daemon)
+
+    run_dir = tmp / "run_clamp_ctl"
+    daemon = start_daemon(run_dir, "--mock-fast")
+    try:
+        st = ctl(run_dir, "status")
+        assert status_field(st, "gain_hw") == "20dB", st
+        assert status_field(st, "threshold") == "0.000", st
+        ctl(run_dir, "gain", "99")
+        ctl(run_dir, "threshold", "5.0")
+        time.sleep(0.05)
+        st = ctl(run_dir, "status")
+        assert status_field(st, "gain_hw") == "59dB", st
+        assert status_field(st, "threshold") == "0.990", st
+        ctl(run_dir, "gain", "-7")
+        ctl(run_dir, "threshold", "nan")
+        time.sleep(0.05)
+        st = ctl(run_dir, "status")
+        assert status_field(st, "gain_hw") == "0dB", st
+        assert status_field(st, "threshold") == "0.000", st
+    finally:
+        stop_daemon(daemon)
+
+
 def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="echo_mic_e2e_") as td:
+        test_hush_then_mute_scrubs_raw(Path(td))
+        test_gain_threshold_clamp(Path(td))
     with tempfile.TemporaryDirectory(prefix="echo_mic_e2e_") as td:
         tmp = Path(td)
         run_dir = tmp / "run"

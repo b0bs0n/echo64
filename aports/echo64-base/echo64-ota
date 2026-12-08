@@ -7,7 +7,11 @@ ZSTD_LEVEL="${ECHO64_OTA_ZSTD_LEVEL:-3}"
 MKSQUASHFS_MEM_MIB="${ECHO64_OTA_MKSQUASHFS_MEM_MIB:-64}"
 RAM_MARGIN_MIB="${ECHO64_OTA_RAM_MARGIN_MIB:-48}"
 MIN_TMPFS_MIB=156
-CRITICAL_LOG="/run/echo64-ota.log"
+# Path overrides exist only so tests can run against a fake ubi0 tree.
+SYS_UBI="${ECHO64_OTA_SYS_UBI:-/sys/class/ubi}"
+DEV_DIR="${ECHO64_OTA_DEV_DIR:-/dev}"
+SLOT_FILE="${ECHO64_OTA_SLOT_FILE:-/etc/echo64-slot}"
+CRITICAL_LOG="${ECHO64_OTA_LOG:-/run/echo64-ota.log}"
 CRITICAL_MODE=0
 
 usage() {
@@ -15,7 +19,7 @@ usage() {
 Usage:
   echo64-ota status
   echo64-ota flash-slot <a|b> <boot.itb> [system.sqfs] [--force]
-  echo64-ota set-default <a|b> [--allow-nonatomic]
+  echo64-ota set-default <a|b> [--allow-nonatomic] [--force]
   echo64-ota rebuild [--add PKG]... [--del PKG]... [--world-file FILE]
                      [--with-boot] [--no-boot] [--dry-run] [--force]
                      [--allow-nonatomic] [--reboot]
@@ -26,6 +30,8 @@ Usage:
 Notes:
   - Always resolves UBI volumes by name, verifies image magic & capacity, and
     checks full SHA-256 readback.
+  - flash-slot refuses the active slot and the uboot_a default slot; set-default
+    refuses a slot whose boot FIT or SquashFS header is invalid (--force overrides).
   - Slot switches use echo64-slot-ctl (atomic UBI_IOCEBCH on LEB 3 for dynamic
     volumes; fails closed on static volumes unless --allow-nonatomic is passed).
   - rebuild/add/del/upgrade stage in a MemAvailable-capped RAM tmpfs, sync
@@ -57,7 +63,7 @@ enter_critical_phase() {
 	if [ "$CRITICAL_MODE" = "1" ]; then
 		return 0
 	fi
-	mkdir -p /run 2>/dev/null || true
+	mkdir -p "$(dirname "$CRITICAL_LOG")" 2>/dev/null || true
 	: > "$CRITICAL_LOG" 2>/dev/null || true
 	trap '' HUP INT TERM PIPE
 	exec 3>&1 4>&2
@@ -67,7 +73,7 @@ enter_critical_phase() {
 }
 
 find_vol() {
-	for v in /sys/class/ubi/ubi0/ubi0_*; do
+	for v in "$SYS_UBI"/ubi0/ubi0_*; do
 		[ -f "$v/name" ] || continue
 		if [ "$(cat "$v/name")" = "$1" ]; then
 			echo "${v##*/}"
@@ -78,7 +84,7 @@ find_vol() {
 }
 
 active_slot() {
-	for sf in /etc/echo64-slot /etc/cannoli-slot; do
+	for sf in "$SLOT_FILE" /etc/cannoli-slot; do
 		if [ -f "$sf" ]; then
 			s="$(cat "$sf")"
 			case "$s" in
@@ -144,9 +150,56 @@ read_fdt_totalsize() {
 
 vol_max_bytes() {
 	vol="$1"
-	rebs="$(cat "/sys/class/ubi/ubi0/$vol/reserved_ebs")"
-	ueb="$(cat "/sys/class/ubi/ubi0/$vol/usable_eb_size")"
+	rebs="$(cat "$SYS_UBI/ubi0/$vol/reserved_ebs")"
+	ueb="$(cat "$SYS_UBI/ubi0/$vol/usable_eb_size")"
 	printf '%d\n' "$((rebs * ueb))"
+}
+
+# Print the uboot_a default slot letter (a|b) or fail.
+default_slot() {
+	out="$(echo64-slot-ctl status 2>/dev/null)" || return 1
+	d="$(printf '%s\n' "$out" | awk 'NR==1 {print $1}')"
+	case "$d" in
+		a|b) echo "$d" ;;
+		*) return 1 ;;
+	esac
+}
+
+# Check that boot_<slot> holds a sane FIT and system_<slot> a SquashFS before uboot_a points at them.
+verify_slot_images() {
+	s="$1"
+	for vname in "boot_${s}" "system_${s}"; do
+		vol="$(find_vol "$vname" || true)"
+		[ -n "$vol" ] || { echo "ERROR: UBI volume '$vname' not found" >&2; return 1; }
+		upd="$(cat "$SYS_UBI/ubi0/$vol/upd_marker" 2>/dev/null || echo 1)"
+		[ "$upd" = "0" ] || { echo "ERROR: $vname has an interrupted update (upd_marker=$upd)" >&2; return 1; }
+		data_bytes="$(cat "$SYS_UBI/ubi0/$vol/data_bytes" 2>/dev/null || true)"
+		# Callers use this in a condition (errexit off), so a failed `[` must not pass.
+		case "$data_bytes" in
+			''|*[!0-9]*) echo "ERROR: cannot read $vname data_bytes" >&2; return 1 ;;
+		esac
+		case "$vname" in
+			boot_*)
+				fit_sz="$(read_fdt_totalsize "$DEV_DIR/$vol" || echo bad)"
+				if [ "$fit_sz" = "bad" ]; then
+					echo "ERROR: $vname does not start with FIT magic 0xd00dfeed" >&2
+					return 1
+				fi
+				# 40 B is the FDT header size
+				if [ "$fit_sz" -lt 40 ] || [ "$fit_sz" -gt "$data_bytes" ]; then
+					echo "ERROR: $vname FIT totalsize ${fit_sz} B is outside 40..${data_bytes} B" >&2
+					return 1
+				fi
+				;;
+			system_*)
+				magic="$(dd if="$DEV_DIR/$vol" bs=1 count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+				if [ "$magic" != "68737173" ]; then
+					echo "ERROR: $vname magic is 0x${magic} (expected SquashFS 0x68737173)" >&2
+					return 1
+				fi
+				;;
+		esac
+	done
 }
 
 flash_vol_verified() {
@@ -168,18 +221,18 @@ flash_vol_verified() {
 		ota_err "ERROR: $img ($sz B) exceeds $vname volume capacity ($maxb B)"
 		exit 1
 	fi
-	ro="$(cat /sys/class/ubi/ubi0/ro_mode 2>/dev/null || echo 1)"
+	ro="$(cat "$SYS_UBI/ubi0/ro_mode" 2>/dev/null || echo 1)"
 	[ "$ro" = "0" ] || { ota_err "ERROR: ubi0 is read-only (ro_mode=$ro)"; exit 1; }
 
 	exp="$(sha256sum "$img" | awk '{print $1}')"
 	ota_log "[ota] Writing $img ($sz B) -> /dev/$vol ($vname)..."
 	trap '' HUP INT TERM PIPE
-	if ! ubiupdatevol "/dev/$vol" "$img"; then
+	if ! ubiupdatevol "$DEV_DIR/$vol" "$img"; then
 		ota_err "ERROR: ubiupdatevol failed on $vname (see ${CRITICAL_LOG})"
 		exit 1
 	fi
 	sync
-	got="$(head -c "$sz" "/dev/$vol" | sha256sum | awk '{print $1}')"
+	got="$(head -c "$sz" "$DEV_DIR/$vol" | sha256sum | awk '{print $1}')"
 	if [ "$exp" != "$got" ]; then
 		ota_err "ERROR: SHA-256 readback mismatch on $vname! exp=$exp got=$got"
 		exit 1
@@ -385,7 +438,7 @@ rebuild_slot() {
 			staged_boot_sha="$(sha256sum "$staged_boot_img" | awk '{print $1}')"
 			cur_boot_vol="$(find_vol "boot_${cur_letter}" || true)"
 			if [ -n "$cur_boot_vol" ]; then
-				cur_boot_sha="$(head -c "$staged_boot_sz" "/dev/$cur_boot_vol" | sha256sum | awk '{print $1}')"
+				cur_boot_sha="$(head -c "$staged_boot_sz" "$DEV_DIR/$cur_boot_vol" | sha256sum | awk '{print $1}')"
 				[ "$staged_boot_sha" != "$cur_boot_sha" ] && boot_is_newer=1
 			else
 				boot_is_newer=1
@@ -393,7 +446,7 @@ rebuild_slot() {
 			# Free staged boot FIT before mksquashfs if target boot volume already matches it
 			tgt_boot_vol_pre="$(find_vol "boot_${target_slot}" || true)"
 			if [ -n "$tgt_boot_vol_pre" ]; then
-				tgt_boot_sha_pre="$(head -c "$staged_boot_sz" "/dev/$tgt_boot_vol_pre" | sha256sum | awk '{print $1}')"
+				tgt_boot_sha_pre="$(head -c "$staged_boot_sz" "$DEV_DIR/$tgt_boot_vol_pre" | sha256sum | awk '{print $1}')"
 				if [ "$staged_boot_sha" = "$tgt_boot_sha_pre" ]; then
 					rm -rf "$work/boot"
 					staged_boot_img=""
@@ -464,7 +517,7 @@ rebuild_slot() {
 	if [ "$boot_target_matched" = "1" ]; then
 		echo "[ota] boot_${target_slot} already matches staged ${boot_pkg}; skipping boot write."
 	elif [ -n "$staged_boot_img" ]; then
-		tgt_boot_sha="$(head -c "$staged_boot_sz" "/dev/$tgt_boot_vol" | sha256sum | awk '{print $1}')"
+		tgt_boot_sha="$(head -c "$staged_boot_sz" "$DEV_DIR/$tgt_boot_vol" | sha256sum | awk '{print $1}')"
 		if [ "$staged_boot_sha" != "$tgt_boot_sha" ]; then
 			boot_to_flash="$staged_boot_img"
 			echo "[ota] boot_${target_slot} differs from staged ${boot_pkg}; will update boot_${target_slot}."
@@ -475,16 +528,16 @@ rebuild_slot() {
 		cur_boot_vol="$(find_vol "boot_${cur_letter}" || true)"
 		[ -n "$cur_boot_vol" ] || { echo "ERROR: UBI volume 'boot_${cur_letter}' not found" >&2; exit 1; }
 		cur_boot_max="$(vol_max_bytes "$cur_boot_vol")"
-		cur_fit_sz="$(read_fdt_totalsize "/dev/$cur_boot_vol" || echo 0)"
+		cur_fit_sz="$(read_fdt_totalsize "$DEV_DIR/$cur_boot_vol" || echo 0)"
 		if [ "$cur_fit_sz" -le 64 ] || [ "$cur_fit_sz" -gt "$cur_boot_max" ]; then
 			echo "ERROR: active boot_${cur_letter} has invalid FIT header/size (${cur_fit_sz} B)" >&2
 			exit 1
 		fi
-		cur_boot_sha="$(head -c "$cur_fit_sz" "/dev/$cur_boot_vol" | sha256sum | awk '{print $1}')"
-		tgt_boot_sha="$(head -c "$cur_fit_sz" "/dev/$tgt_boot_vol" | sha256sum | awk '{print $1}')"
+		cur_boot_sha="$(head -c "$cur_fit_sz" "$DEV_DIR/$cur_boot_vol" | sha256sum | awk '{print $1}')"
+		tgt_boot_sha="$(head -c "$cur_fit_sz" "$DEV_DIR/$tgt_boot_vol" | sha256sum | awk '{print $1}')"
 		if [ "$cur_boot_sha" != "$tgt_boot_sha" ]; then
 			echo "[ota] boot_${target_slot} differs from active boot_${cur_letter} (${cur_fit_sz} B); syncing active FIT to boot_${target_slot}..."
-			head -c "$cur_fit_sz" "/dev/$cur_boot_vol" > "$work/boot-sync.itb"
+			head -c "$cur_fit_sz" "$DEV_DIR/$cur_boot_vol" > "$work/boot-sync.itb"
 			sync_sha="$(sha256sum "$work/boot-sync.itb" | awk '{print $1}')"
 			[ "$sync_sha" = "$cur_boot_sha" ] || { echo "ERROR: boot_${cur_letter} read verification failed" >&2; exit 1; }
 			boot_to_flash="$work/boot-sync.itb"
@@ -573,6 +626,18 @@ case "$cmd" in
 			echo "ERROR: refusing to overwrite active slot _${slot} (pass --force to override)" >&2
 			exit 1
 		fi
+		# After a Vol+ boot the uboot_a default is the inactive slot; overwriting it leaves a
+		# half-written default on power loss.
+		def="$(default_slot || echo unknown)"
+		if [ "$def" = "unknown" ] && [ "$force" != "1" ]; then
+			echo "ERROR: could not determine the uboot_a default slot (pass --force only if you are sure it is not _${slot})" >&2
+			exit 1
+		fi
+		if [ "$def" = "$slot" ] && [ "$force" != "1" ]; then
+			echo "ERROR: refusing to overwrite slot _${slot}: it is the uboot_a default boot slot" >&2
+			echo "       (run 'echo64-ota set-default ${cur#_}' first, or pass --force to override)" >&2
+			exit 1
+		fi
 		enter_critical_phase
 		if [ -n "$sys_img" ]; then
 			flash_vol_verified "system_${slot}" "$sys_img" "68737173"
@@ -587,13 +652,23 @@ case "$cmd" in
 		slot="$1"
 		shift
 		allow_nonatomic_opt=""
+		force=0
 		while [ $# -gt 0 ]; do
 			case "$1" in
 				--allow-nonatomic) allow_nonatomic_opt="--allow-nonatomic" ;;
+				--force) force=1 ;;
 				*) usage ;;
 			esac
 			shift
 		done
+		case "$slot" in
+			a|b) ;;
+			*) echo "ERROR: slot must be 'a' or 'b'" >&2; exit 1 ;;
+		esac
+		if [ "$force" != "1" ] && ! verify_slot_images "$slot"; then
+			echo "ERROR: refusing to make slot _${slot} the default boot slot (pass --force to override)" >&2
+			exit 1
+		fi
 		trap '' HUP INT TERM PIPE
 		# shellcheck disable=SC2086
 		echo64-slot-ctl set "$slot" $allow_nonatomic_opt
