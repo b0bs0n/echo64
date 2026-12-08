@@ -32,16 +32,16 @@ open-source (GPL/LGPL) licenses.
      `shairport-sync-stdout-delay.patch` are derived from the TECHO5 project
      (https://github.com/HuskerMinion/techo5), licensed under the MIT License
      (full license text in LICENSES/MIT).
-   - `scripts/build-airplay2.sh` downloads and cross-compiles upstream
+   - `aports/techo5-airplay2/APKBUILD` downloads and builds upstream
      `shairport-sync` (https://github.com/mikebrady/shairport-sync, MIT/GPL),
      `nqptp` (https://github.com/mikebrady/nqptp, GPL-2.0-only), and `FFmpeg`
      (https://ffmpeg.org/, LGPL-2.1+ / GPL-2.0+) from their respective upstream
-     release archives at build time.
+     release archives (SHA-256 verified) at build time.
 
-3. Userspace Rootfs (`scripts/build-alpine-rootfs.sh`, `scripts/build-alpine-flash.sh`)
-   - Packages are fetched directly from official Alpine Linux v3.25 `aarch64`
+3. Userspace Rootfs (`aports/`, `scripts/build-image-from-apk.sh`)
+   - Alpine packages are fetched from official Alpine Linux v3.25 `aarch64`
      mirrors (https://dl-cdn.alpinelinux.org/alpine/v3.25/) and verified
-     against Alpine's official signing keys during rootfs assembly.
+     against Alpine's official signing keys during image assembly.
    - Companion voice-satellite daemon `echod` is part of TECHO5
      (https://github.com/HuskerMinion/techo5, MIT License; see LICENSES/MIT).
    - BL2 USB upload support in `scripts/patch-uboot-unlocked.py` and

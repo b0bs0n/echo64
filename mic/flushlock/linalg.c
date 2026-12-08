@@ -165,37 +165,6 @@ static inline double quad_herm_lower(int K, const c64 *R, const c64 *w) {
     return (double)acc;
 }
 
-/* Solve L * y = b (lower triangular L). y may alias b. */
-static void solve_lower(int n, const c64 *L, int ldl, const c64 *b, c64 *y) {
-    for (int i = 0; i < n; i++) {
-        c64 sum = b[i];
-        for (int k = 0; k < i; k++) {
-            sum = c64_sub(sum, c64_mul(L[i * ldl + k], y[k]));
-        }
-        double d = L[i * ldl + i].r;
-        y[i] = c64_make(sum.r / d, sum.i / d);
-    }
-}
-
-/* Solve L^H * x = y (conjugate transpose of lower triangular L). x may alias y. */
-static void solve_lower_h(int n, const c64 *L, int ldl, const c64 *y, c64 *x) {
-    for (int i = n - 1; i >= 0; i--) {
-        c64 sum = y[i];
-        for (int k = i + 1; k < n; k++) {
-            sum = c64_sub(sum, c64_mul_conj_a(L[k * ldl + i], x[k]));
-        }
-        double d = L[i * ldl + i].r;
-        x[i] = c64_make(sum.r / d, sum.i / d);
-    }
-}
-
-/* Solve A * x = b given Cholesky factor L (A = L * L^H). */
-static inline void cholesky_solve_vec(int n, const c64 *L, int ldl, const c64 *b, c64 *x) {
-    c64 y[MAX_WPD_DIM];
-    solve_lower(n, L, ldl, b, y);
-    solve_lower_h(n, L, ldl, y, x);
-}
-
 /* Compute exact inverse of lower-triangular matrix L (stored in Linv). */
 static void invert_lower(int n, const c64 *L, int ldl, c64 *Linv, int ldli) {
     for (int i = 0; i < n; i++) {

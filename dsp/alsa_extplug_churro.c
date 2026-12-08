@@ -36,7 +36,6 @@ typedef struct {
 	churro_dsp_t      dsp;
 
 	/* Shared control mmap + last known good state (never reverts to defaults on retry). */
-	int               shm_fd;
 	echo_dsp_state_t *shm;
 	echo_dsp_state_t  last_good;
 	struct timespec   last_shm_try;
@@ -100,12 +99,10 @@ static void try_map_shm(churro_extplug_t *p)
 		return;
 	}
 	void *m = mmap(NULL, sizeof(echo_dsp_state_t), PROT_READ, MAP_SHARED, fd, 0);
-	if (m == MAP_FAILED) {
-		close(fd);
+	close(fd); /* the mapping stays valid without the fd */
+	if (m == MAP_FAILED)
 		return;
-	}
-	p->shm_fd = fd;
-	p->shm    = (echo_dsp_state_t *)m;
+	p->shm = (echo_dsp_state_t *)m;
 }
 
 static int step_hysteresis(int temp, int at, const int trips[6], const int hyst[6])
@@ -309,8 +306,6 @@ static int churro_close(snd_pcm_extplug_t *ext)
 	if (p) {
 		if (p->shm)
 			munmap(p->shm, sizeof(*p->shm));
-		if (p->shm_fd >= 0)
-			close(p->shm_fd);
 		free(p);
 	}
 	return 0;
@@ -356,7 +351,6 @@ SND_PCM_PLUGIN_DEFINE_FUNC(churro_dsp)
 	churro_extplug_t *p = calloc(1, sizeof(*p));
 	if (!p)
 		return -ENOMEM;
-	p->shm_fd = -1;
 	echo_dsp_state_defaults(&p->last_good);
 	p->last_thermal_mode = p->last_good.thermal_mode;
 	churro_dsp_init(&p->dsp, CHURRO_DSP_RATE);
@@ -374,7 +368,6 @@ SND_PCM_PLUGIN_DEFINE_FUNC(churro_dsp)
 	int err = snd_pcm_extplug_create(&p->ext, name, root, sconf, stream, mode);
 	if (err < 0) {
 		if (p->shm) munmap(p->shm, sizeof(*p->shm));
-		if (p->shm_fd >= 0) close(p->shm_fd);
 		free(p);
 		return err;
 	}

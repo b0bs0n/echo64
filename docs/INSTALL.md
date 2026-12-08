@@ -1,12 +1,12 @@
-# Installing & Migrating to `echo64`
+# Installing `echo64`
 
-Three paths install or upgrade **64-bit Linux 6.12 + Alpine 3.25 (`echo64`)** onto **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, depending on whether you are starting from 32-bit TECHO5, a USB-connected unit, or a classic pre-`apk` `echo64` image.
+Two paths install **64-bit Linux 6.12 + Alpine 3.25 (`echo64`)** onto **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, depending on whether you are starting from 32-bit TECHO5 or a USB-connected unit.
 
 ---
 
 ## Step 0: Download & Verify Prebuilt Images
 
-Prebuilt, signed images are published on [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) (or build them locally per [aports/README.md](../aports/README.md)):
+Prebuilt, signed images are published on [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) (or build them locally per [README.md](../README.md#building-from-source)):
 
 - **Boot FIT:** `cannoli-612-boot-a.itb` or `churro-612-boot-a.itb` (~11 MiB)
 - **Rootfs SquashFS:**
@@ -37,7 +37,7 @@ No USB cable, no opening the case, and no stock OTA file needed.
 Because 32-bit TECHO5 runs from **slot B (`boot_b`)**, **slot A (`boot_a` / `system_a`)** is inactive and unmounted, and `uboot_a` is already a shadowed 8349 FIT image. `scripts/echo64-migrate-ssh.py`:
 
 1. Runs pre-flight checks (root SSH, `amazon,cannoli`, active slot `!= _a`, `ubi0` RW, `tee1`/`tee2` 8349 BL31 match, tmpfs staging space, and `ubiupdatevol` or `ubiblock update`).
-2. Pulls and backs up `uboot_a`, reverts any `cannoli-boot-default.py` `techo5`/`techo5-only` slot-B override back to **slot A default (Vol+ = slot B)**, and applies the 8-byte `amzn_target_is_unlocked()` patch.
+2. Pulls and backs up `uboot_a`, reverts any TECHO5 `techo5`/`techo5-only` slot-B default override back to **slot A default (Vol+ = slot B)**, and applies the 8-byte `amzn_target_is_unlocked()` patch.
 3. Flashes **inactive `boot_a`**, then **inactive `system_a`** in detached `setsid` sessions (survives Wi-Fi drops) with full SHA-256 readback.
 4. Backs up `uboot_a` to `/data/uboot_a.bak` and writes **`uboot_a` last** (with automatic rollback on readback mismatch).
 
@@ -106,27 +106,9 @@ What `echo64-install.py` does:
 
 ---
 
-## Path 3: Migrating from Classic `echo64` (`system-alpine-3.25.sqfs`)
-
-Units already running a classic `build-alpine-rootfs.sh` image do not yet have `echo64-ota` or the signed `echo64` `apk` repo configured. Flash the inactive slot once over Wi-Fi:
-
-```bash
-scp out/<board>-612-boot-a.itb out/system-<board>-techo5.sqfs root@<ECHO_IP>:/tmp/
-ssh root@<ECHO_IP> '
-  set -e
-  cannoli-ota status
-  cannoli-ota flash-slot <inactive_a_or_b> /tmp/<board>-612-boot-a.itb /tmp/system-<board>-techo5.sqfs
-  rm -f /tmp/<board>-612-boot-a.itb /tmp/system-<board>-techo5.sqfs
-  cannoli-ota set-default <inactive_a_or_b>
-  reboot
-'
-```
-
----
-
 ## Ongoing Wireless Updates (`echo64-ota`)
 
-After booting an `apk`-built `echo64` image, all future kernel and userspace updates run directly on the device against `https://b0bs0n.github.io/echo64/apk/v3.25`:
+After installing `echo64`, all future kernel and userspace updates run directly on the device against `https://b0bs0n.github.io/echo64/apk/v3.25`:
 
 ```bash
 echo64-ota status

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # echo64 stage-1 initramfs /init: attach ubi0, mount active system_<slot> SquashFS +
 # tmpfs overlayfs + userdata (/data), copy per-unit credentials into RAM overlay, and
-# switch_root to /sbin/echo64-init (with /sbin/cannoli-init compatibility fallback).
+# switch_root to /sbin/echo64-init.
 export PATH=/usr/sbin:/sbin:/bin
 
 mount -t proc proc /proc
@@ -93,14 +93,11 @@ mkdir -p /mnt/overlay/upper /mnt/overlay/work
 mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work /newroot || rescue_shell "overlayfs mount failed"
 
 # Verify stage-2 init exists before moving /proc /sys /dev
-STAGE2_INIT="/sbin/echo64-init"
-[ -x "/newroot${STAGE2_INIT}" ] || STAGE2_INIT="/sbin/cannoli-init"
-[ -x "/newroot${STAGE2_INIT}" ] || rescue_shell "/newroot/sbin/echo64-init missing or not executable"
+[ -x /newroot/sbin/echo64-init ] || rescue_shell "/newroot/sbin/echo64-init missing or not executable"
 
 # Mount userdata at /newroot/data (RW when ubi0 is writable, with RO fallback)
 mkdir -p /newroot/data
 echo "$SLOT_SUFFIX" > /newroot/etc/echo64-slot
-ln -sfn echo64-slot /newroot/etc/cannoli-slot
 DATA_MODE="rw,noatime"
 [ "$(cat /sys/class/ubi/ubi0/ro_mode 2>/dev/null || echo 1)" = "1" ] && DATA_MODE="ro"
 if mount -t ubifs -o "$DATA_MODE" ubi0:userdata /newroot/data >/dev/kmsg 2>&1 || \
@@ -140,4 +137,4 @@ mount --move /proc /newroot/proc 2>/dev/null || umount /proc
 mount --move /sys /newroot/sys 2>/dev/null || umount /sys
 mount --move /dev /newroot/dev 2>/dev/null || umount /dev
 
-exec switch_root /newroot "$STAGE2_INIT"
+exec switch_root /newroot /sbin/echo64-init

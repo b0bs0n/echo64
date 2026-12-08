@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * echo_mic_dsp.h — Zero-malloc high-stopband polyphase Kaiser FIR decimator (96/48 kHz -> 16 kHz).
+ * echo_mic_dsp.h — Zero-malloc direct-form Kaiser FIR decimator (96/48 kHz -> 16 kHz).
  *
- * Provides > 109 dB stopband rejection at 9 kHz and > 127 dB across 18..48 kHz
- * (including 24..44 kHz ultrasound presence tones) before feeding FlushLock at 16 kHz.
+ * Stopband at 9 kHz is ~97 dB (48 kHz input) / ~105 dB (96 kHz input), and >= ~127 dB
+ * further out (including 24..44 kHz ultrasound presence tones) before FlushLock at 16 kHz.
  */
 #ifndef ECHO_MIC_DSP_H
 #define ECHO_MIC_DSP_H
@@ -21,7 +21,6 @@ typedef struct {
 	uint32_t raw_rate;
 	uint32_t ratio;
 	uint32_t taps;
-	uint32_t phase_len;
 	float    coeff[ECHO_MIC_DECIM_MAX_TAPS];
 	float    hist[ECHO_MIC_DECIM_CH][ECHO_MIC_DECIM_MAX_TAPS];
 } echo_mic_decim_t;

@@ -89,7 +89,6 @@ typedef struct {
 	double vol_ramp_co;
 
 	/* Cached control state for cheap change detection. */
-	uint32_t last_seq;
 	float    last_vol;
 	float    last_bass;
 	float    last_mid;

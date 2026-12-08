@@ -91,7 +91,7 @@ static inline int echo_mic_ring_writer_create(echo_mic_ring_writer_t *w, const c
 
 	uint32_t payload_bytes = block_frames * frame_bytes;
 	uint32_t slot_stride = echo_mic_align64((uint32_t)sizeof(echo_mic_slot_hdr_t) + payload_bytes);
-	size_t total = sizeof(echo_mic_ring_hdr_t) + (size_t)slot_stride * (size_t)slot_count;
+	size_t total = echo_mic_ring_bytes(block_frames, frame_bytes, slot_count);
 
 	/* Replace with a fresh inode so any lingering readers on an old inode never hit SIGBUS. */
 	(void)unlink(path);

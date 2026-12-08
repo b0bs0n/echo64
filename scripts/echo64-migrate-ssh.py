@@ -50,7 +50,7 @@ UNLOCK_NEW = bytes.fromhex("20008052c0035fd6")  # mov w0, #1; ret
 CANNOLI_TEE_SIZE = 647168
 CANNOLI_TEE_SHA256 = "b3be918bb0e3dd74e5e7b436809bfd83b9667e9ce58c0081e29aa8d78e7199d6"
 
-# Known shadowed 8349 cannoli uboot_a inputs (matching patch-uboot-unlocked.py & cannoli-boot-default.py)
+# Known shadowed 8349 cannoli uboot_a inputs (matching patch-uboot-unlocked.py)
 ROOT_A_SHA256 = "05881ce6e338b1726c62c5665a4dfcb35a6c63bd513883acb190bc28cb0a2631"
 TECHO5_SHA256 = "f6103b5d95a6c885762795593411d77497c9e67a2823e79d426128644a03a246"
 ONLY_SHA256 = "e46093154a55433f10a93ad6ec45ffa4def019bc679cd0cc8e2a445efe3eed9a"
@@ -480,7 +480,7 @@ def main() -> int:
     arch = ssh.checked("uname -m", "check architecture")
     if arch == "aarch64" and not args.force:
         raise SystemExit(
-            "error: unit is already running 64-bit aarch64 Linux; use `cannoli-ota flash-slot <a|b>` instead "
+            "error: unit is already running 64-bit aarch64 Linux; use `echo64-ota flash-slot <a|b>` instead "
             "(or pass --force)"
         )
 

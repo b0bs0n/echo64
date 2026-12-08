@@ -42,7 +42,6 @@ typedef struct {
 	int                    ctl_fd;
 	int                    notify_fd;
 	echo_mic_ring_reader_t ring;
-	uint64_t               daemon_gen;
 
 	int                    running;
 	int                    dead;
@@ -70,8 +69,7 @@ static int write_exact_sock(int fd, const void *buf, size_t len)
 }
 
 static int subscribe_ring(const char *run_dir, uint32_t ring_kind,
-			  int *ctl_fd_out, int *notify_fd_out, int *ring_fd_out,
-			  uint64_t *gen_out)
+			  int *ctl_fd_out, int *notify_fd_out, int *ring_fd_out)
 {
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0)
@@ -181,7 +179,6 @@ static int subscribe_ring(const char *run_dir, uint32_t ring_kind,
 	*ctl_fd_out = fd;
 	*notify_fd_out = fds[0];
 	*ring_fd_out = fds[1];
-	*gen_out = pkt.r.daemon_gen;
 	return 0;
 }
 
@@ -198,10 +195,7 @@ static int check_daemon_alive(echo_mic_ioplug_t *p)
 {
 	if (p->dead)
 		return -ENODEV;
-	if (__atomic_load_n(&p->ring.hdr->daemon_gen, __ATOMIC_ACQUIRE) != p->daemon_gen) {
-		p->dead = 1;
-		return -ENODEV;
-	}
+	/* A restarted daemon creates a fresh ring inode, so only the control socket signals death. */
 	struct pollfd pfd = { .fd = p->ctl_fd, .events = POLLHUP | POLLERR, .revents = 0 };
 	int pr = poll(&pfd, 1, 0);
 	if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
@@ -267,11 +261,8 @@ static snd_pcm_sframes_t ioplug_pointer(snd_pcm_ioplug_t *io)
 
 	uint64_t latest_blk = echo_mic_ring_latest(&p->ring);
 	uint64_t committed = latest_blk * (uint64_t)p->ring.block_frames;
+	/* latest_block is monotonic and transfer only consumes published blocks: read_pos <= committed. */
 	uint64_t read_pos = p->start_frame + p->consumed_frames;
-
-	if (committed < read_pos)
-		return (snd_pcm_sframes_t)(p->consumed_frames % io->buffer_size);
-
 	uint64_t unread = committed - read_pos;
 	uint64_t read_blk = read_pos / (uint64_t)p->ring.block_frames;
 
@@ -373,9 +364,6 @@ static int ioplug_poll_revents(snd_pcm_ioplug_t *io, struct pollfd *pfd,
 	uint64_t latest_blk = echo_mic_ring_latest(&p->ring);
 	uint64_t committed = latest_blk * (uint64_t)p->ring.block_frames;
 	uint64_t read_pos = p->start_frame + p->consumed_frames;
-	if (committed < read_pos)
-		return 0;
-
 	uint64_t unread = committed - read_pos;
 	uint64_t read_blk = read_pos / (uint64_t)p->ring.block_frames;
 	if (unread > (uint64_t)io->buffer_size ||
@@ -486,7 +474,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(echo_mic)
 	p->ring.fd = -1;
 
 	int ring_fd = -1;
-	int err = subscribe_ring(run_dir, kind, &p->ctl_fd, &p->notify_fd, &ring_fd, &p->daemon_gen);
+	int err = subscribe_ring(run_dir, kind, &p->ctl_fd, &p->notify_fd, &ring_fd);
 	if (err < 0) {
 		free(p);
 		return err;

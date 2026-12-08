@@ -8,7 +8,7 @@ Native `aarch64` Alpine Linux 3.25 `APKBUILD` recipes for composing `echo64` Squ
 |---|---|
 | `echo64-keys` | Rotatable public signing key(s) under `/etc/apk/keys/` (`echo64-2026.rsa.pub`) and `/etc/apk/repositories.d/echo64.list`. |
 | `echo64-firmware-mt7663` | Tag-pinned (`20250917`) upstream `linux-firmware` `mt7663pr2h.bin` and `mt7663_n9_v3.bin` (SHA-256 verified) under `/lib/firmware/mediatek/`. |
-| `echo64-base` | `/sbin/echo64-init` (+ `/sbin/cannoli-init` symlink), `/sbin/reboot-bootloader`, `/usr/bin/echo64-slot-ctl` (atomic `UBI_IOCEBCH` LEB-3 `uboot_a` switcher), `echo64-ota`, `echo64-leds`, `echo64-mic-init`, `lsubi`, `wifi-connect`, `/etc/echo64/{services.d,shutdown.d}/`, `90-firstboot-ota.sh`, plus `mtd-utils-ubi` and `squashfs-tools`. |
+| `echo64-base` | `/sbin/echo64-init`, `/sbin/reboot-bootloader`, `/usr/bin/echo64-slot-ctl` (atomic `UBI_IOCEBCH` LEB-3 `uboot_a` switcher), `echo64-ota`, `echo64-leds`, `lsubi`, `wifi-connect`, `/etc/echo64/{services.d,shutdown.d}/`, `90-firstboot-ota.sh`, plus `mtd-utils-ubi` and `squashfs-tools`. |
 | `echo64-dsp` (`-cannoli`, `-churro`) | ARMv8 NEON ALSA `extplug` playback DSP plugins, `echo-dsp-ctl`, `echo-dsp-play`, depending on Alpine's `alsa-plugins` (for `speexrate`). |
 | `echo64-mic` | `echo-micd` (unified UL9 capture + FlushLock v2 NEON AEC/BF), `echo-mic-ctl`, `libasound_module_pcm_echo_mic.so`, and service/shutdown hooks. |
 | `echo64-board` (`-cannoli`, `-churro`) | Mutually exclusive board profiles pulling `echo64-base`, board DSP, `echo64-mic`, and installing the single unified `/etc/alsa/conf.d/50-echo64.conf` (from `mic/asound.<board>.mic.conf`). |
@@ -20,35 +20,7 @@ Native `aarch64` Alpine Linux 3.25 `APKBUILD` recipes for composing `echo64` Squ
 
 ## Local Build (`aarch64` container)
 
-```sh
-# 0. (Optional) Build reproducible Linux 6.12 boot FIT images (cannoli & churro)
-docker run --rm --platform linux/arm64 \
-  -v "$PWD":/work \
-  docker.io/library/alpine:3.25 \
-  /work/scripts/build-boot-fit.sh all
-
-# 1. Build all packages (includes echo64-boot when out/*-612-boot-a.itb exist;
-#    use ECHO64_DEV_KEYS=1 for ephemeral local dev signing, or pass
-#    -v /path/to/echo64-2026.rsa:/key.rsa:ro -e APK_SIGN_KEY=/key.rsa for release signing)
-docker run --rm --platform linux/arm64 \
-  -v "$PWD":/work \
-  -v /path/to/techo5:/techo5:ro \
-  -e TECHO5_SRC=/techo5 \
-  -e ECHO64_DEV_KEYS=1 \
-  docker.io/library/alpine:3.25 \
-  /work/scripts/build-aports.sh all
-
-# 2. Assemble SquashFS images (PROFILE: base | techo5 | full)
-docker run --rm --platform linux/arm64 \
-  -v "$PWD":/work \
-  -v "$PWD/out/apk-repo":/repo:ro \
-  -e TARGET_DEVICE=cannoli \
-  -e PROFILE=techo5 \
-  -e LOCAL_APK_REPO=/repo/v3.25 \
-  -e TRUST_KEYS_DIR=/repo/keys \
-  docker.io/library/alpine:3.25 \
-  /work/scripts/build-image-from-apk.sh
-```
+Follow [Building from Source](../README.md#building-from-source). `build-aports.sh` also packages `echo64-boot` when `out/*-612-boot-a.itb` exist. Use `-e ECHO64_DEV_KEYS=1` for ephemeral dev signing, or `-v /path/to/echo64-2026.rsa:/key.rsa:ro -e APK_SIGN_KEY=/key.rsa` for release signing.
 
 ## Signing Key, Key Rotation & Publishing to GitHub Pages
 
@@ -60,21 +32,3 @@ docker run --rm --platform linux/arm64 \
 ## Switching to a Custom Repo Server Later
 
 - **For new builds and existing devices:** edit `aports/echo64-keys/echo64.list` and publish an updated `echo64-keys` package. Because `apk 3.0+` reads `/etc/apk/repositories.d/echo64.list` directly, updating `echo64-keys` migrates devices cleanly.
-
-## Migrating from Classic `system-alpine-3.25.sqfs`
-
-Units currently running the classic `build-alpine-rootfs.sh` image do not yet have `echo64-ota` or the `echo64` apk key. Migrate once over Wi-Fi into the inactive A/B slot:
-
-```sh
-scp out/cannoli-612-boot-a.itb out/system-cannoli-techo5.sqfs root@<ECHO_IP>:/tmp/
-ssh root@<ECHO_IP> '
-  set -e
-  cannoli-ota status
-  cannoli-ota flash-slot <inactive_a_or_b> /tmp/cannoli-612-boot-a.itb /tmp/system-cannoli-techo5.sqfs
-  rm -f /tmp/cannoli-612-boot-a.itb /tmp/system-cannoli-techo5.sqfs
-  cannoli-ota set-default <inactive_a_or_b>
-  reboot
-'
-```
-
-After rebooting into the apk-built slot, future updates and package changes run directly on the device with `echo64-ota upgrade`, `echo64-ota add <pkg>`, and `echo64-ota del <pkg>`.

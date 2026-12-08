@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * echo_mic_dsp.c — Zero-malloc polyphase Kaiser FIR decimator (96/48 kHz -> 16 kHz).
+ * echo_mic_dsp.c — Zero-malloc direct-form Kaiser FIR decimator (96/48 kHz -> 16 kHz).
  */
 #include "echo_mic_dsp.h"
 
@@ -36,16 +36,14 @@ void echo_mic_decim_init(echo_mic_decim_t *dec, uint32_t raw_rate)
 
 	if (ratio == 1u) {
 		dec->taps = 1u;
-		dec->phase_len = 1u;
 		dec->coeff[0] = 1.0f;
 		return;
 	}
 
-	dec->phase_len = ECHO_MIC_DECIM_PHASE_LEN;
-	dec->taps = ratio * dec->phase_len; /* 240 @ 96 kHz, 120 @ 48 kHz */
+	dec->taps = ratio * ECHO_MIC_DECIM_PHASE_LEN; /* 240 @ 96 kHz, 120 @ 48 kHz */
 
 	/* Flat through 6.6 kHz (-0.1 dB, -2.4 dB at 7.05 kHz) to preserve top microWakeWord
-	 * mel bands while maintaining >95 dB stopband rejection at 9 kHz and >130 dB at 18+ kHz. */
+	 * mel bands; stopband at 9 kHz is ~97 dB (48 kHz) / ~105 dB (96 kHz). */
 	const double beta = 7.5;
 	const double inv_i0 = 1.0 / bessel_i0(beta);
 	const double fc = 7300.0 / (double)dec->raw_rate;

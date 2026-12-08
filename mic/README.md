@@ -20,15 +20,18 @@ Just as `dsp/` provides a single shared playback sink for every Linux audio clie
           │
           ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ echo-micd (3-thread zero-stall resident daemon)                     │
+  │ echo-micd (5-thread zero-stall resident daemon)                     │
   │                                                                     │
   │  Thread 0 (Capture RT)                                              │
   │   └─ reads hw:0,9, strips unwired slot -> /run/echo-mic/raw.ring    │
   │                                                                     │
   │  Thread 2 (Processing Worker)                                       │
-  │   ├─ 240/120-tap polyphase Kaiser FIR decimator (96/48 -> 16 kHz)   │
+  │   ├─ 240/120-tap direct-form Kaiser FIR decimator (96/48 -> 16 kHz) │
   │   └─ in-process NEON FlushLock v2 (AEC + WPE + WPD + leveler + MWW) │
   │       -> /run/echo-mic/clean.ring + /run/echo-mic/state             │
+  │                                                                     │
+  │  Threads 3-4 (FlushLock async workers)                              │
+  │   └─ microWakeWord inference + background WPD beamformer update     │
   │                                                                     │
   │  Thread 1 (Control, Privacy & Events)                               │
   │   ├─ /run/echo-mic/ctl.sock (SCM_RIGHTS ring FDs, RPC, EVT_* push)  │
@@ -61,7 +64,7 @@ MT8519 playback (`hw:0,1`, `DL2`) runs through the `dsp/` ALSA `extplug` before 
 
 ## Using ALSA Capture Streams
 
-Install [asound.cannoli.mic.conf](asound.cannoli.mic.conf) or [asound.churro.mic.conf](asound.churro.mic.conf) as `/etc/asound.conf` (done automatically by `scripts/build-alpine-rootfs.sh` when `out/mic/` is present). Both configs use ALSA `asym` to pair `pcm.echo_dsp_plug` (playback) with `pcm.echo_mic_clean_plug` (capture) as `pcm.!default`.
+Install [asound.cannoli.mic.conf](asound.cannoli.mic.conf) or [asound.churro.mic.conf](asound.churro.mic.conf) as `/etc/alsa/conf.d/50-echo64.conf` (done automatically by the `echo64-board-<board>` package). Both configs use ALSA `asym` to pair `pcm.echo_dsp_plug` (playback) with `pcm.echo_mic_clean_plug` (capture) as `pcm.!default`.
 
 Multiple root ALSA clients can record simultaneously alongside `echod`:
 
@@ -129,17 +132,12 @@ make -C mic test
 ECHO_WAKE_MODEL=/path/to/alexa.tflite make -C mic test
 ```
 
-### Cross-Compile for `aarch64-linux-musl` (`Cortex-A55`)
+### `aarch64` Package (`Cortex-A55`)
 
-```sh
-podman run --rm -v "$PWD":/work docker.io/library/alpine:3.22 /work/scripts/build-mic.sh
-```
-
-Outputs stripped binaries to `out/mic/`:
+The `echo64-mic` package (`aports/echo64-mic`) builds `make -C mic release` natively in the `aarch64` pipeline (see [Building from Source](../README.md#building-from-source)) and installs:
 - `echo-micd` (`~305 KB`, links only `libasound.so.2` and `libc.musl-aarch64.so.1`)
 - `echo-mic-ctl` (`~51 KB`, `-static` musl)
 - `libasound_module_pcm_echo_mic.so` (`~11 KB`, verified `_snd_pcm_echo_mic_open` and `__snd_pcm_echo_mic_open_dlsym_pcm_001` exports)
-- `asound.cannoli.mic.conf` and `asound.churro.mic.conf`
 
 ### Live Performance (Echo Pop `churro`, Dual `ES7243L`, Pinned 1300 MHz)
 

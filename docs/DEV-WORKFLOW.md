@@ -62,7 +62,21 @@ podman run --rm -v "$PWD":/work echo64:24.04 bash -c '
 '
 ```
 
-### 3.3 Multi-SKU Hardware Probing (`cannoli-board-probe`)
+### 3.3 Packaging a Local Kernel into a Boot FIT
+
+`scripts/build-boot-fit.sh` accepts a prebuilt `Image` and/or DTB for one board (it skips the kernel build and Kconfig checks but still runs the DTB flash-safety pre-flight):
+
+```bash
+docker run --rm --platform linux/arm64 -v "$PWD":/work \
+  -e KERNEL_IMAGE=/work/out/kbuild-p3/arch/arm64/boot/Image \
+  -e DTB=/work/out/mt8519-amazon-cannoli-flash.dtb \
+  docker.io/library/alpine:3.25 \
+  /work/scripts/build-boot-fit.sh cannoli
+```
+
+The result lands in `out/cannoli-612-boot-a.itb`; test it with a USB RAM boot (5.1) before flashing.
+
+### 3.4 Multi-SKU Hardware Probing (`cannoli-board-probe`)
 
 Echo Dot 5 boards vary across three I2C subsystems:
 - **LED ring (`i2c0` @ `0x31`)**: ISSI `IS31FL3246` or TI `LP5036`
@@ -79,48 +93,11 @@ The ambient light sensor (`tsl2540@39`, `0013-iio-light-add-ams-tsl2540.patch`) 
 
 ## 4. Building `apk` Packages, Boot FITs & Flash Images
 
-### 4.1 Native `aarch64` Alpine 3.25 Pipeline (Primary)
+Run the native `aarch64` pipeline in [README.md](../README.md#building-from-source) (`build-boot-fit.sh` → `build-aports.sh` → `build-image-from-apk.sh`, plus `make -C dsp test` / `make -C mic test`). Outputs, each with automatic pre-flight checks:
 
-```bash
-# 1. Host ASan/UBSan playback DSP and mic/FlushLock unit tests
-make -C dsp test
-make -C mic test
-
-# 2. Reproducible Linux 6.12.120 boot FIT images (cannoli & churro)
-docker run --rm --platform linux/arm64 \
-  -v "$PWD":/work \
-  docker.io/library/alpine:3.25 \
-  /work/scripts/build-boot-fit.sh all
-
-# 3. All echo64 & TECHO5 apk packages (use ECHO64_DEV_KEYS=1 for ephemeral local dev signing)
-docker run --rm --platform linux/arm64 \
-  -v "$PWD":/work \
-  -v /path/to/techo5:/techo5:ro \
-  -e TECHO5_SRC=/techo5 \
-  -e ECHO64_DEV_KEYS=1 \
-  docker.io/library/alpine:3.25 \
-  /work/scripts/build-aports.sh all
-
-# 4. Assemble flashable zstd-19 SquashFS images (PROFILE: base | techo5 | full)
-docker run --rm --platform linux/arm64 \
-  -v "$PWD":/work \
-  -v "$PWD/out/apk-repo":/repo:ro \
-  -e TARGET_DEVICE=cannoli \
-  -e PROFILE=techo5 \
-  -e LOCAL_APK_REPO=/repo/v3.25 \
-  -e TRUST_KEYS_DIR=/repo/keys \
-  docker.io/library/alpine:3.25 \
-  /work/scripts/build-image-from-apk.sh
-```
-
-Outputs (with automatic pre-flight checks):
 - `out/cannoli-612-boot-a.itb` & `out/churro-612-boot-a.itb` — reproducible `boot_a`/`boot_b` FIT images (`~11 MiB`, verified `<= 13.04 MiB` / `0xD0B000`, stage-1 initramfs ELF deps musl-only, all `mtd0..mtd6` partitions verified `read-only;` in packed DTB).
 - `out/apk-repo/v3.25/aarch64/*.apk` + `APKINDEX.tar.gz` — signed `apk` repository (19 packages including `echo64-boot-{cannoli,churro}`).
 - `out/system-<board>-{base,techo5}.sqfs` — zstd-19 SquashFS (`~13 MiB` `base`, `~34 MiB` `techo5`; verified free of baked-in credentials/host keys and verified `messagebus` user created).
-
-### 4.2 Legacy Cross-Compile Scripts (Optional)
-
-Standalone `zig` cross-compile scripts (`scripts/build-airplay2.sh`, `scripts/build-dsp.sh`, `scripts/build-mic.sh`) and `scripts/build-alpine-rootfs.sh` / `scripts/build-alpine-flash.sh` remain in `scripts/` for quick local cross-builds against `alpine:3.22` / `Containerfile`.
 
 ---
 

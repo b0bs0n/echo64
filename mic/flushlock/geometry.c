@@ -63,19 +63,6 @@ static void geometry_init_churro(ArrayGeometry *g) {
     g->pos_z[1] = 0.0188;
 }
 
-#if MAX_MICS >= 4
-/* Built-in Echo 2nd gen (radar) 4-mic subset {0, 2, 4, 6}: 3 equilateral outer mics (62.4 mm) + center (36 mm). */
-static void geometry_init_radar4(ArrayGeometry *g) {
-    static const double radar4_pos[4][2] = {
-        {-0.01112,  0.03424}, /* mic 0 (108 deg) */
-        {-0.02409, -0.02675}, /* mic 2 (228 deg) */
-        { 0.03521, -0.00748}, /* mic 4 (348 deg) */
-        { 0.00000,  0.00000}, /* mic 6 (center)  */
-    };
-    geometry_init(g, 4, radar4_pos, 16000, 343.0, 1.0);
-}
-#endif
-
 static double geometry_max_spacing(const ArrayGeometry *g) {
     double d_max = 0.0;
     for (int i = 0; i < g->num_mics; i++) {

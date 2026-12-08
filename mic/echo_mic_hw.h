@@ -10,7 +10,6 @@
 #include <stdint.h>
 
 enum {
-	ECHO_MIC_SKU_NONE          = 0,
 	ECHO_MIC_SKU_AK5704        = 1,
 	ECHO_MIC_SKU_TLV320ADC5140 = 2,
 	ECHO_MIC_SKU_ES7243L       = 3,

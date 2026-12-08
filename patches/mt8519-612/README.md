@@ -5,9 +5,7 @@ Drop-in files and unified patches for a mainline Linux 6.12 LTS tree (`src/linux
 | Path | Origin |
 |---|---|
 | `include/dt-bindings/clock/mt8519-clk.h` | vendor 5.4, unchanged IDs |
-| `include/dt-bindings/pinctrl/mt8519-pinfunc.h` | vendor 5.4, unchanged (needs mainline `mt65xx.h`) |
 | `include/dt-bindings/power/mt8519-power.h` | vendor 5.4, unchanged IDs |
-| `include/dt-bindings/reset/mt8519-resets.h` | vendor 5.4; guard and `MT8512_`/`MT8169_` prefixes renamed to `MT8519_`, values unchanged |
 | `drivers/clk/mediatek/clk-mt8519.c` | apmixedsys + topckgen + infracfg_ao, local probe sized by `*_NR_CLK` |
 | `drivers/clk/mediatek/clk-mt8519-pericfg.c` | `mtk_clk_simple_probe` |
 | `drivers/clk/mediatek/clk-mt8519-imp_iic_wrap_{ao,peri}.c` | `mtk_clk_simple_probe` |

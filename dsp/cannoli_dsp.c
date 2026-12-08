@@ -40,6 +40,8 @@
 
 /* Default limiter ceilings (dBFS) and absolute thermal throttling caps (tiers 0..3). */
 #define FBL_DEFAULT_DB     (-0.1)
+static const double band_lim_db[CANNOLI_DSP_BANDS] = { -2.0, -1.0, -1.0, -1.0 };
+static const double thermal_cap_db[4]              = {  0.0, -2.0, -3.0, -5.0 };
 
 enum {
 	RBJ_HP = 0,
@@ -589,7 +591,6 @@ static double uspd_fbl_db_for_vol(const cannoli_dsp_t *d, float vol)
 
 static double fbl_base_db_for_tier(int tier)
 {
-	static const double thermal_cap_db[4] = { 0.0, -2.0, -3.0, -5.0 };
 	if (tier < 0) tier = 0;
 	if (tier > 3) tier = 3;
 	double full = FBL_DEFAULT_DB;
@@ -611,16 +612,13 @@ static double compute_us_target_amp(const cannoli_dsp_t *d, int muted)
 
 static void update_limiter_ceilings(cannoli_dsp_t *d)
 {
-	static const double base_band[CANNOLI_DSP_BANDS] = { -2.0, -1.0, -1.0, -1.0 };
-	static const double thermal_cap_db[4]            = {  0.0, -2.0, -3.0, -5.0 };
-
 	int tier = d->last_thermal;
 	if (tier < 0) tier = 0;
 	if (tier > 3) tier = 3;
 
 	/* MBL thermal throttling: absolute dB caps, never raising a band above its default. */
 	for (int b = 0; b < CANNOLI_DSP_BANDS; b++) {
-		double lim = base_band[b];
+		double lim = band_lim_db[b];
 		if (tier > 0 && thermal_cap_db[tier] < lim)
 			lim = thermal_cap_db[tier];
 		limiter_set_ceiling(&d->band_lim[b], lim);
@@ -678,7 +676,6 @@ void cannoli_dsp_init(cannoli_dsp_t *d, double sample_rate)
 	d->us_fade_alpha      = 1.0 - exp(-1.0 / (0.02 * d->sample_rate));
 	d->voleq_smooth_alpha = 1.0 - exp(-((double)CANNOLI_DSP_FRAME * 1000.0 / d->sample_rate) / 20.0);
 
-	d->last_seq       = UINT32_MAX;
 	d->last_vol       = -1.0f;
 	d->last_bass      = 99.0f;
 	d->last_mid       = 99.0f;
@@ -691,12 +688,11 @@ void cannoli_dsp_init(cannoli_dsp_t *d, double sample_rate)
 	init_driver_eq(d);
 
 	static const double lim_fc[3]   = { 200.0, 900.0, 5000.0 };
-	static const double lim_thr[4]  = {  -2.0,  -1.0,   -1.0,  -1.0 };
 	static const double lim_rel[4]  = { 500.0, 300.0,  200.0, 200.0 };
 
 	xover4_init(&d->lim_xover, lim_fc, d->sample_rate);
 	for (int b = 0; b < CANNOLI_DSP_BANDS; b++)
-		limiter_init(&d->band_lim[b], lim_thr[b], 2.0, lim_rel[b], 0.0, d->sample_rate);
+		limiter_init(&d->band_lim[b], band_lim_db[b], 2.0, lim_rel[b], 0.0, d->sample_rate);
 	limiter_init(&d->full_lim, FBL_DEFAULT_DB, 1.0, 8.0, 24.0, d->sample_rate);
 
 	echo_dsp_state_t def;
@@ -821,7 +817,6 @@ void cannoli_dsp_apply_state(cannoli_dsp_t *d, const echo_dsp_state_t *st, int t
 		update_limiter_ceilings(d);
 
 	d->last_flags = st->flags;
-	d->last_seq   = st->seq;
 }
 
 /* Process one complete 768-sample stereo frame in d->frame_lr -> mono output in out_mono. */

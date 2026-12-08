@@ -58,15 +58,9 @@ typedef struct {
     MultiBeamWakeWordDetector ref_wakeword;
     CausalAGC out_agc;
 
-    double scan_acc[WW_CHUNK_SAMPLES * MAX_SCAN_BEAMS];
-    double locked_acc[WW_CHUNK_SAMPLES];
-    int acc_hops;
     int64_t sample_cursor;
-    int64_t last_any_trigger_sample;
     int64_t bg_freeze_until_sample;
     double ref_peak_rms;
-    double last_ww_peak_score;
-    bool enable_wake_ctrl;
     double base_ww_th;
     double base_ww_flush_th;
     double base_lww_th;
@@ -123,17 +117,12 @@ static void pipeline_reset(VoiceIsolationPipeline *p) {
     }
     wakeword_reset(&p->ref_wakeword);
     agc_reset(&p->out_agc);
-    memset(p->scan_acc, 0, sizeof(p->scan_acc));
-    memset(p->locked_acc, 0, sizeof(p->locked_acc));
-    p->acc_hops = 0;
     p->sample_cursor = 0;
-    p->last_any_trigger_sample = -(int64_t)10 * p->sr;
     p->bg_freeze_until_sample = -1;
     p->ref_peak_rms = 1e-8;
-    p->last_ww_peak_score = 0.0;
 }
 
-/* Initialize pipeline in-place (zero malloc when MAX_MICS <= 4 and using static BSS storage!). */
+/* Initialize pipeline in place (no heap allocations; the daemon uses static BSS storage). */
 static int pipeline_init_inplace(
     VoiceIsolationPipeline *p,
     const ArrayGeometry *geom,
@@ -189,7 +178,6 @@ static int pipeline_init_inplace(
         }
     }
 
-    p->enable_wake_ctrl = true;
     p->base_ww_th = p->wakeword.cfg.threshold;
     p->base_ww_flush_th = p->wakeword.cfg.flush_threshold;
     if (cfg.enable_locked_wakeword) {
@@ -209,29 +197,6 @@ static void pipeline_deinit(VoiceIsolationPipeline *p) {
     if (p->cfg.enable_locked_wakeword) wakeword_free(&p->locked_wakeword);
     wakeword_free(&p->ref_wakeword);
 }
-
-#ifndef ASP_DAEMON_ONLY
-/* Heap-allocate and initialize the complete pipeline. */
-static VoiceIsolationPipeline *pipeline_create(
-    const ArrayGeometry *geom,
-    const MWWModel *model,
-    PipelineConfig cfg
-) {
-    VoiceIsolationPipeline *p = (VoiceIsolationPipeline *)calloc(1, sizeof(VoiceIsolationPipeline));
-    if (!p) return NULL;
-    if (pipeline_init_inplace(p, geom, model, cfg) != 0) {
-        free(p);
-        return NULL;
-    }
-    return p;
-}
-
-static void pipeline_destroy(VoiceIsolationPipeline *p) {
-    if (!p) return;
-    pipeline_deinit(p);
-    free(p);
-}
-#endif
 
 /* Shared 3-layer false-lock guard + playback-safe lock preservation for sync and async paths. */
 static bool pipeline_eval_scan_guards(
@@ -362,208 +327,5 @@ static bool pipeline_eval_scan_guards(
 
     return false;
 }
-
-#ifndef ASP_DAEMON_ONLY
-/* Process one strictly causal 256-sample hop.
- * mics_hop: [STFT_H * M] interleaved doubles
- * ref_hop:  [STFT_H] doubles (may be NULL -> treated as silence)
- * iso_agc_out: [STFT_H] float32 AGC-leveled mono speech
- * iso_raw_out: [STFT_H] float32 pre-AGC distortionless mono speech (may be NULL)
- * trig_out: optional LockedTrigger filled if a wake word triggered on this hop.
- * Returns true if a wake word triggered on this hop. */
-static bool pipeline_process_hop(
-    VoiceIsolationPipeline *p,
-    const double *mics_hop,
-    const double *ref_hop,
-    float *iso_agc_out,
-    float *iso_raw_out,
-    LockedTrigger *trig_out
-) {
-    int M = p->M;
-    int B = p->cfg.beamformer.num_scan_beams;
-
-    double ref_in[STFT_H];
-    if (ref_hop) {
-        memcpy(ref_in, ref_hop, STFT_H * sizeof(double));
-    } else {
-        memset(ref_in, 0, sizeof(ref_in));
-    }
-
-    /* Stage 0: Phase-matched causal 80 Hz Butterworth HPF */
-    double mics_hp[STFT_H * MAX_MICS];
-    double ref_hp[STFT_H];
-    hpf2_process_interleaved(&p->hp_mics, mics_hop, mics_hp, STFT_H);
-    hpf2_process_interleaved(&p->hp_ref, ref_in, ref_hp, STFT_H);
-
-    /* Track causal ~0.35 s peak reference envelope for device self-reply guard */
-    double ref_sum2 = 0.0;
-    for (int i = 0; i < STFT_H; i++) ref_sum2 += ref_hp[i] * ref_hp[i];
-    double ref_blk_rms = sqrt(ref_sum2 / (double)STFT_H + 1e-18);
-    double rel_dec = pow(0.977, (double)STFT_H / 128.0);
-    if (ref_blk_rms > p->ref_peak_rms) {
-        p->ref_peak_rms = 0.5 * p->ref_peak_rms + 0.5 * ref_blk_rms;
-    } else {
-        p->ref_peak_rms = rel_dec * p->ref_peak_rms + (1.0 - rel_dec) * ref_blk_rms;
-    }
-
-    /* Stage 1: Multi-channel Kalman + NL AEC (2 x 128-sample sub-blocks) */
-    double mics_aec[STFT_H * MAX_MICS];
-    double echo_hat[STFT_H * MAX_MICS];
-    if (p->cfg.enable_aec) {
-        for (int s = 0; s < p->aec_subblocks; s++) {
-            int off_s = s * AEC_B;
-            aec_process_block(
-                &p->aec,
-                mics_hp + off_s * M,
-                ref_hp + off_s,
-                mics_aec + off_s * M,
-                echo_hat + off_s * M
-            );
-        }
-    } else {
-        memcpy(mics_aec, mics_hp, (size_t)(STFT_H * M) * sizeof(double));
-        memset(echo_hat, 0, (size_t)(STFT_H * M) * sizeof(double));
-    }
-
-    /* Stage 2 & 4-5: Dual-Ring Spatial Scanner + RLS-WPE + Locked WPD + Gentle Locked RES */
-    bool freeze_bg = p->sample_cursor < p->bg_freeze_until_sample;
-    double scan_hop[STFT_H * MAX_SCAN_BEAMS];
-    double target_raw[STFT_H];
-    spatial_process_hop(&p->spatial, mics_aec, echo_hat, freeze_bg, scan_hop, target_raw);
-
-    /* Feed scan beams & locked beam per 256-sample hop (bit-identical to 80 ms chunking,
-     * eliminates 80 ms CPU sawtooth spike!) */
-    p->sample_cursor += STFT_H;
-
-    bool trig_fired = false;
-    LockedTrigger ltrig;
-    memset(&ltrig, 0, sizeof(ltrig));
-
-    double scores[MAX_SCAN_BEAMS];
-    memset(scores, 0, sizeof(scores));
-    WakeWordTrigger ww_trig;
-    memset(&ww_trig, 0, sizeof(ww_trig));
-    int ww_rc = 0;
-
-    int lww_rc = 0;
-    double lscore = 0.0;
-    WakeWordTrigger l_ww_trig;
-    memset(&l_ww_trig, 0, sizeof(l_ww_trig));
-    if (p->enable_wake_ctrl) {
-        ww_rc = wakeword_feed_hop(&p->wakeword, scan_hop, STFT_H, scores, &ww_trig);
-        if (p->cfg.enable_locked_wakeword) {
-            lww_rc = wakeword_feed_hop(&p->locked_wakeword, target_raw, STFT_H, &lscore, &l_ww_trig);
-        }
-        double peak_s = lscore;
-        for (int b = 0; b < B; b++) {
-            if (scores[b] > peak_s) peak_s = scores[b];
-        }
-        p->last_ww_peak_score = peak_s;
-    } else {
-        p->last_ww_peak_score = 0.0;
-    }
-
-    if (ww_rc >= 1 || lww_rc == 2) {
-        bool has_ww = (ww_rc == 2);
-        bool has_lww = (lww_rc == 2);
-
-        int64_t refr_samps = (int64_t)(p->cfg.wakeword.refractory_s * (double)p->sr);
-
-        if (has_ww) {
-            /* Exact moving-average group delay for microWakeWord: (W - 1) / 2 * 30 ms.
-             * Flush-probe triggers fire immediately at the end of the wake word (no trailing lag). */
-            int sw = p->cfg.wakeword.mww_sliding_window_size;
-            double mww_gd_s = ww_trig.from_flush ? 0.0 : (0.015 * (double)(sw > 1 ? (sw - 1) : 0));
-            int extra_delay_frames = (int)llround(mww_gd_s * (double)p->sr / (double)STFT_H);
-            int confirm_frames = p->cfg.wakeword.instant_trigger
-                ? 0
-                : (p->cfg.wakeword.peak_confirm_chunks * p->hops_per_ww_chunk);
-            int pause_frames = confirm_frames + extra_delay_frames;
-
-            DOAEstimate doa = spatial_lock_from_wakeword(&p->spatial, ww_trig.beam_idx, pause_frames, false);
-            bool commit_lock = false;
-            const DOAEstimate *doa_rep = &doa;
-            bool guard_ok = pipeline_eval_scan_guards(
-                &p->spatial, &p->cfg, &ww_trig, &doa,
-                p->spatial.is_locked, &p->spatial.last_doa, p->ref_peak_rms,
-                p->wakeword.cfg.threshold, false,
-                &commit_lock, &doa_rep
-            );
-
-            if (!guard_ok) {
-                /* Reject false alarm WITHOUT overwriting existing lock */
-                p->wakeword.last_trigger_sample = -(int64_t)10 * p->sr;
-            } else if ((p->sample_cursor - p->last_any_trigger_sample) >= refr_samps) {
-                if (commit_lock) {
-                    spatial_commit_lock(&p->spatial, &doa);
-                }
-                p->last_any_trigger_sample = p->sample_cursor;
-                p->bg_freeze_until_sample = p->sample_cursor + (int64_t)(p->cfg.freeze_bg_after_wake_s * (double)p->sr);
-
-                ltrig.valid = true;
-                ltrig.from_flush = ww_trig.from_flush;
-                ltrig.time_s = ww_trig.time_s;
-                ltrig.sample_idx = ww_trig.sample_idx;
-                ltrig.wake_score = ww_trig.score;
-                ltrig.winning_beam_idx = ww_trig.beam_idx;
-                ltrig.beam_azimuth_deg = ww_trig.beam_azimuth_deg;
-                ltrig.est_azimuth_deg = doa_rep->azimuth_deg;
-                ltrig.diffraction_scale = doa_rep->diffraction_scale;
-                ltrig.doa_confidence = doa_rep->confidence;
-                for (int b = 0; b < B; b++) ltrig.all_beam_scores[b] = ww_trig.all_beam_scores[b];
-                trig_fired = true;
-            }
-        }
-
-        /* Fallback: Dedicated Locked-Target Beam Wake-Word Trigger */
-        if (!trig_fired
-            && has_lww
-            && p->spatial.is_locked
-            && (p->sample_cursor - p->last_any_trigger_sample) >= refr_samps) {
-            double ref_peak_db = 20.0 * log10(p->ref_peak_rms + 1e-12);
-            if (ref_peak_db <= -10.5
-                && (ref_peak_db <= -28.0
-                    || (ref_peak_db <= -18.0 && l_ww_trig.score >= 0.88)
-                    || l_ww_trig.score >= 0.91)) {
-                const DOAEstimate *prev = &p->spatial.last_doa;
-                p->last_any_trigger_sample = p->sample_cursor;
-                p->bg_freeze_until_sample = p->sample_cursor + (int64_t)(p->cfg.freeze_bg_after_wake_s * (double)p->sr);
-
-                ltrig.valid = true;
-                ltrig.from_flush = l_ww_trig.from_flush;
-                ltrig.time_s = l_ww_trig.time_s;
-                ltrig.sample_idx = l_ww_trig.sample_idx;
-                ltrig.wake_score = l_ww_trig.score;
-                ltrig.winning_beam_idx = -1;
-                ltrig.beam_azimuth_deg = prev->azimuth_deg;
-                ltrig.est_azimuth_deg = prev->azimuth_deg;
-                ltrig.diffraction_scale = prev->diffraction_scale;
-                ltrig.doa_confidence = prev->confidence;
-                for (int b = 0; b < B; b++) ltrig.all_beam_scores[b] = scores[b];
-                trig_fired = true;
-            }
-        }
-        if (!trig_fired && has_lww) {
-            p->locked_wakeword.last_trigger_sample = -(int64_t)10 * p->sr;
-        }
-    }
-
-    /* Stage 6: Causal output 115 Hz sub-bass HPF + AGC */
-    double target_clean[STFT_H];
-    hpf2_process_interleaved(&p->out_hp, target_raw, target_clean, STFT_H);
-    if (p->cfg.enable_output_agc) {
-        agc_process_block(&p->out_agc, target_clean, iso_agc_out, STFT_H);
-    } else {
-        for (int i = 0; i < STFT_H; i++) iso_agc_out[i] = (float)target_clean[i];
-    }
-    if (iso_raw_out) {
-        for (int i = 0; i < STFT_H; i++) iso_raw_out[i] = (float)target_raw[i];
-    }
-    if (trig_fired && trig_out) {
-        *trig_out = ltrig;
-    }
-    return trig_fired;
-}
-#endif
 
 #endif /* ECHO_PIPELINE_C */

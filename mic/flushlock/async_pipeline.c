@@ -511,7 +511,7 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
             : (p->cfg.wakeword.peak_confirm_chunks * p->hops_per_ww_chunk);
         int pause_frames = confirm_frames + extra_delay_frames + lag_frames;
 
-        doa = spatial_lock_from_wakeword(s, msg->ww_trig.beam_idx, pause_frames, false);
+        doa = spatial_lock_from_wakeword(s, msg->ww_trig.beam_idx, pause_frames);
         const DOAEstimate *doa_rep = &doa;
         bool guard_ok = pipeline_eval_scan_guards(
             s, &p->cfg, &msg->ww_trig, &doa,

@@ -274,13 +274,9 @@ typedef struct {
     /* Background covariances */
     c64 R_bg_1[STFT_F][MAX_MICS * MAX_MICS];
     c64 R_bg_wpe_1[STFT_F][MAX_MICS * MAX_MICS];
-#if MAX_MICS <= 4
     c64 R_bg_wpd_scan_buf[STFT_F * MAX_WPD_DIM * MAX_WPD_DIM];
     c64 R_bg_wpd_locked_buf[STFT_F * MAX_WPD_DIM * MAX_WPD_DIM];
     c64 R_nn_locked_buf[STFT_F * MAX_WPD_DIM * MAX_WPD_DIM];
-#else
-    c64 *R_arena;
-#endif
     c64 *R_bg_wpd_scan;   /* [STFT_F * Ks * Ks] tightly packed (lower triangle maintained) */
     c64 *R_bg_wpd_locked; /* [STFT_F * Kl * Kl] tightly packed (lower triangle maintained) */
 
@@ -334,7 +330,6 @@ typedef struct {
     double passive_doa_deg;
     bool passive_doa_valid;
     int passive_doa_hold;
-    double tr_bg_sb_cache;
     bool wpe_was_skipped;
     bool bg_was_quiet;
 } SpatialFrontEnd;
@@ -836,7 +831,6 @@ static void spatial_reset(SpatialFrontEnd *s) {
     s->passive_doa_deg = 0.0;
     s->passive_doa_valid = false;
     s->passive_doa_hold = 0;
-    s->tr_bg_sb_cache = 1e-18;
     s->wpe_was_skipped = false;
     s->bg_was_quiet = false;
 
@@ -859,18 +853,9 @@ static void spatial_init(SpatialFrontEnd *s, const ArrayGeometry *geom, Beamform
     rfft_init(&s->fft_bg, STFT_N);
     wpe_init(&s->wpe, STFT_F, s->M, cfg.wpe);
 
-#if MAX_MICS <= 4
     s->R_bg_wpd_scan = s->R_bg_wpd_scan_buf;
     s->R_bg_wpd_locked = s->R_bg_wpd_locked_buf;
     s->R_nn_locked = s->R_nn_locked_buf;
-#else
-    size_t n_sc = (size_t)STFT_F * (size_t)s->K_scan * (size_t)s->K_scan;
-    size_t n_lk = (size_t)STFT_F * (size_t)s->K_locked * (size_t)s->K_locked;
-    s->R_arena = (c64 *)calloc(n_sc + 2u * n_lk, sizeof(c64));
-    s->R_bg_wpd_scan = s->R_arena;
-    s->R_bg_wpd_locked = s->R_arena + n_sc;
-    s->R_nn_locked = s->R_arena + n_sc + n_lk;
-#endif
 
     /* Exact COLA sqrt-Hann window */
     double hann[STFT_N];
@@ -976,40 +961,16 @@ static void spatial_init(SpatialFrontEnd *s, const ArrayGeometry *geom, Beamform
 
 static void spatial_free(SpatialFrontEnd *s) {
     wpe_free(&s->wpe);
-#if MAX_MICS > 4
-    if (s->R_arena) { free(s->R_arena); s->R_arena = NULL; }
-#endif
     s->R_bg_wpd_scan = NULL;
     s->R_bg_wpd_locked = NULL;
     s->R_nn_locked = NULL;
 }
 
-#ifndef ASP_DAEMON_ONLY
-static void spatial_commit_lock(SpatialFrontEnd *s, const DOAEstimate *est) {
-    int M = s->M, Kl = s->K_locked;
-    size_t kl2 = (size_t)Kl * (size_t)Kl;
-    s->is_locked = true;
-    s->last_doa = *est;
-    memcpy(s->a_target, est->rtf, sizeof(s->a_target));
-    memcpy(s->R_nn_locked, s->R_bg_wpd_locked, (size_t)STFT_F * kl2 * sizeof(c64));
-    for (int f = 0; f < STFT_F; f++) {
-        compute_blocking_matrix_bin(M, s->a_target[f], s->B_blk[f]);
-        memcpy(s->R_nn_locked_1[f], s->R_bg_wpe_1[f], (size_t)(M * M) * sizeof(c64));
-    }
-    spatial_update_locked_weights(s);
-    for (int f = 0; f < STFT_F; f++) {
-        double wRw = quad_herm_lower(Kl, s->R_nn_locked + (size_t)f * kl2, s->w_locked[f]);
-        s->pf_stat_psd[f] = wRw > 1e-12 ? wRw : 1e-12;
-    }
-}
-#endif
-
 /* Estimate DOA + CW-RTF causally from the raw ring buffer _Y_ring at wake-word trigger. */
 static DOAEstimate spatial_lock_from_wakeword(
     SpatialFrontEnd *s,
     int winning_beam_idx,
-    int pause_frames_after_peak,
-    bool commit
+    int pause_frames_after_peak
 ) {
     int M = s->M, Ks = s->K_scan;
     size_t ks2 = (size_t)Ks * (size_t)Ks;
@@ -1295,12 +1256,6 @@ static DOAEstimate spatial_lock_from_wakeword(
         }
     }
     est.diffraction_scale = kappa_hat;
-
-#ifndef ASP_DAEMON_ONLY
-    if (commit) spatial_commit_lock(s, &est);
-#else
-    (void)commit;
-#endif
     return est;
 }
 
@@ -1347,7 +1302,7 @@ static DOAEstimate spatial_lock_from_external_trigger(SpatialFrontEnd *s) {
             best_b = b;
         }
     }
-    return spatial_lock_from_wakeword(s, best_b, 0, false);
+    return spatial_lock_from_wakeword(s, best_b, 0);
 }
 
 /* Evaluate 72-angle SRP-PHAT grid on cov over [srp_f0, srp_f1). Returns false when power < 5e-7. */
@@ -1413,7 +1368,7 @@ static bool spatial_eval_srp_grid(
     return true;
 }
 
-/* Unified ASR-optimal postfilter (shared by sync spatial_process_hop and async spatial_rt_step):
+/* Unified ASR-optimal postfilter (applied by spatial_rt_step):
  * - When internal playback is active: double-talk-safe square-root Wiener RES with OA floor.
  * - Always: gentle Rank-1 SDW-MWF with Observation Adding (Wang et al.; Ochiai & Iwamoto,
  *   IEEE/ACM TASLP 2024) + asymmetric temporal gain smoothing to lift low-SNR speech and
@@ -2121,57 +2076,5 @@ static void spatial_bg_step(
     if (passive_doa_deg_out) *passive_doa_deg_out = s->passive_doa_deg;
     if (passive_doa_valid_out) *passive_doa_valid_out = s->passive_doa_valid;
 }
-
-
-#ifndef ASP_DAEMON_ONLY
-/* Synchronous single-thread hop: delegates directly to spatial_rt_step + spatial_bg_step. */
-static void spatial_process_hop(
-    SpatialFrontEnd *s,
-    const double *mics_hop,
-    const double *echo_hop,
-    bool freeze_bg,
-    double *scan_audio,
-    double *target_audio
-) {
-    c64 Y[STFT_F][MAX_MICS];
-    c64 Y_wpe[STFT_F][MAX_MICS];
-    double echo_pwr[STFT_F];
-    int boot_req = 0;
-
-    spatial_rt_step(s, mics_hop, echo_hop, freeze_bg, false,
-                    s->bg_updates, s->echo_resid_updates,
-                    (const c64 (*)[MAX_MICS])s->w_omni, s->tr_bg_sb_cache, &boot_req,
-                    Y, Y_wpe, echo_pwr, target_audio);
-
-    bool w_omni_upd = false;
-    double tr_bg_sb = s->tr_bg_sb_cache;
-    spatial_bg_step(s, Y, Y_wpe, echo_pwr, freeze_bg, false,
-                    s->is_locked, s->on_axis_hangover,
-                    scan_audio, &w_omni_upd, &tr_bg_sb, NULL, NULL);
-    s->tr_bg_sb_cache = tr_bg_sb;
-
-    if (boot_req == 1 && s->is_locked) {
-        size_t kl2 = (size_t)s->K_locked * (size_t)s->K_locked;
-        memcpy(s->R_nn_locked, s->R_bg_wpd_locked, (size_t)STFT_F * kl2 * sizeof(c64));
-        for (int f = 0; f < STFT_F; f++) {
-            memcpy(s->R_nn_locked_1[f], s->R_bg_wpe_1[f], (size_t)(s->M * s->M) * sizeof(c64));
-        }
-        spatial_update_locked_weights(s);
-    } else if (boot_req == 2 && s->is_locked) {
-        size_t kl2 = (size_t)s->K_locked * (size_t)s->K_locked;
-        size_t tot_kl = (size_t)STFT_F * kl2;
-        for (size_t k = 0; k < tot_kl; k++) {
-            s->R_nn_locked[k].r = (real_t)(0.75 * s->R_nn_locked[k].r + 0.25 * s->R_bg_wpd_locked[k].r);
-            s->R_nn_locked[k].i = (real_t)(0.75 * s->R_nn_locked[k].i + 0.25 * s->R_bg_wpd_locked[k].i);
-        }
-        for (int f = 0; f < STFT_F; f++) {
-            for (int k = 0; k < s->M * s->M; k++) {
-                s->R_nn_locked_1[f][k] = c64_add(c64_scale(s->R_nn_locked_1[f][k], 0.75), c64_scale(s->R_bg_wpe_1[f][k], 0.25));
-            }
-        }
-        spatial_update_locked_weights(s);
-    }
-}
-#endif
 
 #endif /* ECHO_BEAMFORMER_C */

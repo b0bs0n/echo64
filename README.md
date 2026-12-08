@@ -43,9 +43,9 @@ Every Linux audio client (`echod` via `echo-dsp-play`, `techo5-shairport-sync`, 
 
 ### Unified Mic Capture Architecture (`mic/`)
 
-The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously inside a 3-thread resident daemon (`echo-micd`) and exposes both raw and echo-canceled streams concurrently to `echod` and any root Linux ALSA client via `/etc/alsa/conf.d/50-echo64.conf` (`asym` combining playback `echo_dsp_plug` + capture `echo_mic_clean_plug`):
+The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously inside a 5-thread resident daemon (`echo-micd`) and exposes both raw and echo-canceled streams concurrently to `echod` and any root Linux ALSA client via `/etc/alsa/conf.d/50-echo64.conf` (`asym` combining playback `echo_dsp_plug` + capture `echo_mic_clean_plug`):
 
-- **Dual versioned SPMC rings (`/run/echo-mic/{raw,clean}.ring`, `0600`):** `raw.ring` carries native `96 kHz` (`cannoli`) or `48 kHz` (`churro`) 5-channel `S32_LE` (`3` canonical mics + `2` hardware `DL2` AEC loopback channels via `O30 I40`/`O31 I41`); `clean.ring` carries `16 kHz` mono `S16_LE` voice processed by in-process NEON **FlushLock v2** (240/120-tap polyphase Kaiser decimation, Kalman PBFDAF + Hammerstein NL-AEC, causal RLS-WPE, 4-tap WPD beamformer, quiet-room 1-MWW / noisy 8–9-MWW idle gate, speech-gated leveler, and dynamic `.tflite` hot-swap).
+- **Dual versioned SPMC rings (`/run/echo-mic/{raw,clean}.ring`, `0600`):** `raw.ring` carries native `96 kHz` (`cannoli`) or `48 kHz` (`churro`) 5-channel `S32_LE` (`3` canonical mics + `2` hardware `DL2` AEC loopback channels via `O30 I40`/`O31 I41`); `clean.ring` carries `16 kHz` mono `S16_LE` voice processed by in-process NEON **FlushLock v2** (240/120-tap direct-form Kaiser FIR decimation, Kalman PBFDAF + Hammerstein NL-AEC, causal RLS-WPE, 4-tap WPD beamformer, quiet-room 1-MWW / noisy 8–9-MWW idle gate, speech-gated leveler, and dynamic `.tflite` hot-swap).
 - **Zero-copy `echod` bridge & ALSA `ioplug`:** `echod` stays pure Go (`CGO_ENABLED=0`), attaching over `/run/echo-mic/ctl.sock` (`SCM_RIGHTS` ring FDs + async control/model RPCs) without spawning an external-ASP subprocess. Standard Linux clients use `libasound_module_pcm_echo_mic.so` (`arecord -D default` for clean voice, `arecord -D echo_mic_raw` for 5-ch raw).
 - **Privacy & CLI:** `--start-muted` boot gate, `evdev` `SW_MUTE_DEVICE` latch with `SYN_DROPPED` resync, ring scrub on persistent mute, and `-static` `echo-mic-ctl` (`status`, `watch`, `mute`, `hush`, `gain`, `load`, `unload`). See [mic/README.md](mic/README.md) for the full ABI, mixer SKU table, and test commands.
 
@@ -97,7 +97,7 @@ echo64-ota upgrade --dry-run
 
 - **Atomic slot switching (`echo64-slot-ctl`):** every patched byte in `uboot_a` lies inside UBI LEB 3 (`0xBD000..0xFBFFF`), updated atomically via `UBI_IOCEBCH` with full FIT SHA-256 verification and fail-closed checks on static/unknown volumes.
 - **Automatic boot sync & Vol+ fallback:** `echo64-ota` keeps `boot_<target>` synchronized via FIT header SHA-256 comparison, protects the critical flash phase against SSH disconnects (`/run/echo64-ota.log`), and preserves the previous slot on **Vol+** at power-on.
-- **Manual image flashing:** `echo64-ota flash-slot <a|b> <boot.itb> [system.sqfs]` and `echo64-ota set-default <a|b>` remain available for testing custom local images (`cannoli-ota` and `churro-ota` are kept as compatibility symlinks).
+- **Manual image flashing:** `echo64-ota flash-slot <a|b> <boot.itb> [system.sqfs]` and `echo64-ota set-default <a|b>` remain available for testing custom local images.
 
 ---
 
@@ -137,13 +137,13 @@ make -C dsp test
 make -C mic test
 ```
 
-See [aports/README.md](aports/README.md) for package inventory, signing/key rotation, and mirror switching, and [docs/DEV-WORKFLOW.md](docs/DEV-WORKFLOW.md) for incremental kernel/DTB development and USB RAM-boot testing.
+See [aports/README.md](aports/README.md) for package inventory, release signing/key rotation, and mirror switching, and [docs/DEV-WORKFLOW.md](docs/DEV-WORKFLOW.md) for incremental kernel/DTB development, packaging a local kernel (`KERNEL_IMAGE=`/`DTB=`), and USB RAM-boot testing.
 
 ---
 
 ## Running & Debugging
 
-- **Init & service hooks:** `/sbin/echo64-init` (with `/sbin/cannoli-init` symlink) starts `dbus-daemon`, `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, stamps `/data/echo64/boot-ok-_<slot>` once network and `echod` are healthy, and runs pluggable drop-ins under `/etc/echo64/services.d/` (`bluetoothd -E`/`bluealsad`, `echo-micd --start-muted`, `echod run`) and reverse-ordered `/etc/echo64/shutdown.d/`.
+- **Init & service hooks:** `/sbin/echo64-init` starts `dbus-daemon`, `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, stamps `/data/echo64/boot-ok-_<slot>` once network and `echod` are healthy, and runs pluggable drop-ins under `/etc/echo64/services.d/` (`bluetoothd -E`/`bluealsad`, `echo-micd --start-muted`, `echod run`) and reverse-ordered `/etc/echo64/shutdown.d/`.
 - **Logs:** `/data/techo5-linux/echod.log` (rotated at 5 MB), `/var/log/echo-micd.log`, `/var/log/dbus.log`, `/var/log/bluetooth.log`, and `/run/echo64-ota.log`.
 - **Live DSP control:** `echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`, `echo-dsp-ctl volume 0.5`; `echo-mic-ctl status`, `echo-mic-ctl watch`.
 - **Pause auto-respawn:** `touch /run/techo5/hold && killall -TERM echod` (and `/run/echo-mic/hold` for `echo-micd`).

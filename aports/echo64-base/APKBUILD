@@ -39,7 +39,6 @@ source="
 	echo64-ota
 	echo64-slot-ctl.c
 	echo64-leds
-	echo64-mic-init
 	lsubi
 	wifi-connect
 	udhcpc.script
@@ -129,13 +128,11 @@ PY
 
 package() {
 	install -Dm755 "$srcdir/echo64-init" "$pkgdir/sbin/echo64-init"
-	ln -sf echo64-init "$pkgdir/sbin/cannoli-init"
 	install -Dm755 "$builddir/reboot-bootloader" "$pkgdir/sbin/reboot-bootloader"
 
 	install -Dm755 "$builddir/echo64-slot-ctl" "$pkgdir/usr/bin/echo64-slot-ctl"
 	install -Dm755 "$srcdir/echo64-ota" "$pkgdir/usr/bin/echo64-ota"
 	install -Dm755 "$srcdir/echo64-leds" "$pkgdir/usr/bin/echo64-leds"
-	install -Dm755 "$srcdir/echo64-mic-init" "$pkgdir/usr/bin/echo64-mic-init"
 	install -Dm755 "$srcdir/lsubi" "$pkgdir/usr/bin/lsubi"
 	install -Dm755 "$srcdir/wifi-connect" "$pkgdir/usr/bin/wifi-connect"
 	install -Dm755 "$srcdir/udhcpc.script" "$pkgdir/usr/share/echo64/udhcpc.script"

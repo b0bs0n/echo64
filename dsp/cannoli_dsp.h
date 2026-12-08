@@ -29,9 +29,7 @@
 #define CANNOLI_DSP_RATE        96000
 #define CANNOLI_DSP_CH          2
 #define CANNOLI_DSP_FRAME       768   /* 8.0 ms processing frame @ 96 kHz */
-#define CANNOLI_DSP_MBL_LA      192   /* 2.0 ms MBL look-ahead @ 96 kHz */
-#define CANNOLI_DSP_FBL_LA      96    /* 1.0 ms FBL look-ahead @ 96 kHz */
-#define CANNOLI_DSP_MAX_LA      192
+#define CANNOLI_DSP_MAX_LA      192   /* 2.0 ms max look-ahead @ 96 kHz */
 #define CANNOLI_DSP_MAX_HIST    8     /* >= max(H)+1 (FBL H = 3 -> 4) */
 #define CANNOLI_DSP_DRIVER_SECS 10
 #define CANNOLI_DSP_VOLEQ_SECS  2
@@ -83,7 +81,6 @@ typedef struct {
 	double vol_target;
 
 	/* Cached control state for cheap change detection. */
-	uint32_t last_seq;
 	float    last_vol;
 	float    last_bass;
 	float    last_mid;

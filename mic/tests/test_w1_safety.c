@@ -325,6 +325,19 @@ static MWWModel *g_model;
 static MWWInstance g_inst;
 static long g_accepted;
 
+/* Copy and parse an untrusted .tflite buffer; the caller keeps ownership of data. */
+static int mww_model_load_buffer(MWWModel *m, const uint8_t *data, size_t len)
+{
+	memset(m, 0, sizeof(*m));
+	if (!data || len < 64u || len > 0x7FFFFFFFu)
+		return -1;
+	uint8_t *copy = malloc(len);
+	if (!copy)
+		return -1;
+	memcpy(copy, data, len);
+	return mww_model_load_owned_buffer(m, copy, len);
+}
+
 /* Load an untrusted buffer; if accepted, run inference and flush probes like the wake path. */
 static int load_and_run(const uint8_t *buf, size_t len)
 {

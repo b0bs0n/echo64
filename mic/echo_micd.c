@@ -433,7 +433,7 @@ static void *proc_thread_main(void *arg)
 			echo_mic_fl_reset_queues();
 		}
 
-		/* High-stopband 240/120-tap polyphase Kaiser decimation (96/48 kHz -> 16 kHz). */
+		/* High-stopband 240/120-tap direct-form Kaiser decimation (96/48 kHz -> 16 kHz). */
 		echo_mic_decim_process(&d->decim, raw_5ch, rsh.frames, mics_320, ref_320);
 
 		/* Apply any pending wake model hot-swap or unload (takes heap buffer ownership). */

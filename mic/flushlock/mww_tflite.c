@@ -1078,39 +1078,6 @@ static int mww_model_load_owned_buffer(MWWModel *m, uint8_t *owned_buf, size_t l
     return 0;
 }
 
-/* Copy and parse an untrusted .tflite buffer; the caller keeps ownership of data. */
-static int mww_model_load_buffer(MWWModel *m, const uint8_t *data, size_t len) {
-    memset(m, 0, sizeof(*m));
-    if (!data || len < 64u || len > 0x7FFFFFFFu) return -1;
-    uint8_t *copy = (uint8_t *)malloc(len);
-    if (!copy) return -1;
-    memcpy(copy, data, len);
-    return mww_model_load_owned_buffer(m, copy, len);
-}
-
-#ifndef ASP_DAEMON_ONLY
-static int mww_model_load_file(MWWModel *m, const char *path) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        fprintf(stderr, "mww_tflite: cannot open model %s\n", path);
-        return -1;
-    }
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (sz <= 0) { fclose(fp); return -1; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-    if (!buf) { fclose(fp); return -1; }
-    if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) {
-        free(buf);
-        fclose(fp);
-        return -1;
-    }
-    fclose(fp);
-    return mww_model_load_owned_buffer(m, buf, (size_t)sz);
-}
-#endif
-
 static void mww_model_free(MWWModel *m) {
     if (m->owned_buf) {
         free(m->owned_buf);

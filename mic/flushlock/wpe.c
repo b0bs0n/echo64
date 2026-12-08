@@ -36,9 +36,7 @@ typedef struct {
     int ptr;
     int64_t count;  /* 64-bit: per-hop counter overflows int32 after ~397 days */
     c64 ring[MAX_WPE_HIST][STFT_F][MAX_MICS];
-#if MAX_MICS <= 4
     c64 P_buf[STFT_F * MAX_WPE_DIM * ((MAX_WPE_DIM + 3) & ~3)];
-#endif
     c64 *P;         /* [F * K * K_stride] contiguous rows for pure 4-wide NEON */
     c64 G[STFT_F][MAX_MICS][(MAX_WPE_DIM + 3) & ~3]; /* [f][m][k] contiguous in k for NEON dot */
     double pwr_ema[STFT_F];
@@ -81,18 +79,11 @@ static void wpe_init(CausalMultiChannelWPE *w, int n_freqs, int n_mics, WPEConfi
     w->K = n_mics * cfg.taps;
     w->K_stride = WPE_ROW_PAD(w->K);
     w->ring_len = cfg.delay + cfg.taps + 2;
-#if MAX_MICS <= 4
     w->P = w->P_buf;
-#else
-    w->P = (c64 *)calloc((size_t)n_freqs * (size_t)w->K * (size_t)w->K_stride, sizeof(c64));
-#endif
     wpe_reset(w);
 }
 
 static void wpe_free(CausalMultiChannelWPE *w) {
-#if MAX_MICS > 4
-    if (w->P) free(w->P);
-#endif
     w->P = NULL;
 }
 

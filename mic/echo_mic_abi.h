@@ -49,7 +49,6 @@
 /* Fixed geometry constants */
 #define ECHO_MIC_RAW_CHANNELS   5u    /* ch0..2 canonical mics + ch3..4 hw AEC ref */
 #define ECHO_MIC_RAW_MICS       3u
-#define ECHO_MIC_RAW_REFS       2u
 #define ECHO_MIC_CLEAN_CHANNELS 1u
 #define ECHO_MIC_CLEAN_RATE     16000u
 #define ECHO_MIC_CLEAN_BLOCK    320u  /* 20 ms @ 16 kHz */
@@ -213,10 +212,7 @@ enum {
 enum {
 	ECHO_MIC_OK          = 0,
 	ECHO_MIC_ERR_INVAL   = 1,
-	ECHO_MIC_ERR_PERM    = 2,
-	ECHO_MIC_ERR_BUSY    = 3,
 	ECHO_MIC_ERR_TOOBIG  = 4,
-	ECHO_MIC_ERR_NOENT   = 5,
 	ECHO_MIC_ERR_IO      = 6,
 };
 

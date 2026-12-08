@@ -97,16 +97,6 @@ static inline int mww_msb32(uint32_t x) {
 #endif
 }
 
-static inline int mww_msb64(uint64_t x) {
-    if (x == 0u) return 0;
-#if defined(__GNUC__) || defined(__clang__)
-    return 64 - __builtin_clzll(x);
-#else
-    if ((x >> 32) != 0u) return 32 + mww_msb32((uint32_t)(x >> 32));
-    return mww_msb32((uint32_t)x);
-#endif
-}
-
 static inline uint32_t mww_sqrt32(uint32_t num) {
     if (num == 0u) return 0u;
     /* Hardware double sqrt is exact for all 32-bit integers; match TFLM rounding (num - r*r > r). */

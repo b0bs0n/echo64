@@ -17,6 +17,11 @@
 #
 # Usage:
 #   scripts/build-boot-fit.sh [all | cannoli | churro]
+#
+# Dev override (one board): package a locally built arm64 Image and/or DTB
+# instead of building them. The DTB safety pre-flight still runs.
+#   KERNEL_IMAGE=/work/out/kbuild/arch/arm64/boot/Image DTB=/work/out/my.dtb \
+#     scripts/build-boot-fit.sh cannoli
 set -euo pipefail
 
 LINUX_VER="6.12.120"
@@ -48,6 +53,17 @@ for b in ${BOARDS}; do
 		*) echo "ERROR: unsupported board '$b' (expected: cannoli | churro | all)" >&2; exit 1 ;;
 	esac
 done
+
+KERNEL_IMAGE="${KERNEL_IMAGE:-}"
+DTB="${DTB:-}"
+if [ -n "${KERNEL_IMAGE}${DTB}" ]; then
+	set -- ${BOARDS}
+	[ $# -eq 1 ] || { echo "ERROR: KERNEL_IMAGE/DTB overrides need exactly one board" >&2; exit 1; }
+	for f in "${KERNEL_IMAGE}" "${DTB}"; do
+		[ -z "$f" ] || [ -f "$f" ] || { echo "ERROR: override file '$f' not found" >&2; exit 1; }
+	done
+	echo "[boot] Dev override: KERNEL_IMAGE=${KERNEL_IMAGE:-<build>} DTB=${DTB:-<build>}"
+fi
 
 echo "[boot] Host arch: $(uname -m), Alpine $(cat /etc/alpine-release), boards: ${BOARDS}, jobs: ${JOBS}"
 if [ "$(uname -m)" != "aarch64" ]; then
@@ -96,28 +112,30 @@ fetch_verified() {
 KERNEL_TAR="${CACHE_DIR}/linux-${LINUX_VER}.tar.xz"
 FW_PR2H="${CACHE_DIR}/mt7663pr2h-${FW_TAG}.bin"
 FW_N9="${CACHE_DIR}/mt7663_n9_v3-${FW_TAG}.bin"
-fetch_verified "${LINUX_URL}" "${KERNEL_TAR}" "${LINUX_SHA256}"
+[ -n "${KERNEL_IMAGE}" ] || fetch_verified "${LINUX_URL}" "${KERNEL_TAR}" "${LINUX_SHA256}"
 fetch_verified "${FW_BASE}/mt7663pr2h.bin?h=${FW_TAG}" "${FW_PR2H}" "${FW_PR2H_SHA256}"
 fetch_verified "${FW_BASE}/mt7663_n9_v3.bin?h=${FW_TAG}" "${FW_N9}" "${FW_N9_SHA256}"
 
 # 2. Extract kernel source & apply MT8519 drop-in drivers + unified patches in container-local /tmp
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}/fit/configs" "${BUILD_DIR}/fit/out"
-echo "[boot] Extracting linux-${LINUX_VER}..."
-tar -xJf "${KERNEL_TAR}" -C "${BUILD_DIR}"
 LINUX_SRC="${BUILD_DIR}/linux-${LINUX_VER}"
+if [ -z "${KERNEL_IMAGE}" ]; then
+	echo "[boot] Extracting linux-${LINUX_VER}..."
+	tar -xJf "${KERNEL_TAR}" -C "${BUILD_DIR}"
 
-echo "[boot] Applying MT8519 drop-in drivers and patch series..."
-for sub in drivers include sound; do
-	if [ -d "${WORK_ROOT}/patches/mt8519-612/${sub}" ]; then
-		cp -a "${WORK_ROOT}/patches/mt8519-612/${sub}"/. "${LINUX_SRC}/${sub}/"
-	fi
-done
-for p in "${WORK_ROOT}/patches/mt8519-612"/[0-9][0-9][0-9][0-9]-*.patch; do
-	[ -f "$p" ] || continue
-	echo "  patch $(basename "$p")"
-	patch -d "${LINUX_SRC}" -p1 --batch --forward < "$p" >/dev/null
-done
+	echo "[boot] Applying MT8519 drop-in drivers and patch series..."
+	for sub in drivers include sound; do
+		if [ -d "${WORK_ROOT}/patches/mt8519-612/${sub}" ]; then
+			cp -a "${WORK_ROOT}/patches/mt8519-612/${sub}"/. "${LINUX_SRC}/${sub}/"
+		fi
+	done
+	for p in "${WORK_ROOT}/patches/mt8519-612"/[0-9][0-9][0-9][0-9]-*.patch; do
+		[ -f "$p" ] || continue
+		echo "  patch $(basename "$p")"
+		patch -d "${LINUX_SRC}" -p1 --batch --forward < "$p" >/dev/null
+	done
+fi
 
 # 3. Assemble board-agnostic stage-1 switch_root initramfs
 echo "[boot] Assembling deterministic stage-1 initramfs..."
@@ -193,23 +211,37 @@ echo "[boot] Stage-1 initramfs verified: $(ls -lh "${INITRD_OUT}" | awk '{print 
 MAX_FIT_BYTES=$((0xD0B000))
 for board in ${BOARDS}; do
 	echo "[boot] === Building Linux ${LINUX_VER} + FIT for ${board} ==="
-	KBUILD="${BUILD_DIR}/kbuild-${board}"
-	mkdir -p "${KBUILD}"
-	cp "${WORK_ROOT}/configs/${board}-612-full.defconfig" "${KBUILD}/.config"
-	make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 olddefconfig >/dev/null
-	make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 -j"${JOBS}" Image
+	IMAGE_OUT="${BUILD_DIR}/fit/out/Image-alpine"
+	if [ -n "${KERNEL_IMAGE}" ]; then
+		# arm64 Image header magic "ARM\x64" at offset 0x38
+		IMG_MAGIC="$(dd if="${KERNEL_IMAGE}" bs=1 skip=56 count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+		[ "${IMG_MAGIC}" = "41524d64" ] || { echo "ERROR: ${KERNEL_IMAGE} is not an arm64 Image" >&2; exit 1; }
+		echo "[boot] Using prebuilt kernel ${KERNEL_IMAGE} (Kconfig checks skipped)"
+		cp "${KERNEL_IMAGE}" "${IMAGE_OUT}"
+	else
+		KBUILD="${BUILD_DIR}/kbuild-${board}"
+		mkdir -p "${KBUILD}"
+		cp "${WORK_ROOT}/configs/${board}-612-full.defconfig" "${KBUILD}/.config"
+		make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 olddefconfig >/dev/null
+		make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 -j"${JOBS}" Image
 
-	for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y CONFIG_MTK_SOC_THERMAL=y; do
-		grep -q "^${cfg}$" "${KBUILD}/.config" || {
-			echo "ERROR: ${cfg} missing in ${board} kernel .config!" >&2
-			exit 1
-		}
-	done
+		for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y CONFIG_MTK_SOC_THERMAL=y; do
+			grep -q "^${cfg}$" "${KBUILD}/.config" || {
+				echo "ERROR: ${cfg} missing in ${board} kernel .config!" >&2
+				exit 1
+			}
+		done
+		cp "${KBUILD}/arch/arm64/boot/Image" "${IMAGE_OUT}"
+	fi
 
 	DTB_OUT="${BUILD_DIR}/fit/out/mt8519-amazon-${board}-flash.dtb"
-	dtc -I dts -O dtb -i "${WORK_ROOT}/dts" \
-		-o "${DTB_OUT}" \
-		"${WORK_ROOT}/dts/mt8519-amazon-${board}.dts"
+	if [ -n "${DTB}" ]; then
+		cp "${DTB}" "${DTB_OUT}"
+	else
+		dtc -I dts -O dtb -i "${WORK_ROOT}/dts" \
+			-o "${DTB_OUT}" \
+			"${WORK_ROOT}/dts/mt8519-amazon-${board}.dts"
+	fi
 
 	# Safety invariant: ubi0 at <0x340000 0x1fac0000> and every non-ubi0 MTD partition strictly read-only
 	DTB_DTS="$(dtc -I dtb -O dts "${DTB_OUT}" 2>/dev/null)"
@@ -233,7 +265,6 @@ for board in ${BOARDS}; do
 	fi
 	echo "[boot] ${board} DTB pre-flight passed (ubi0 verified, all BL2/reserve partitions read-only)."
 
-	cp "${KBUILD}/arch/arm64/boot/Image" "${BUILD_DIR}/fit/out/Image-alpine"
 	cp "${WORK_ROOT}/configs/${board}-612-boot-a.its" "${BUILD_DIR}/fit/configs/${board}-612-boot-a.its"
 
 	FIT_OUT="${OUT_DIR}/${board}-612-boot-a.itb"

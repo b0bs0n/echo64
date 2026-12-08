@@ -14,20 +14,20 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-/* Compile-time capacity bounds (supports Dot 5 M=3 up to Echo 2 M=7 and custom M<=8 arrays).
- * Override with -DMAX_MICS=3 for a compact Dot 5 binary (~9 MB RSS instead of ~37 MB). */
+/* Compile-time capacity bounds; all covariance storage is static BSS sized by MAX_MICS. */
 #ifndef MAX_MICS
-#define MAX_MICS         8
+#define MAX_MICS         3
 #endif
+_Static_assert(MAX_MICS <= 4, "FlushLock supports at most 4 mics");
 #define MAX_SCAN_BEAMS   8
 #ifndef MAX_WPD_TAPS
 #define MAX_WPD_TAPS     4
 #endif
-#define MAX_WPD_DIM      (MAX_MICS * MAX_WPD_TAPS)  /* 12 for Dot 5 (3x4) and Radar (4x3) */
+#define MAX_WPD_DIM      (MAX_MICS * MAX_WPD_TAPS)  /* 12 at M=3 */
 #ifndef MAX_WPE_TAPS
 #define MAX_WPE_TAPS     5
 #endif
-#define MAX_WPE_DIM      (MAX_MICS * MAX_WPE_TAPS)  /* 15 for Dot 5 (3x5), 16 for Radar (4x4) */
+#define MAX_WPE_DIM      (MAX_MICS * MAX_WPE_TAPS)  /* 15 at M=3 */
 #define MAX_WPE_DELAY    3
 #define MAX_WPE_HIST     (MAX_WPE_DELAY + MAX_WPE_TAPS + 2)
 
@@ -110,12 +110,6 @@ static inline real_t c64_abs(c64 a) {
 static inline c64 c64_div_real(c64 a, double d) {
     real_t inv = (real_t)(1.0 / d);
     c64 z = {a.r * inv, a.i * inv};
-    return z;
-}
-static inline c64 c64_div(c64 a, c64 b) {
-    real_t den = b.r * b.r + b.i * b.i + (real_t)1e-24;
-    real_t inv = (real_t)1.0 / den;
-    c64 z = {(a.r * b.r + a.i * b.i) * inv, (a.i * b.r - a.r * b.i) * inv};
     return z;
 }
 

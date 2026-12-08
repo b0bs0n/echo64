@@ -38,6 +38,11 @@
 /* Tiny target ceiling margin (1 - 2^-23) so rounding never exceeds the limiter ceiling. */
 #define LIM_TARGET_MARGIN  0.99999988
 
+/* Default limiter ceilings (dBFS) and absolute thermal throttling caps (tiers 0..3). */
+#define FBL_DEFAULT_DB     (-1.0)
+static const double band_lim_db[CHURRO_DSP_BANDS] = { -10.0, -8.0, -3.0, -4.0 };
+static const double thermal_cap_db[4]             = {   0.0, -3.0, -8.0, -15.0 };
+
 enum {
 	RBJ_HP = 0,
 	RBJ_LP,
@@ -597,22 +602,18 @@ static void init_driver_eq(churro_dsp_t *d)
 
 static void update_thermal_ceilings(churro_dsp_t *d, int tier)
 {
-	static const double base_band[CHURRO_DSP_BANDS] = { -10.0, -8.0, -3.0, -4.0 };
-	static const double base_full = -1.0;
-	static const double mode_db[4] = { 0.0, -3.0, -8.0, -15.0 };
-
 	if (tier < 0) tier = 0;
 	if (tier > 3) tier = 3;
 
-	double full = base_full;
-	if (tier > 0 && mode_db[tier] < full)
-		full = mode_db[tier];
+	double full = FBL_DEFAULT_DB;
+	if (tier > 0 && thermal_cap_db[tier] < full)
+		full = thermal_cap_db[tier];
 	limiter_set_ceiling(&d->full_lim, full);
 
 	for (int b = 0; b < CHURRO_DSP_BANDS; b++) {
-		double lim = base_band[b];
-		if (tier > 0 && mode_db[tier] < lim)
-			lim = mode_db[tier];
+		double lim = band_lim_db[b];
+		if (tier > 0 && thermal_cap_db[tier] < lim)
+			lim = thermal_cap_db[tier];
 		limiter_set_ceiling(&d->band_lim[b], lim);
 	}
 }
@@ -641,7 +642,6 @@ void churro_dsp_init(churro_dsp_t *d, double sample_rate)
 	d->vol_ramp_co        = 1.0 - exp(-1000.0 / (5.0 * d->sample_rate));
 	d->voleq_smooth_alpha = 1.0 - exp(-((double)CHURRO_DSP_FRAME * 1000.0 / d->sample_rate) / 20.0);
 
-	d->last_seq       = UINT32_MAX;
 	d->last_vol       = -1.0f;
 	d->last_bass      = 99.0f;
 	d->last_mid       = 99.0f;
@@ -655,14 +655,13 @@ void churro_dsp_init(churro_dsp_t *d, double sample_rate)
 	init_driver_eq(d);
 
 	static const double lim_fc[3]   = { 70.0, 165.0, 4000.0 };
-	static const double lim_thr[4]  = { -10.0, -8.0, -3.0, -4.0 };
 	static const double lim_hold[4] = { 24.0, 64.0, 8.0, 8.0 };
 	static const double lim_rel[4]  = { 8.0, 6.0, 2.0, 1.0 };
 
 	xover4_init(&d->lim_xover, lim_fc, d->sample_rate);
 	for (int b = 0; b < CHURRO_DSP_BANDS; b++)
-		limiter_init(&d->band_lim[b], lim_thr[b], lim_rel[b], lim_hold[b], d->sample_rate);
-	limiter_init(&d->full_lim, -1.0, 4.0, 24.0, d->sample_rate);
+		limiter_init(&d->band_lim[b], band_lim_db[b], lim_rel[b], lim_hold[b], d->sample_rate);
+	limiter_init(&d->full_lim, FBL_DEFAULT_DB, 4.0, 24.0, d->sample_rate);
 
 	echo_dsp_state_t def;
 	echo_dsp_state_defaults(&def);
@@ -756,7 +755,6 @@ void churro_dsp_apply_state(churro_dsp_t *d, const echo_dsp_state_t *st, int the
 	}
 
 	d->last_flags = st->flags;
-	d->last_seq   = st->seq;
 }
 
 /* Process one complete 384-sample stereo frame in d->frame_lr -> mono PBTL in out_mono. */

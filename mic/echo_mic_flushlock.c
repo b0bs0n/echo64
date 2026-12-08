@@ -16,9 +16,6 @@
 #ifndef MAX_MICS
 #define MAX_MICS 3
 #endif
-#ifndef ASP_DAEMON_ONLY
-#define ASP_DAEMON_ONLY 1
-#endif
 
 #include "echo_mic_flushlock.h"
 
@@ -26,7 +23,6 @@
 
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #endif

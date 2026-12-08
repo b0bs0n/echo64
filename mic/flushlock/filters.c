@@ -82,21 +82,6 @@ typedef struct {
     bool nf_init;
 } CausalAGC;
 
-#ifndef ASP_DAEMON_ONLY
-static AGCConfig agc_default_ww_config(void) {
-    AGCConfig c;
-    memset(&c, 0, sizeof(c));
-    c.target_rms = 0.07;
-    c.max_gain_db = 46.0;
-    c.min_gain_db = -12.0;
-    c.attack_s = 0.02;
-    c.release_s = 0.60;
-    c.noise_floor_rms = 1.5e-4;
-    c.sample_rate = 16000;
-    return c;
-}
-#endif
-
 /* Slow, non-pumping wake leveler for microWakeWord (lets MicroFrontend's built-in PCAN
  * handle fast dynamics while gently lifting -72 dBFS speech without clipping -49 dBFS speech). */
 static AGCConfig agc_slow_ww_config(void) {
@@ -228,10 +213,6 @@ static void agc_process_block_ex(CausalAGC *a, const double *x, float *out, int 
 
 static void agc_process_block_scaled(CausalAGC *a, const double *x, float *out, int n, double ref_n) {
     agc_process_block_ex(a, x, out, n, ref_n, 0.0);
-}
-
-static void agc_process_block(CausalAGC *a, const double *x, float *out, int n) {
-    agc_process_block_ex(a, x, out, n, (double)n, 0.0);
 }
 
 #endif /* ECHO_FILTERS_C */

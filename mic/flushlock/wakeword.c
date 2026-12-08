@@ -71,8 +71,6 @@ typedef struct {
     double last_flush_p[MAX_SCAN_BEAMS];
     int last_flush_age[MAX_SCAN_BEAMS];
     uint8_t flush_saved_vars[MWW_INLINE_VAR_BYTES];
-    uint64_t flush_probes_run;
-    uint64_t flush_steps_run;
 
     int64_t sample_cursor;
     int64_t last_trigger_sample;
@@ -119,8 +117,6 @@ static void wakeword_reset(MultiBeamWakeWordDetector *d) {
         d->last_flush_p[b] = 0.0;
         d->last_flush_age[b] = 100;
     }
-    d->flush_probes_run = 0;
-    d->flush_steps_run = 0;
     d->chunk_samples_acc = 0;
     d->sample_cursor = 0;
     d->last_trigger_sample = -(int64_t)10 * d->cfg.sample_rate;
@@ -242,10 +238,8 @@ static double wakeword_run_flush_probe(MultiBeamWakeWordDetector *d, int b) {
     int tail_start = flush_k - sw_f + 1; /* first step that MUST be in the final sw_f window */
     if (tail_start < 1) tail_start = 1;
 
-    d->flush_probes_run++;
     for (int k = 1; k <= flush_k; k++) {
         float p_raw = mww_instance_invoke_flush_zero(inst, k);
-        d->flush_steps_run++;
 
         ring[head] = (double)p_raw;
         head = (head + 1) % sw_f;
