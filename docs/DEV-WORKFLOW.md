@@ -113,8 +113,8 @@ python3 scripts/patch-uboot-unlocked.py \
   --out out/uboot-unlocked-fastboot.img \
   --fastboot
 
-python3 scripts/usb-ramboot.py out/cannoli-612-boot-a.itb \
-  --firebreak /path/to/firebreak [--shelly <SMART_PLUG_IP>]
+python3 scripts/echo64-install.py ramboot out/cannoli-612-boot-a.itb \
+  --firebreak /path/to/firebreak [--power-cycle-url <SMART_PLUG_OFF_URL>]
 ```
 
 ### 5.2 Wireless A/B OTA (`echo64-ota`)

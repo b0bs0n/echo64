@@ -221,48 +221,40 @@ def _load(script: str):
 
 
 class TestInstallerTables(unittest.TestCase):
-    """Host scripts still carry their own copies; keep them equal to echo64lib until they import it."""
+    """Host scripts use echo64lib's tables directly instead of private copies."""
+
+    # Names the scripts used to define locally before importing echo64lib
+    PRIVATE_COPIES = (
+        "PROFILES", "BoardSpec", "BoardProfile", "UBOOT_SIZE", "IMAGE_SIZE", "PAYLOAD_AT", "PAYLOAD_LEN",
+        "HASH_AT", "UNLOCK_OFF", "UNLOCK_OLD", "UNLOCK_NEW", "BOOT_LIMIT", "CANNOLI_TEE_SIZE",
+        "CANNOLI_TEE_SHA256", "SLOT_A_PAIR", "SLOT_B_PAIR", "DEFAULT_VID", "UBIVolume", "parse_volumes",
+        "sha256_file", "require_sha256",
+    )
+
+    def check_script(self, script: str):
+        m = _load(script)
+        self.assertIs(m.lib, lib, f"{script} must import echo64lib")
+        own = [n for n in self.PRIVATE_COPIES if n in vars(m) and vars(m)[n] is not getattr(lib, n, None)]
+        self.assertEqual(own, [], f"{script} defines private copies")
+        if "BOARDS" in vars(m):
+            self.assertIs(m.BOARDS, lib.BOARDS)
+        return m
 
     def test_echo64_install(self) -> None:
-        m = _load("echo64-install.py")
-        self.assertEqual((m.UBOOT_SIZE, m.PAYLOAD_AT, m.BOOT_LIMIT), (lib.UBOOT_SIZE, lib.PAYLOAD_OFF, lib.BOOT_LIMIT))
-        self.assertEqual((m.UNLOCK_OFF, m.UNLOCK_NEW), (lib.UNLOCK_POFF, lib.UNLOCK_NEW))
-        self.assertEqual(sorted(m.BOARDS), sorted(lib.BOARDS))
-        for name, s in m.BOARDS.items():
-            b = lib.BOARDS[name]
-            self.assertEqual(
-                (s.compatible, s.fastboot_pid, s.uboot_payload_len, s.uboot_hash_at, s.tee_size, s.tee_sha256),
-                (b.compatible, b.fastboot_pid, b.payload_len, b.hash_off, b.tee_size, b.tee_sha256),
-                name,
-            )
+        self.check_script("echo64-install.py")
 
     def test_patch_uboot_unlocked(self) -> None:
-        m = _load("patch-uboot-unlocked.py")
-        self.assertEqual((m.PAYLOAD_AT, m.UNLOCK_NEW), (lib.PAYLOAD_OFF, lib.UNLOCK_NEW))
-        self.assertEqual(sorted(m.PROFILES), sorted(lib.BOARDS))
-        for name, p in m.PROFILES.items():
-            b = lib.BOARDS[name]
-            self.assertEqual(
-                (p.image_size, p.payload_len, p.hash_at, p.unlock_old, p.bootdelay_at, p.mtk_boot_at),
-                (lib.UBOOT_SIZE, b.payload_len, b.hash_off, b.unlock_old, b.bootdelay_poff, b.mtk_boot_poff),
-                name,
-            )
+        self.check_script("patch-uboot-unlocked.py")
 
     def test_migrate_ssh_cannoli(self) -> None:
-        m = _load("echo64-migrate-ssh.py")
-        b = lib.BOARDS["cannoli"]
-        self.assertEqual(
-            (m.IMAGE_SIZE, m.PAYLOAD_AT, m.PAYLOAD_LEN, m.HASH_AT, m.BOOT_LIMIT),
-            (lib.UBOOT_SIZE, lib.PAYLOAD_OFF, b.payload_len, b.hash_off, lib.BOOT_LIMIT),
-        )
-        self.assertEqual((m.UNLOCK_OFF, m.UNLOCK_OLD, m.UNLOCK_NEW), (lib.UNLOCK_POFF, b.unlock_old, lib.UNLOCK_NEW))
-        self.assertEqual((m.CANNOLI_TEE_SIZE, m.CANNOLI_TEE_SHA256), (b.tee_size, b.tee_sha256))
-        self.assertEqual((m.SLOT_A_PAIR, m.SLOT_B_PAIR), (lib.SLOT_A_BRANCHES, lib.SLOT_B_BRANCHES))
-        self.assertEqual(tuple(lib.PAYLOAD_OFF + off for off, _, _ in m.REVERT_TECHO5), b.branch_offs)
+        m = self.check_script("echo64-migrate-ssh.py")
+        self.assertIs(m.BOARD, lib.BOARDS["cannoli"])
+        # The TECHO5-only revert ends on the regular slot-A branch pair
+        self.assertEqual({p.off: p.new for p in m.REVERT_ONLY if p.off in m.BOARD.branch_offs},
+                         dict(zip(m.BOARD.branch_offs, lib.SLOT_A_BRANCHES)))
 
     def test_fastboot_boot_fit(self) -> None:
-        m = _load("fastboot-boot-fit.py")
-        self.assertEqual(m.DEFAULT_VID, lib.FASTBOOT_VID)
+        m = self.check_script("fastboot-boot-fit.py")
         self.assertEqual(m.DEFAULT_PIDS, tuple(b.fastboot_pid for b in lib.BOARDS.values()))
 
 
