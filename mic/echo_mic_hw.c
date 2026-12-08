@@ -26,8 +26,123 @@
 #include <sys/ioctl.h>
 #endif
 
-#define UL9_HW_CHANNELS   6u
-#define UL9_MAX_BLOCK     1920u /* 20 ms @ 96 kHz */
+#define UL9_HW_CHANNELS 6u
+
+#ifdef ECHO_MIC_USE_ALSA
+/*
+ * Gain control kinds. DIRECT writes dB as-is; COARSE/FINE split dB into a 3 dB analog
+ * step plus a digital trim:
+ *   coarse = clamp(floor(dB / 3), 0, coarse_max)
+ *   fine   = clamp(fine_base + round((dB - 3 * coarse) / fine_step), 0, 255)
+ */
+enum { GAIN_DIRECT, GAIN_COARSE, GAIN_FINE };
+
+typedef struct {
+	const char *name;
+	long        val;
+} ctl_kv_t;
+
+typedef struct {
+	const char *name;
+	int         kind;
+} gain_ctl_t;
+
+/* Declarative per-codec setup; every list is NULL-terminated and written in order. */
+typedef struct {
+	uint32_t           sku;
+	uint32_t           board;
+	const char        *probe_glob;  /* NULL with probe_ctl = board fallback */
+	const char        *probe_ctl;
+	int                route_in[4]; /* I4x feeding O26..O29 */
+	const char *const *asi_en;      /* TI ASI enables: written first at open and on privacy cut */
+	const ctl_kv_t    *init;
+	const gain_ctl_t  *gain;
+	long               coarse_max;
+	long               fine_base;
+	double             fine_step;
+} sku_desc_t;
+
+static const ctl_kv_t ak5704_init[] = {
+	{ "AK5704 Pull-down Disable bits PSW0N", 1 },
+	{ "AK5704 Pull-down Disable bits PSW1N", 1 },
+	{ "AK5704 Pull-down Disable bits PSW2N", 1 },
+	{ "AK5704 Clock Mode Select", 2 },
+	{ "AK5704 SDTO Data Length", 2 },
+	{ "AK5704 TDM Mode Select", 1 },
+	{ "AK5704 ADC1A Enable", 1 },
+	{ "AK5704 ADC1B Enable", 1 },
+	{ "AK5704 ADC2A Enable", 1 },
+	{ "AK5704 ADC2B Enable", 1 },
+	{ "AK5704 SDTO1 MUX", 0 },
+	{ "AK5704 SDTO2 MUX", 0 },
+	{ NULL, 0 },
+};
+
+static const gain_ctl_t ak5704_gain[] = {
+	{ "AK5704 MIC Amp Gain 1A", GAIN_COARSE }, { "AK5704 Input Digital Volume 1A", GAIN_FINE },
+	{ "AK5704 MIC Amp Gain 1B", GAIN_COARSE }, { "AK5704 Input Digital Volume 1B", GAIN_FINE },
+	{ "AK5704 MIC Amp Gain 2A", GAIN_COARSE }, { "AK5704 Input Digital Volume 2A", GAIN_FINE },
+	{ "AK5704 MIC Amp Gain 2B", GAIN_COARSE }, { "AK5704 Input Digital Volume 2B", GAIN_FINE },
+	{ NULL, 0 },
+};
+
+static const char *const tlv5140_asi_en[] = {
+	"CH1_ASI_EN Switch", "CH2_ASI_EN Switch", "CH3_ASI_EN Switch", "CH4_ASI_EN Switch", NULL,
+};
+
+static const ctl_kv_t tlv5140_init[] = {
+	{ "Digital CH1 Out Volume", 201 }, { "Digital CH2 Out Volume", 201 },
+	{ "Digital CH3 Out Volume", 201 }, { "Digital CH4 Out Volume", 201 },
+	{ NULL, 0 },
+};
+
+static const gain_ctl_t tlv5140_gain[] = {
+	{ "Analog CH1 Mic Gain Volume", GAIN_DIRECT }, { "Analog CH2 Mic Gain Volume", GAIN_DIRECT },
+	{ "Analog CH3 Mic Gain Volume", GAIN_DIRECT }, { "Analog CH4 Mic Gain Volume", GAIN_DIRECT },
+	{ NULL, 0 },
+};
+
+static const char *const tlv5120_asi_en[] = {
+	"ADC0 CH1_ASI_EN Switch", "ADC0 CH2_ASI_EN Switch",
+	"ADC1 CH1_ASI_EN Switch", "ADC1 CH2_ASI_EN Switch", NULL,
+};
+
+static const ctl_kv_t tlv5120_init[] = {
+	{ "ADC0 Digital CH1 Out Volume", 201 }, { "ADC0 Digital CH2 Out Volume", 201 },
+	{ "ADC1 Digital CH1 Out Volume", 201 }, { "ADC1 Digital CH2 Out Volume", 201 },
+	{ NULL, 0 },
+};
+
+static const gain_ctl_t tlv5120_gain[] = {
+	{ "ADC0 Analog CH1 Mic Gain Volume", GAIN_DIRECT }, { "ADC0 Analog CH2 Mic Gain Volume", GAIN_DIRECT },
+	{ "ADC1 Analog CH1 Mic Gain Volume", GAIN_DIRECT }, { "ADC1 Analog CH2 Mic Gain Volume", GAIN_DIRECT },
+	{ NULL, 0 },
+};
+
+/* Never write the ES7243L ADC Mute Switch: the codec driver's mute_stream owns it. */
+static const gain_ctl_t es7243l_gain[] = {
+	{ "ADC0 PGA1 Gain", GAIN_COARSE }, { "ADC0 PGA2 Gain", GAIN_COARSE },
+	{ "ADC0 ADC Capture Volume", GAIN_FINE },
+	{ "ADC1 PGA1 Gain", GAIN_COARSE }, { "ADC1 PGA2 Gain", GAIN_COARSE },
+	{ "ADC1 ADC Capture Volume", GAIN_FINE },
+	{ NULL, 0 },
+};
+
+/* Probed entries precede their board's fallback. */
+static const sku_desc_t k_skus[] = {
+	{ ECHO_MIC_SKU_AK5704, ECHO_MIC_BOARD_CANNOLI,
+	  "/sys/bus/i2c/drivers/ak5704/*-0010", "AK5704 Clock Mode Select",
+	  { 45, 44, 43, 42 }, NULL, ak5704_init, ak5704_gain, 15, 145, 0.375 },
+	{ ECHO_MIC_SKU_TLV320ADC5140, ECHO_MIC_BOARD_CANNOLI, NULL, NULL,
+	  { 42, 43, 44, 45 }, tlv5140_asi_en, tlv5140_init, tlv5140_gain, 0, 0, 0.0 },
+	/* Unverified on hardware; mirrors the measured ES7243L slot order. */
+	{ ECHO_MIC_SKU_TLV320ADC5120, ECHO_MIC_BOARD_CHURRO,
+	  "/sys/bus/i2c/drivers/tlv320adcx140-codec/*-004e", "ADC0 CH1_ASI_EN Switch",
+	  { 42, 43, 45, 44 }, tlv5120_asi_en, tlv5120_init, tlv5120_gain, 0, 0, 0.0 },
+	{ ECHO_MIC_SKU_ES7243L, ECHO_MIC_BOARD_CHURRO, NULL, NULL,
+	  { 42, 43, 45, 44 }, NULL, NULL, es7243l_gain, 14, 191, 0.5 },
+};
+#endif /* ECHO_MIC_USE_ALSA */
 
 struct echo_mic_hw {
 	pthread_mutex_t ctl_mu;
@@ -44,9 +159,10 @@ struct echo_mic_hw {
 	int             evdev_fd;
 	int             hw_muted;
 #ifdef ECHO_MIC_USE_ALSA
+	const sku_desc_t *desc;
 	snd_ctl_t      *ctl;
 	snd_pcm_t      *pcm;
-	int32_t         raw6[UL9_MAX_BLOCK * UL9_HW_CHANNELS];
+	int32_t         raw6[ECHO_MIC_RAW_MAX_BLOCK * UL9_HW_CHANNELS];
 #endif
 };
 
@@ -135,103 +251,51 @@ static int ctl_exists(snd_ctl_t *ctl, const char *name)
 	return snd_ctl_elem_info(ctl, info) == 0;
 }
 
-static void clear_ul9_mic_routes(snd_ctl_t *ctl)
+static void set_xbar(snd_ctl_t *ctl, int out, int in, long on)
 {
-	/* Clear all O26..O29 x I42..I45 switches first so stale init routes never cross-mix. */
-	static const char *const outs[4] = { "O26", "O27", "O28", "O29" };
-	static const char *const ins[4]  = { "I42", "I43", "I44", "I45" };
 	char name[32];
-	for (int o = 0; o < 4; o++) {
-		for (int i = 0; i < 4; i++) {
-			snprintf(name, sizeof(name), "%s %s Switch", outs[o], ins[i]);
-			(void)ctl_set_int(ctl, name, 0);
-		}
-	}
+	snprintf(name, sizeof(name), "O%d I%d Switch", out, in);
+	(void)ctl_set_int(ctl, name, on);
 }
 
-static uint32_t detect_sku(snd_ctl_t *ctl, uint32_t board_id)
+static const sku_desc_t *detect_sku(snd_ctl_t *ctl, uint32_t board_id)
 {
-	if (board_id == ECHO_MIC_BOARD_CHURRO) {
-		if (glob_exists("/sys/bus/i2c/drivers/tlv320adcx140-codec/*-004e") ||
-		    ctl_exists(ctl, "ADC0 CH1_ASI_EN Switch"))
-			return ECHO_MIC_SKU_TLV320ADC5120;
-		return ECHO_MIC_SKU_ES7243L;
+	uint32_t board = (board_id == ECHO_MIC_BOARD_CHURRO) ? ECHO_MIC_BOARD_CHURRO : ECHO_MIC_BOARD_CANNOLI;
+	const sku_desc_t *fallback = NULL;
+	for (size_t i = 0; i < sizeof(k_skus) / sizeof(k_skus[0]); i++) {
+		const sku_desc_t *k = &k_skus[i];
+		if (k->board != board)
+			continue;
+		if (!k->probe_glob && !k->probe_ctl)
+			fallback = k;
+		else if ((k->probe_glob && glob_exists(k->probe_glob)) ||
+			 (k->probe_ctl && ctl_exists(ctl, k->probe_ctl)))
+			return k;
 	}
-	if (glob_exists("/sys/bus/i2c/drivers/ak5704/*-0010") ||
-	    ctl_exists(ctl, "AK5704 Clock Mode Select"))
-		return ECHO_MIC_SKU_AK5704;
-	return ECHO_MIC_SKU_TLV320ADC5140;
+	return fallback;
+}
+
+static void set_asi_en(echo_mic_hw_t *hw, long en)
+{
+	for (const char *const *n = hw->desc->asi_en; n && *n; n++)
+		(void)ctl_set_int(hw->ctl, *n, en);
 }
 
 static void apply_sku_init(echo_mic_hw_t *hw, int start_cut)
 {
 	snd_ctl_t *ctl = hw->ctl;
-	clear_ul9_mic_routes(ctl);
+	const sku_desc_t *k = hw->desc;
 
-	switch (hw->sku) {
-	case ECHO_MIC_SKU_AK5704:
-		(void)ctl_set_int(ctl, "AK5704 Pull-down Disable bits PSW0N", 1);
-		(void)ctl_set_int(ctl, "AK5704 Pull-down Disable bits PSW1N", 1);
-		(void)ctl_set_int(ctl, "AK5704 Pull-down Disable bits PSW2N", 1);
-		(void)ctl_set_int(ctl, "AK5704 Clock Mode Select", 2);
-		(void)ctl_set_int(ctl, "AK5704 SDTO Data Length", 2);
-		(void)ctl_set_int(ctl, "AK5704 TDM Mode Select", 1);
-		(void)ctl_set_int(ctl, "AK5704 ADC1A Enable", 1);
-		(void)ctl_set_int(ctl, "AK5704 ADC1B Enable", 1);
-		(void)ctl_set_int(ctl, "AK5704 ADC2A Enable", 1);
-		(void)ctl_set_int(ctl, "AK5704 ADC2B Enable", 1);
-		(void)ctl_set_int(ctl, "AK5704 SDTO1 MUX", 0);
-		(void)ctl_set_int(ctl, "AK5704 SDTO2 MUX", 0);
-		(void)ctl_set_int(ctl, "O26 I45 Switch", 1);
-		(void)ctl_set_int(ctl, "O27 I44 Switch", 1);
-		(void)ctl_set_int(ctl, "O28 I43 Switch", 1);
-		(void)ctl_set_int(ctl, "O29 I42 Switch", 1);
-		break;
-
-	case ECHO_MIC_SKU_TLV320ADC5140: {
-		long en = start_cut ? 0 : 1;
-		(void)ctl_set_int(ctl, "CH1_ASI_EN Switch", en);
-		(void)ctl_set_int(ctl, "CH2_ASI_EN Switch", en);
-		(void)ctl_set_int(ctl, "CH3_ASI_EN Switch", en);
-		(void)ctl_set_int(ctl, "CH4_ASI_EN Switch", en);
-		(void)ctl_set_int(ctl, "Digital CH1 Out Volume", 201);
-		(void)ctl_set_int(ctl, "Digital CH2 Out Volume", 201);
-		(void)ctl_set_int(ctl, "Digital CH3 Out Volume", 201);
-		(void)ctl_set_int(ctl, "Digital CH4 Out Volume", 201);
-		(void)ctl_set_int(ctl, "O26 I42 Switch", 1);
-		(void)ctl_set_int(ctl, "O27 I43 Switch", 1);
-		(void)ctl_set_int(ctl, "O28 I44 Switch", 1);
-		(void)ctl_set_int(ctl, "O29 I45 Switch", 1);
-		break;
+	/* Clear all O26..O29 x I42..I45 switches first so stale init routes never cross-mix. */
+	for (int o = 26; o <= 29; o++) {
+		for (int in = 42; in <= 45; in++)
+			set_xbar(ctl, o, in, 0);
 	}
-
-	case ECHO_MIC_SKU_TLV320ADC5120: {
-		/* Unverified on hardware; mirrors measured ES7243L slot order. */
-		long en = start_cut ? 0 : 1;
-		(void)ctl_set_int(ctl, "ADC0 CH1_ASI_EN Switch", en);
-		(void)ctl_set_int(ctl, "ADC0 CH2_ASI_EN Switch", en);
-		(void)ctl_set_int(ctl, "ADC1 CH1_ASI_EN Switch", en);
-		(void)ctl_set_int(ctl, "ADC1 CH2_ASI_EN Switch", en);
-		(void)ctl_set_int(ctl, "ADC0 Digital CH1 Out Volume", 201);
-		(void)ctl_set_int(ctl, "ADC0 Digital CH2 Out Volume", 201);
-		(void)ctl_set_int(ctl, "ADC1 Digital CH1 Out Volume", 201);
-		(void)ctl_set_int(ctl, "ADC1 Digital CH2 Out Volume", 201);
-		(void)ctl_set_int(ctl, "O26 I42 Switch", 1);
-		(void)ctl_set_int(ctl, "O27 I43 Switch", 1);
-		(void)ctl_set_int(ctl, "O28 I45 Switch", 1);
-		(void)ctl_set_int(ctl, "O29 I44 Switch", 1);
-		break;
-	}
-
-	case ECHO_MIC_SKU_ES7243L:
-	default:
-		/* Never write ES7243L ADC Mute Switch (managed by codec mute_stream). */
-		(void)ctl_set_int(ctl, "O26 I42 Switch", 1);
-		(void)ctl_set_int(ctl, "O27 I43 Switch", 1);
-		(void)ctl_set_int(ctl, "O28 I45 Switch", 1);
-		(void)ctl_set_int(ctl, "O29 I44 Switch", 1);
-		break;
-	}
+	set_asi_en(hw, start_cut ? 0 : 1);
+	for (const ctl_kv_t *kv = k->init; kv && kv->name; kv++)
+		(void)ctl_set_int(ctl, kv->name, kv->val);
+	for (int o = 0; o < 4; o++)
+		set_xbar(ctl, 26 + o, k->route_in[o], 1);
 
 	/* Hardware AEC reference loopback: DL2 (I40/I41) -> UL9 ch4..5 (O30/O31). */
 	int r0 = ctl_set_int(ctl, "O30 I40 Switch", 1);
@@ -241,64 +305,25 @@ static void apply_sku_init(echo_mic_hw_t *hw, int start_cut)
 
 static int apply_gain_locked(echo_mic_hw_t *hw, int db)
 {
-	if (!hw->ctl)
+	const sku_desc_t *k = hw->desc;
+	if (!hw->ctl || !k)
 		return 0;
 	db = echo_mic_clamp_gain_db(db);
 
-	switch (hw->sku) {
-	case ECHO_MIC_SKU_AK5704: {
-		long amp = (long)floor((double)db / 3.0);
-		if (amp < 0) amp = 0;
-		if (amp > 15) amp = 15;
-		long dig = 145L + (long)llround(((double)db - 3.0 * (double)amp) / 0.375);
-		if (dig < 0) dig = 0;
-		if (dig > 255) dig = 255;
-		static const char *const ins[4] = { "1A", "1B", "2A", "2B" };
-		char name[48];
-		for (int i = 0; i < 4; i++) {
-			snprintf(name, sizeof(name), "AK5704 MIC Amp Gain %s", ins[i]);
-			(void)ctl_set_int(hw->ctl, name, amp);
-			snprintf(name, sizeof(name), "AK5704 Input Digital Volume %s", ins[i]);
-			(void)ctl_set_int(hw->ctl, name, dig);
-		}
-		return 0;
+	long coarse = (long)floor((double)db / 3.0);
+	if (coarse < 0) coarse = 0;
+	if (coarse > k->coarse_max) coarse = k->coarse_max;
+	long fine = 0;
+	if (k->fine_step > 0.0) {
+		fine = k->fine_base + (long)llround(((double)db - 3.0 * (double)coarse) / k->fine_step);
+		if (fine < 0) fine = 0;
+		if (fine > 255) fine = 255;
 	}
-	case ECHO_MIC_SKU_TLV320ADC5140: {
-		char name[48];
-		for (int c = 1; c <= 4; c++) {
-			snprintf(name, sizeof(name), "Analog CH%d Mic Gain Volume", c);
-			(void)ctl_set_int(hw->ctl, name, db);
-		}
-		return 0;
+	for (const gain_ctl_t *g = k->gain; g && g->name; g++) {
+		long v = (g->kind == GAIN_COARSE) ? coarse : (g->kind == GAIN_FINE) ? fine : (long)db;
+		(void)ctl_set_int(hw->ctl, g->name, v);
 	}
-	case ECHO_MIC_SKU_ES7243L: {
-		long pga = (long)floor((double)db / 3.0);
-		if (pga < 0) pga = 0;
-		if (pga > 14) pga = 14;
-		long dig = 191L + (long)llround(((double)db - 3.0 * (double)pga) / 0.5);
-		if (dig < 0) dig = 0;
-		if (dig > 255) dig = 255;
-		static const char *const pfx[2] = { "ADC0", "ADC1" };
-		char name[48];
-		for (int i = 0; i < 2; i++) {
-			snprintf(name, sizeof(name), "%s PGA1 Gain", pfx[i]);
-			(void)ctl_set_int(hw->ctl, name, pga);
-			snprintf(name, sizeof(name), "%s PGA2 Gain", pfx[i]);
-			(void)ctl_set_int(hw->ctl, name, pga);
-			snprintf(name, sizeof(name), "%s ADC Capture Volume", pfx[i]);
-			(void)ctl_set_int(hw->ctl, name, dig);
-		}
-		return 0;
-	}
-	case ECHO_MIC_SKU_TLV320ADC5120:
-		(void)ctl_set_int(hw->ctl, "ADC0 Analog CH1 Mic Gain Volume", db);
-		(void)ctl_set_int(hw->ctl, "ADC0 Analog CH2 Mic Gain Volume", db);
-		(void)ctl_set_int(hw->ctl, "ADC1 Analog CH1 Mic Gain Volume", db);
-		(void)ctl_set_int(hw->ctl, "ADC1 Analog CH2 Mic Gain Volume", db);
-		return 0;
-	default:
-		return 0;
-	}
+	return 0;
 }
 
 static int evdev_query_mute(int fd, int *muted_out)
@@ -370,6 +395,10 @@ echo_mic_hw_t *echo_mic_hw_open(const echo_mic_hw_cfg_t *cfg, char *err, size_t 
 		hw->sku = ECHO_MIC_SKU_MOCK;
 		hw->rate = cfg->mock_rate ? cfg->mock_rate
 					  : ((hw->board_id == ECHO_MIC_BOARD_CHURRO) ? 48000u : 96000u);
+		if (hw->rate > ECHO_MIC_RAW_MAX_BLOCK * 50u)
+			hw->rate = ECHO_MIC_RAW_MAX_BLOCK * 50u;
+		if (hw->rate < 16000u)
+			hw->rate = 16000u;
 		hw->block_frames = hw->rate / 50u; /* 20 ms */
 		hw->ref_valid = 1;
 		if (cfg->mock_file && cfg->mock_file[0]) {
@@ -400,7 +429,8 @@ echo_mic_hw_t *echo_mic_hw_open(const echo_mic_hw_cfg_t *cfg, char *err, size_t 
 		return NULL;
 	}
 
-	hw->sku = detect_sku(hw->ctl, hw->board_id);
+	hw->desc = detect_sku(hw->ctl, hw->board_id);
+	hw->sku = hw->desc->sku;
 	hw->rate = (hw->board_id == ECHO_MIC_BOARD_CHURRO) ? 48000u : 96000u;
 	hw->block_frames = hw->rate / 50u; /* 1920 @ 96k, 960 @ 48k */
 
@@ -499,18 +529,8 @@ void echo_mic_hw_set_codec_cut(echo_mic_hw_t *hw, int cut)
 		return;
 #ifdef ECHO_MIC_USE_ALSA
 	pthread_mutex_lock(&hw->ctl_mu);
-	long en = cut ? 0 : 1;
-	if (hw->sku == ECHO_MIC_SKU_TLV320ADC5140 && hw->ctl) {
-		(void)ctl_set_int(hw->ctl, "CH1_ASI_EN Switch", en);
-		(void)ctl_set_int(hw->ctl, "CH2_ASI_EN Switch", en);
-		(void)ctl_set_int(hw->ctl, "CH3_ASI_EN Switch", en);
-		(void)ctl_set_int(hw->ctl, "CH4_ASI_EN Switch", en);
-	} else if (hw->sku == ECHO_MIC_SKU_TLV320ADC5120 && hw->ctl) {
-		(void)ctl_set_int(hw->ctl, "ADC0 CH1_ASI_EN Switch", en);
-		(void)ctl_set_int(hw->ctl, "ADC0 CH2_ASI_EN Switch", en);
-		(void)ctl_set_int(hw->ctl, "ADC1 CH1_ASI_EN Switch", en);
-		(void)ctl_set_int(hw->ctl, "ADC1 CH2_ASI_EN Switch", en);
-	}
+	if (hw->ctl && hw->desc)
+		set_asi_en(hw, cut ? 0 : 1);
 	pthread_mutex_unlock(&hw->ctl_mu);
 #else
 	(void)cut;
@@ -582,18 +602,16 @@ int echo_mic_hw_read_block(echo_mic_hw_t *hw, int32_t *out_5ch, int *discont_out
 		if (hw->mock_fd >= 0) {
 			uint8_t *dst = (uint8_t *)out_5ch;
 			size_t got = 0;
+			int rewound = 0;
 			while (got < need) {
 				ssize_t r = read(hw->mock_fd, dst + got, need - got);
 				if (r == 0) {
-					if (lseek(hw->mock_fd, 0, SEEK_SET) < 0) {
+					/* Loop at EOF; EOF right after a rewind (empty file) or an unseekable file pads silence. */
+					if (rewound || lseek(hw->mock_fd, 0, SEEK_SET) < 0) {
 						memset(dst + got, 0, need - got);
 						break;
 					}
-					if (got == 0 && lseek(hw->mock_fd, 0, SEEK_END) == 0) {
-						memset(dst, 0, need);
-						break;
-					}
-					(void)lseek(hw->mock_fd, 0, SEEK_SET);
+					rewound = 1;
 					continue;
 				}
 				if (r < 0) {
@@ -605,6 +623,7 @@ int echo_mic_hw_read_block(echo_mic_hw_t *hw, int32_t *out_5ch, int *discont_out
 					return -1;
 				}
 				got += (size_t)r;
+				rewound = 0;
 			}
 		} else {
 			/* Synthetic 1 kHz gentle sine on mics so live tests see non-zero waveform. */

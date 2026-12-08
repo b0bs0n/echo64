@@ -15,28 +15,38 @@
  *   echo-mic-ctl [--run-dir <dir>] force-lock
  *   echo-mic-ctl [--run-dir <dir>] load <model.tflite> [--window N] [--threshold F]
  *   echo-mic-ctl [--run-dir <dir>] unload
+ *
+ * watch prints one JSON object per line: "wake" for each fired clean.ring block, "doa"
+ * for heading updates (at most every 100 ms unless it moves >= 2 degrees), and "state"
+ * whenever the state page flags change (including once at start).
  */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
+#elif defined(__linux__)
+#define _GNU_SOURCE
 #endif
 #define _POSIX_C_SOURCE 200809L
 
 #include "echo_mic_abi.h"
+#include "echo_mic_client.h"
+#include "echo_mic_ring.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
+
+#define N_OF(a) (sizeof(a) / sizeof((a)[0]))
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -46,104 +56,21 @@ static void on_sig(int sig)
 	g_stop = 1;
 }
 
-static int send_exact(int fd, const void *buf, size_t len)
+static int rpc(const char *run_dir, uint16_t type, const void *payload, uint32_t len,
+	       echo_mic_reply_t *rep_out)
 {
-	const uint8_t *p = (const uint8_t *)buf;
-	size_t done = 0;
-	while (done < len) {
-		ssize_t w = send(fd, p + done, len - done,
-#ifdef MSG_NOSIGNAL
-				 MSG_NOSIGNAL
-#else
-				 0
-#endif
-		);
-		if (w < 0) {
-			if (errno == EINTR) continue;
-			return -errno;
-		}
-		if (w == 0) return -EPIPE;
-		done += (size_t)w;
-	}
-	return 0;
-}
-
-static int recv_exact(int fd, void *buf, size_t len)
-{
-	uint8_t *p = (uint8_t *)buf;
-	size_t done = 0;
-	while (done < len) {
-		ssize_t r = recv(fd, p + done, len - done, 0);
-		if (r < 0) {
-			if (errno == EINTR) {
-				if (g_stop) return -EINTR;
-				continue;
-			}
-			return -errno;
-		}
-		if (r == 0) return -EPIPE;
-		done += (size_t)r;
-	}
-	return 0;
-}
-
-static int connect_sock(const char *run_dir)
-{
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = echo_mic_connect(run_dir);
 	if (fd < 0) {
-		perror("socket");
-		return -1;
-	}
-	struct sockaddr_un sun;
-	memset(&sun, 0, sizeof(sun));
-	sun.sun_family = AF_UNIX;
-	int n = snprintf(sun.sun_path, sizeof(sun.sun_path), "%s/%s", run_dir, ECHO_MIC_SOCK_NAME);
-	if (n <= 0 || (size_t)n >= sizeof(sun.sun_path)) {
-		fprintf(stderr, "echo-mic-ctl: socket path too long\n");
-		close(fd);
-		return -1;
-	}
-	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
-		perror("connect ctl.sock");
-		close(fd);
-		return -1;
-	}
-	return fd;
-}
-
-static int rpc_simple(const char *run_dir, uint16_t type, const void *payload, uint32_t len,
-		      echo_mic_reply_t *rep_out)
-{
-	int fd = connect_sock(run_dir);
-	if (fd < 0)
-		return 1;
-	echo_mic_msg_hdr_t h;
-	h.magic       = ECHO_MIC_MSG_MAGIC;
-	h.type        = type;
-	h.flags       = 0;
-	h.payload_len = len;
-	h.seq         = 1u;
-
-	if (send_exact(fd, &h, sizeof(h)) < 0 ||
-	    (len > 0 && send_exact(fd, payload, len) < 0)) {
-		perror("send");
-		close(fd);
+		fprintf(stderr, "echo-mic-ctl: connect %s/%s: %s\n", run_dir, ECHO_MIC_SOCK_NAME, strerror(-fd));
 		return 1;
 	}
-
-	echo_mic_msg_hdr_t rh;
 	echo_mic_reply_t rep;
-	if (recv_exact(fd, &rh, sizeof(rh)) < 0 ||
-	    rh.magic != ECHO_MIC_MSG_MAGIC ||
-	    rh.type != ECHO_MIC_MSG_REPLY ||
-	    rh.payload_len != sizeof(rep) ||
-	    recv_exact(fd, &rep, sizeof(rep)) < 0) {
-		fprintf(stderr, "echo-mic-ctl: invalid reply\n");
-		close(fd);
+	int rc = echo_mic_rpc(fd, type, payload, len, &rep);
+	close(fd);
+	if (rc < 0) {
+		fprintf(stderr, "echo-mic-ctl: request failed: %s\n", strerror(-rc));
 		return 1;
 	}
-	close(fd);
-
 	if (rep_out)
 		*rep_out = rep;
 	if (rep.status != ECHO_MIC_OK) {
@@ -167,30 +94,44 @@ static int daemon_lock_alive(const char *run_dir)
 	return locked ? 1 : 0;
 }
 
-static int cmd_status(const char *run_dir)
+/* Map the read-only state page (munmap with sizeof(echo_mic_state_t)); NULL on failure. */
+static const echo_mic_state_words_t *map_state(const char *run_dir)
 {
 	char path[384];
 	snprintf(path, sizeof(path), "%s/%s", run_dir, ECHO_MIC_STATE_NAME);
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		perror("open state");
-		return 1;
+		return NULL;
 	}
 	struct stat st;
 	if (fstat(fd, &st) < 0 || st.st_size < (off_t)sizeof(echo_mic_state_t)) {
 		fprintf(stderr, "echo-mic-ctl: state file uninitialized\n");
 		close(fd);
-		return 1;
+		return NULL;
 	}
-	const echo_mic_state_t *shm = mmap(NULL, sizeof(*shm), PROT_READ, MAP_SHARED, fd, 0);
+	void *p = mmap(NULL, sizeof(echo_mic_state_t), PROT_READ, MAP_SHARED, fd, 0);
 	close(fd);
-	if (shm == MAP_FAILED) {
+	if (p == MAP_FAILED) {
 		perror("mmap state");
-		return 1;
+		return NULL;
 	}
+	return (const echo_mic_state_words_t *)p;
+}
+
+static void unmap_state(const echo_mic_state_words_t *shm)
+{
+	munmap((void *)shm, sizeof(echo_mic_state_t));
+}
+
+static int cmd_status(const char *run_dir)
+{
+	const echo_mic_state_words_t *shm = map_state(run_dir);
+	if (!shm)
+		return 1;
 	echo_mic_state_t s;
 	int ok = echo_mic_state_snapshot(shm, &s);
-	munmap((void *)shm, sizeof(*shm));
+	unmap_state(shm);
 	if (!ok) {
 		fprintf(stderr, "echo-mic-ctl: invalid state snapshot\n");
 		return 1;
@@ -223,66 +164,116 @@ static int cmd_status(const char *run_dir)
 	return 0;
 }
 
+static uint64_t mono_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+typedef struct {
+	uint64_t last_doa_ns;
+	float    last_doa;
+} watch_doa_t;
+
+static void watch_block(const echo_mic_slot_hdr_t *sh, uint32_t block_frames, watch_doa_t *w)
+{
+	uint32_t f = sh->flags;
+	if (f & ECHO_MIC_CLN_FIRED) {
+		printf("{\"event\":\"wake\",\"seq\":%u,\"frame\":%" PRIu64 ",\"score\":%.4f,\"doa\":%.1f,"
+		       "\"flush\":%d,\"locked\":%d,\"locked_beam\":%d}\n",
+		       sh->wake_seq, (sh->block_id + 1u) * (uint64_t)block_frames, sh->score, sh->doa_deg,
+		       (f & ECHO_MIC_CLN_FLUSH) ? 1 : 0, (f & ECHO_MIC_CLN_LOCKED) ? 1 : 0,
+		       (f & ECHO_MIC_CLN_LOCKED_BEAM) ? 1 : 0);
+	}
+	uint64_t now = mono_ns();
+	if ((f & (ECHO_MIC_CLN_HAS_DOA | ECHO_MIC_CLN_LOCKED)) &&
+	    (now - w->last_doa_ns >= 100000000ULL || fabsf(sh->doa_deg - w->last_doa) >= 2.0f)) {
+		w->last_doa_ns = now;
+		w->last_doa = sh->doa_deg;
+		printf("{\"event\":\"doa\",\"doa\":%.1f,\"locked\":%d,\"canceling\":%d,\"gain_db\":%.2f,\"score\":%.4f}\n",
+		       sh->doa_deg, (f & ECHO_MIC_CLN_LOCKED) ? 1 : 0, (f & ECHO_MIC_CLN_CANCELING) ? 1 : 0,
+		       sh->gain_db, sh->score);
+	}
+}
+
 static int cmd_watch(const char *run_dir)
 {
-	int fd = connect_sock(run_dir);
-	if (fd < 0)
+	const echo_mic_state_words_t *shm = map_state(run_dir);
+	if (!shm)
 		return 1;
-	echo_mic_msg_hdr_t h = {
-		.magic = ECHO_MIC_MSG_MAGIC,
-		.type = ECHO_MIC_MSG_SUB_EVENTS,
-		.flags = 0,
-		.payload_len = 0,
-		.seq = 1u,
-	};
-	if (send_exact(fd, &h, sizeof(h)) < 0) {
-		perror("send");
-		close(fd);
+	int ctl_fd = -1, notify_fd = -1, ring_fd = -1;
+	int rc = echo_mic_sub_ring(run_dir, ECHO_MIC_RING_CLEAN, &ctl_fd, &notify_fd, &ring_fd);
+	if (rc < 0) {
+		fprintf(stderr, "echo-mic-ctl: subscribe failed: %s\n", strerror(-rc));
+		unmap_state(shm);
 		return 1;
 	}
-	echo_mic_msg_hdr_t rh;
-	echo_mic_reply_t rep;
-	if (recv_exact(fd, &rh, sizeof(rh)) < 0 || recv_exact(fd, &rep, sizeof(rep)) < 0 ||
-	    rep.status != ECHO_MIC_OK) {
-		fprintf(stderr, "echo-mic-ctl: subscribe failed\n");
-		close(fd);
+	echo_mic_ring_reader_t ring;
+	rc = echo_mic_ring_reader_map_fd(&ring, ring_fd, ECHO_MIC_RING_CLEAN);
+	if (rc < 0) {
+		fprintf(stderr, "echo-mic-ctl: map clean.ring: %s\n", strerror(-rc));
+		close(ring_fd);
+		close(notify_fd);
+		close(ctl_fd);
+		unmap_state(shm);
 		return 1;
 	}
+
+	uint64_t next = echo_mic_ring_latest(&ring);
+	watch_doa_t doa = { 0, 0.0f };
+	uint32_t last_flags = 0;
+	int have_state = 0;
 
 	while (!g_stop) {
-		echo_mic_msg_hdr_t eh;
-		if (recv_exact(fd, &eh, sizeof(eh)) < 0)
-			break;
-		if (eh.magic != ECHO_MIC_MSG_MAGIC || eh.payload_len != 32u)
-			break;
-		uint8_t body[32];
-		if (recv_exact(fd, body, sizeof(body)) < 0)
+		echo_mic_state_t s;
+		if (echo_mic_state_snapshot(shm, &s) && (!have_state || s.flags != last_flags)) {
+			have_state = 1;
+			last_flags = s.flags;
+			printf("{\"event\":\"state\",\"flags\":\"0x%x\",\"model_gen\":%u,\"err_gen\":%u,"
+			       "\"gain_hw\":%d,\"xruns\":%u}\n",
+			       s.flags, s.model_gen, s.model_err_gen, s.mic_gain_db, s.xruns);
+		}
+
+		for (;;) {
+			echo_mic_slot_hdr_t sh;
+			int rr = echo_mic_ring_read_block(&ring, next, NULL, &sh);
+			if (rr == 0)
+				break;
+			if (rr < 0) {
+				/* Overrun or privacy scrub: resume at the newest block. */
+				uint64_t latest = echo_mic_ring_latest(&ring);
+				if (next >= latest)
+					break;
+				next = latest;
+				continue;
+			}
+			next++;
+			watch_block(&sh, ring.block_frames, &doa);
+		}
+		if (fflush(stdout) != 0 || ferror(stdout))
 			break;
 
-		if (eh.type == ECHO_MIC_MSG_EVT_WAKE) {
-			echo_mic_evt_wake_t w;
-			memcpy(&w, body, sizeof(w));
-			printf("{\"event\":\"wake\",\"seq\":%u,\"frame\":%" PRIu64 ",\"score\":%.4f,\"doa\":%.1f,\"flush\":%d,\"locked\":%d,\"locked_beam\":%d}\n",
-			       w.wake_seq, w.clean_frame, w.score, w.doa_deg,
-			       (w.flags & ECHO_MIC_CLN_FLUSH) ? 1 : 0,
-			       (w.flags & ECHO_MIC_CLN_LOCKED) ? 1 : 0,
-			       (w.flags & ECHO_MIC_CLN_LOCKED_BEAM) ? 1 : 0);
-		} else if (eh.type == ECHO_MIC_MSG_EVT_DOA) {
-			echo_mic_evt_doa_t d;
-			memcpy(&d, body, sizeof(d));
-			printf("{\"event\":\"doa\",\"doa\":%.1f,\"locked\":%d,\"canceling\":%d,\"gain_db\":%.2f,\"score\":%.4f}\n",
-			       d.doa_deg, (d.flags & ECHO_MIC_CLN_LOCKED) ? 1 : 0,
-			       (d.flags & ECHO_MIC_CLN_CANCELING) ? 1 : 0,
-			       d.gain_db, d.peak_score);
-		} else if (eh.type == ECHO_MIC_MSG_EVT_STATE) {
-			echo_mic_evt_state_t s;
-			memcpy(&s, body, sizeof(s));
-			printf("{\"event\":\"state\",\"flags\":\"0x%x\",\"model_gen\":%u,\"err_gen\":%u,\"gain_hw\":%d,\"xruns\":%u}\n",
-			       s.state_flags, s.model_gen, s.model_err_gen, s.mic_gain_db, s.xruns);
+		struct pollfd pfd[2] = {
+			{ .fd = notify_fd, .events = POLLIN, .revents = 0 },
+			{ .fd = ctl_fd, .events = POLLIN, .revents = 0 },
+		};
+		int pr = poll(pfd, 2, 200);
+		if (pr < 0 && errno != EINTR)
+			break;
+		if (pr > 0 && pfd[1].revents != 0)
+			break; /* the daemon never writes unprompted: readable or hangup means it exited */
+		if (pr > 0 && (pfd[0].revents & POLLIN)) {
+			uint8_t buf[64];
+			while (read(notify_fd, buf, sizeof(buf)) > 0)
+				;
 		}
-		fflush(stdout);
 	}
-	close(fd);
+
+	echo_mic_ring_reader_close(&ring);
+	close(notify_fd);
+	close(ctl_fd);
+	unmap_state(shm);
 	return 0;
 }
 
@@ -306,7 +297,7 @@ static int cmd_load_model(const char *run_dir, int argc, char **argv)
 		}
 	}
 
-	int fd = open(path, O_RDONLY);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		perror(path);
 		return 1;
@@ -346,7 +337,7 @@ static int cmd_load_model(const char *run_dir, int argc, char **argv)
 	close(fd);
 
 	echo_mic_reply_t rep;
-	int rc = rpc_simple(run_dir, ECHO_MIC_MSG_LOAD_MODEL, buf, (uint32_t)total, &rep);
+	int rc = rpc(run_dir, ECHO_MIC_MSG_LOAD_MODEL, buf, (uint32_t)total, &rep);
 	free(buf);
 	if (rc == 0) {
 		/* Explicitly enable wake detection after CLI model load (daemon does not toggle it implicitly). */
@@ -354,10 +345,45 @@ static int cmd_load_model(const char *run_dir, int argc, char **argv)
 		memset(&en, 0, sizeof(en));
 		en.mask = ECHO_MIC_SET_ENABLE_WAKE;
 		en.values = ECHO_MIC_SET_ENABLE_WAKE;
-		(void)rpc_simple(run_dir, ECHO_MIC_MSG_SET_CTL, &en, sizeof(en), NULL);
+		(void)rpc(run_dir, ECHO_MIC_MSG_SET_CTL, &en, sizeof(en), NULL);
 		printf("model_gen=%u bytes=%u\n", rep.model_gen, mlen);
 	}
 	return rc;
+}
+
+enum { ARG_BOOL, ARG_GAIN, ARG_THRESHOLD };
+
+static const struct {
+	const char *name;
+	uint32_t    mask;
+	int         kind;
+} k_set_cmds[] = {
+	{ "mute",      ECHO_MIC_SET_SOFT_MUTE,   ARG_BOOL },
+	{ "hush",      ECHO_MIC_SET_HUSH,        ARG_BOOL },
+	{ "wake",      ECHO_MIC_SET_ENABLE_WAKE, ARG_BOOL },
+	{ "aec-adapt", ECHO_MIC_SET_AEC_ADAPT,   ARG_BOOL },
+	{ "leveling",  ECHO_MIC_SET_LEVELING,    ARG_BOOL },
+	{ "gain",      ECHO_MIC_SET_GAIN_DB,     ARG_GAIN },
+	{ "threshold", ECHO_MIC_SET_THRESHOLD,   ARG_THRESHOLD },
+};
+
+static int cmd_set(const char *run_dir, size_t idx, const char *val)
+{
+	echo_mic_set_ctl_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.mask = k_set_cmds[idx].mask;
+	switch (k_set_cmds[idx].kind) {
+	case ARG_BOOL:
+		req.values = atoi(val) ? req.mask : 0u;
+		break;
+	case ARG_GAIN:
+		req.mic_gain_db = atoi(val);
+		break;
+	default:
+		req.threshold = strtof(val, NULL);
+		break;
+	}
+	return rpc(run_dir, ECHO_MIC_MSG_SET_CTL, &req, sizeof(req), NULL);
 }
 
 int main(int argc, char **argv)
@@ -384,46 +410,21 @@ int main(int argc, char **argv)
 	if (strcmp(cmd, "watch") == 0)
 		return cmd_watch(run_dir);
 	if (strcmp(cmd, "force-lock") == 0)
-		return rpc_simple(run_dir, ECHO_MIC_MSG_FORCE_LOCK, NULL, 0, NULL);
+		return rpc(run_dir, ECHO_MIC_MSG_FORCE_LOCK, NULL, 0, NULL);
 	if (strcmp(cmd, "unload") == 0)
-		return rpc_simple(run_dir, ECHO_MIC_MSG_UNLOAD_MODEL, NULL, 0, NULL);
+		return rpc(run_dir, ECHO_MIC_MSG_UNLOAD_MODEL, NULL, 0, NULL);
 	if (strcmp(cmd, "load") == 0)
 		return cmd_load_model(run_dir, argc - argi, argv + argi);
 
-	if (argi >= argc) {
-		fprintf(stderr, "echo-mic-ctl: missing argument for %s\n", cmd);
-		return 2;
+	for (size_t i = 0; i < N_OF(k_set_cmds); i++) {
+		if (strcmp(cmd, k_set_cmds[i].name) != 0)
+			continue;
+		if (argi >= argc) {
+			fprintf(stderr, "echo-mic-ctl: missing argument for %s\n", cmd);
+			return 2;
+		}
+		return cmd_set(run_dir, i, argv[argi]);
 	}
-
-	echo_mic_set_ctl_req_t req;
-	memset(&req, 0, sizeof(req));
-	const char *val = argv[argi];
-
-	if (strcmp(cmd, "mute") == 0) {
-		req.mask = ECHO_MIC_SET_SOFT_MUTE;
-		req.values = atoi(val) ? ECHO_MIC_SET_SOFT_MUTE : 0u;
-	} else if (strcmp(cmd, "hush") == 0) {
-		req.mask = ECHO_MIC_SET_HUSH;
-		req.values = atoi(val) ? ECHO_MIC_SET_HUSH : 0u;
-	} else if (strcmp(cmd, "wake") == 0) {
-		req.mask = ECHO_MIC_SET_ENABLE_WAKE;
-		req.values = atoi(val) ? ECHO_MIC_SET_ENABLE_WAKE : 0u;
-	} else if (strcmp(cmd, "aec-adapt") == 0) {
-		req.mask = ECHO_MIC_SET_AEC_ADAPT;
-		req.values = atoi(val) ? ECHO_MIC_SET_AEC_ADAPT : 0u;
-	} else if (strcmp(cmd, "leveling") == 0) {
-		req.mask = ECHO_MIC_SET_LEVELING;
-		req.values = atoi(val) ? ECHO_MIC_SET_LEVELING : 0u;
-	} else if (strcmp(cmd, "gain") == 0) {
-		req.mask = ECHO_MIC_SET_GAIN_DB;
-		req.mic_gain_db = atoi(val);
-	} else if (strcmp(cmd, "threshold") == 0) {
-		req.mask = ECHO_MIC_SET_THRESHOLD;
-		req.threshold = strtof(val, NULL);
-	} else {
-		fprintf(stderr, "echo-mic-ctl: unknown command %s\n", cmd);
-		return 2;
-	}
-
-	return rpc_simple(run_dir, ECHO_MIC_MSG_SET_CTL, &req, sizeof(req), NULL);
+	fprintf(stderr, "echo-mic-ctl: unknown command %s\n", cmd);
+	return 2;
 }

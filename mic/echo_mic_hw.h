@@ -47,7 +47,7 @@ int      echo_mic_hw_ref_valid(const echo_mic_hw_t *hw);
 /* Set hardware PGA/digital mic gain (0..59 dB). Thread-safe via internal mutex. */
 int echo_mic_hw_set_gain(echo_mic_hw_t *hw, int gain_db);
 
-/* Toggle hardware codec ASI cut on TI TLV320ADC5140/5120 (no-op on AK5704/ES7243L/mock). */
+/* Toggle the codec ASI_EN cut on SKUs that have it (TI TLV320ADC5140/5120); no-op otherwise. */
 void echo_mic_hw_set_codec_cut(echo_mic_hw_t *hw, int cut);
 
 /* Optional evdev fd for SW_MUTE_DEVICE (-1 if unavailable). */

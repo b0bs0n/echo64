@@ -6,7 +6,7 @@ Just as `dsp/` provides a single shared playback sink for every Linux audio clie
 
 1. **Raw stream (`pcm.echo_mic_raw` / `/run/echo-mic/raw.ring`)**: native sample rate (`96 kHz` on `cannoli`, `48 kHz` on `churro`), 5 canonical `S32_LE` channels (`ch0..ch2` live microphones + `ch3..ch4` sample-locked hardware `DL2` AEC reference).
 2. **Clean stream (`pcm.echo_mic_clean`, default capture via `asym` / `/run/echo-mic/clean.ring`)**: `16 kHz` mono `S16_LE` voice stream processed in-process by NEON-accelerated **FlushLock v2** (input PGA normalization, Kalman PBFDAF + Hammerstein nonlinear AEC, causal RLS-WPE dereverberation, 4-tap convolutional WPD beamformer with single-mic high-frequency `w_omni` crossover and 15 s stale-lock aging, noise-gated per-sample output AGC, and dynamic `microWakeWord` v2 `.tflite` hot-swap with quiet-room 1-MWW / noisy 8–9-MWW idle gating).
-3. **Wake, heading (DOA), and control sideband**: lock-free 128-byte seqlock state snapshot (`/run/echo-mic/state`) and `AF_UNIX` binary RPC/event socket (`/run/echo-mic/ctl.sock`).
+3. **Wake, heading (DOA), and control sideband**: lock-free 128-byte seqlock state snapshot (`/run/echo-mic/state`), per-block wake/DOA metadata in `clean.ring`, and `AF_UNIX` binary RPC socket (`/run/echo-mic/ctl.sock`).
 
 ---
 
@@ -33,8 +33,8 @@ Just as `dsp/` provides a single shared playback sink for every Linux audio clie
   │  Threads 3-4 (FlushLock async workers)                              │
   │   └─ microWakeWord inference + background WPD beamformer update     │
   │                                                                     │
-  │  Thread 1 (Control, Privacy & Events)                               │
-  │   ├─ /run/echo-mic/ctl.sock (SCM_RIGHTS ring FDs, RPC, EVT_* push)  │
+  │  Thread 1 (Control & Privacy)                                       │
+  │   ├─ /run/echo-mic/ctl.sock (SCM_RIGHTS ring FDs, RPC, model load)  │
   │   ├─ evdev SW_MUTE_DEVICE latch (+ SYN_DROPPED resync)              │
   │   └─ hardware PGA gain & TI codec ASI_EN cut                        │
   └─────────────────────────────────────────────────────────────────────┘
@@ -89,7 +89,7 @@ All runtime artifacts live under `/run/echo-mic/` (override with `--run-dir <dir
 | `state` | `0644` | 128-byte lock-free seqlock telemetry & config snapshot (`echo_mic_state_t` in [echo_mic_abi.h](echo_mic_abi.h)). |
 | `raw.ring` | `0600` | Versioned SPMC block ring (`32 × 20 ms`, `5 ch` `S32_LE`). Read-only FDs are handed out via `SCM_RIGHTS` over `ctl.sock`. |
 | `clean.ring` | `0600` | Versioned SPMC block ring (`128 × 20 ms`, `1 ch` `16 kHz` `S16_LE` + per-block `WAKE`/`DOA`/gain metadata). |
-| `ctl.sock` | `0600` | `AF_UNIX` `SOCK_STREAM` for ring subscriptions, push events (`EVT_WAKE`, `EVT_DOA`, `EVT_STATE`), controls, and `.tflite` model uploads. Peer UID is checked via `SO_PEERCRED` (root only unless started with `--allow-unprivileged-ctl`). |
+| `ctl.sock` | `0600` | `AF_UNIX` `SOCK_STREAM` for ring subscriptions (`SCM_RIGHTS`), controls, and `.tflite` model uploads. Peer UID is checked via `SO_PEERCRED` at `accept()` (root only unless started with `--allow-unprivileged-ctl`). |
 
 ### Privacy Invariants
 

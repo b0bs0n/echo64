@@ -7,14 +7,17 @@ End-to-end integration test for echo-micd (with in-process FlushLock v2) + echo-
 from __future__ import annotations
 
 import array
+import json
 import mmap
 import os
+import queue
 import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -25,8 +28,72 @@ MICCTL = MIC_DIR / "echo-mic-ctl"
 MSG_MAGIC = 0x47534D45
 MSG_REPLY = 1
 MSG_SUB_RING = 2
+MSG_SUB_EVENTS = 3
+MSG_SET_CTL = 4
+ERR_UNSUP = 2
 RING_RAW = 1
 RING_CLEAN = 2
+
+STATE_MAGIC = 0x54534D45
+RING_MAGIC = 0x47524D45
+ST_RUNNING = 1 << 0
+ST_HW_MUTED = 1 << 1
+ST_SOFT_MUTED = 1 << 2
+ST_HUSHED = 1 << 3
+CLN_FIRED = 1 << 3
+CLN_LOCKED = 1 << 4
+CLN_FLUSH = 1 << 7
+CLN_HAS_DOA = 1 << 8
+STATE_FMT = "<IIIIQQifIIfffIQffIIIIIII5I"
+assert struct.calcsize(STATE_FMT) == 128
+SLOT_FMT = "<QQQQIIIIfffI"
+assert struct.calcsize(SLOT_FMT) == 64
+
+
+def rpc(run_dir: Path, mtype: int, payload: bytes = b"") -> int:
+    """One framed request on a fresh connection; returns the reply status."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2.0)
+        sock.connect(str(run_dir / "ctl.sock"))
+        sock.sendall(struct.pack("<IHHII", MSG_MAGIC, mtype, 0, len(payload), 1) + payload)
+        rep = b""
+        while len(rep) < 32:
+            chunk = sock.recv(32 - len(rep))
+            assert chunk, "daemon closed the connection"
+            rep += chunk
+    magic, rtype, _, plen, _ = struct.unpack("<IHHII", rep[:16])
+    assert magic == MSG_MAGIC and rtype == MSG_REPLY and plen == 16, (magic, rtype, plen)
+    return struct.unpack("<I", rep[16:20])[0]
+
+
+class LineReader:
+    """Collects a subprocess's stdout lines on a thread so reads can time out."""
+
+    def __init__(self, proc: subprocess.Popen):
+        self.q: queue.Queue = queue.Queue()
+        threading.Thread(target=self._run, args=(proc,), daemon=True).start()
+
+    def _run(self, proc: subprocess.Popen) -> None:
+        for line in proc.stdout:
+            self.q.put(line)
+
+    def next_event(self, timeout: float = 3.0) -> dict:
+        return json.loads(self.q.get(timeout=timeout))
+
+    def wait_for(self, pred, timeout: float = 3.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while True:
+            ev = self.next_event(max(0.05, deadline - time.monotonic()))
+            if pred(ev):
+                return ev
+
+
+def start_watch(run_dir: Path) -> tuple[subprocess.Popen, LineReader]:
+    proc = subprocess.Popen(
+        [str(MICCTL), "--run-dir", str(run_dir), "watch"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    return proc, LineReader(proc)
 
 
 def sub_ring(run_dir: Path, kind: int):
@@ -196,10 +263,178 @@ def test_gain_threshold_clamp(tmp: Path) -> None:
         stop_daemon(daemon)
 
 
+def test_set_ctl_cannot_forge_hw_mute(tmp: Path) -> None:
+    """SET_CTL with every mask/value bit set applies client controls but never hardware mute."""
+    run_dir = tmp / "run_forge"
+    daemon = start_daemon(run_dir, "--mock-fast")
+    try:
+        req = struct.pack("<IIif", 0xFFFFFFFF, 0xFFFFFFFF, 30, 0.5)
+        assert rpc(run_dir, MSG_SET_CTL, req) == 0
+        time.sleep(0.05)
+        st = ctl(run_dir, "status")
+        assert status_field(st, "hw_muted") == "0", st
+        assert status_field(st, "soft_muted") == "1" and status_field(st, "hushed") == "1", st
+        assert status_field(st, "gain_hw") == "30dB" and status_field(st, "threshold") == "0.500", st
+
+        # Clearing every bit must not report (or latch) hardware mute either.
+        assert rpc(run_dir, MSG_SET_CTL, struct.pack("<IIif", 0xFFFFFFFF, 0, 20, 0.0)) == 0
+        time.sleep(0.05)
+        st = ctl(run_dir, "status")
+        assert status_field(st, "hw_muted") == "0" and status_field(st, "soft_muted") == "0", st
+
+        # The retired push-event subscription is refused explicitly.
+        assert rpc(run_dir, MSG_SUB_EVENTS) == ERR_UNSUP
+    finally:
+        stop_daemon(daemon)
+
+
+def test_watch_daemon_state(tmp: Path) -> None:
+    """echo-mic-ctl watch reports state flag transitions from a live daemon and exits with it."""
+    run_dir = tmp / "run_watch"
+    daemon = start_daemon(run_dir, "--mock-fast")
+    watch, lines = start_watch(run_dir)
+    try:
+        first = lines.wait_for(lambda e: e["event"] == "state")
+        assert int(first["flags"], 16) & ST_RUNNING, first
+        assert not int(first["flags"], 16) & ST_HUSHED, first
+
+        ctl(run_dir, "hush", "1")
+        lines.wait_for(lambda e: e["event"] == "state" and int(e["flags"], 16) & ST_HUSHED)
+        ctl(run_dir, "mute", "1")
+        lines.wait_for(lambda e: e["event"] == "state" and int(e["flags"], 16) & ST_SOFT_MUTED)
+        ctl(run_dir, "hush", "0")
+        ctl(run_dir, "mute", "0")
+        ev = lines.wait_for(lambda e: e["event"] == "state" and
+                            not int(e["flags"], 16) & (ST_HUSHED | ST_SOFT_MUTED))
+        assert not int(ev["flags"], 16) & ST_HW_MUTED, ev
+    finally:
+        stop_daemon(daemon)
+    try:
+        assert watch.wait(timeout=3) == 0, "watch did not exit cleanly after the daemon stopped"
+    except subprocess.TimeoutExpired:
+        watch.kill()
+        raise AssertionError("watch kept running after the daemon stopped")
+
+
+class FakeDaemon:
+    """Minimal ctl.sock + state page + clean.ring so watch sees scripted wake/heading blocks."""
+
+    SLOTS = 8
+    BLOCK = 320
+    STRIDE = 704  # align64(64 + 320 * 2)
+
+    def __init__(self, run_dir: Path):
+        run_dir.mkdir()
+        self.state_vals = [STATE_MAGIC, 1, 2, ST_RUNNING, 1, 0, 20, 0.0, 0, 0, 0.0, 0.0, 0.0, 0, 0,
+                           0.0, 0.0, 0, 0, 1, 96000, 5, 16000, 0, 0, 0, 0, 0, 0]
+        (run_dir / "state").write_bytes(struct.pack(STATE_FMT, *self.state_vals))
+        self.state_f = open(run_dir / "state", "r+b")
+        self.state = mmap.mmap(self.state_f.fileno(), 128)
+
+        ring_path = run_dir / "clean.ring"
+        ring_path.write_bytes(b"\0" * (128 + self.STRIDE * self.SLOTS))
+        self.ring_f = open(ring_path, "r+b")
+        self.ring = mmap.mmap(self.ring_f.fileno(), 0)
+        struct.pack_into("<IIIIIIIIIIQ", self.ring, 0, RING_MAGIC, 1, RING_CLEAN, 1, 16000, 1, 2,
+                         self.BLOCK, self.SLOTS, self.STRIDE, 1)
+
+        self.notify_r, self.notify_w = os.pipe()
+        os.set_blocking(self.notify_r, False)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(run_dir / "ctl.sock"))
+        self.listener.listen(1)
+        self.conn = None
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        conn, _ = self.listener.accept()
+        req = b""
+        while len(req) < 24:
+            req += conn.recv(24 - len(req))
+        magic, mtype, _, plen, seq, kind = struct.unpack("<IHHIII", req[:20])
+        assert (magic, mtype, plen, kind) == (MSG_MAGIC, MSG_SUB_RING, 8, RING_CLEAN)
+        rep = struct.pack("<IHHIIIIQ", MSG_MAGIC, MSG_REPLY, 0, 16, seq, 0, 0, 1)
+        socket.send_fds(conn, [rep], [self.notify_r, self.ring_f.fileno()])
+        self.conn = conn
+
+    def write_block(self, block_id: int, flags: int, wake_seq: int = 0, score: float = 0.0,
+                    doa: float = 0.0, gain: float = 0.0) -> None:
+        off = 128 + (block_id % self.SLOTS) * self.STRIDE
+        struct.pack_into(SLOT_FMT, self.ring, off, 2 * block_id + 1, 2 * block_id + 2, block_id,
+                         block_id * self.BLOCK, self.BLOCK, flags, wake_seq, 0, score, doa, gain, 0)
+        struct.pack_into("<Q", self.ring, 64, block_id + 1)
+
+    def notify(self) -> None:
+        os.write(self.notify_w, b"\x01")
+
+    def set_state_flags(self, flags: int) -> None:
+        seq = self.state_vals[2]
+        struct.pack_into("<I", self.state, 8, seq + 1)
+        struct.pack_into("<I", self.state, 12, flags)
+        struct.pack_into("<I", self.state, 8, seq + 2)
+        self.state_vals[2] = seq + 2
+
+    def close(self) -> None:
+        if self.conn:
+            self.conn.close()
+        self.listener.close()
+        self.state.close()
+        self.ring.close()
+        self.state_f.close()
+        self.ring_f.close()
+        os.close(self.notify_r)
+        os.close(self.notify_w)
+
+
+def test_watch_wake_and_doa(tmp: Path) -> None:
+    """watch emits wakes from FIRED clean.ring slots and rate-limits heading updates."""
+    fake = FakeDaemon(tmp / "run_fake")
+    watch, lines = start_watch(tmp / "run_fake")
+    try:
+        first = lines.next_event()
+        assert first["event"] == "state" and first["flags"] == "0x1", first
+
+        # Same heading within 100 ms collapses; a wake block reports itself and the 5 degree move.
+        fake.write_block(0, CLN_HAS_DOA, doa=90.0, gain=3.0, score=0.1)
+        fake.write_block(1, CLN_HAS_DOA, doa=90.5, gain=3.0, score=0.2)
+        fake.write_block(2, CLN_FIRED | CLN_HAS_DOA | CLN_LOCKED | CLN_FLUSH, wake_seq=1, score=0.93,
+                         doa=95.0, gain=4.0)
+        fake.notify()
+        assert lines.next_event() == {"event": "doa", "doa": 90.0, "locked": 0, "canceling": 0,
+                                      "gain_db": 3.0, "score": 0.1}
+        assert lines.next_event() == {"event": "wake", "seq": 1, "frame": 960, "score": 0.93,
+                                      "doa": 95.0, "flush": 1, "locked": 1, "locked_beam": 0}
+        ev = lines.next_event()
+        assert ev["event"] == "doa" and ev["doa"] == 95.0 and ev["locked"] == 1, ev
+
+        # A second wake several blocks later; blocks without DOA stay silent.
+        fake.write_block(3, 0)
+        fake.write_block(4, CLN_FIRED, wake_seq=2, score=0.8, doa=95.0)
+        fake.notify()
+        ev = lines.next_event()
+        assert ev["event"] == "wake" and ev["seq"] == 2 and ev["frame"] == 5 * 320, ev
+
+        fake.set_state_flags(ST_RUNNING | ST_HUSHED)
+        ev = lines.next_event()
+        assert ev["event"] == "state" and int(ev["flags"], 16) == ST_RUNNING | ST_HUSHED, ev
+        assert lines.q.empty(), lines.q.get_nowait()
+    finally:
+        fake.close()
+    try:
+        assert watch.wait(timeout=3) == 0, "watch did not exit after ctl.sock hangup"
+    except subprocess.TimeoutExpired:
+        watch.kill()
+        raise AssertionError("watch kept running after ctl.sock hangup")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="echo_mic_e2e_") as td:
         test_hush_then_mute_scrubs_raw(Path(td))
         test_gain_threshold_clamp(Path(td))
+        test_set_ctl_cannot_forge_hw_mute(Path(td))
+        test_watch_daemon_state(Path(td))
+        test_watch_wake_and_doa(Path(td))
     with tempfile.TemporaryDirectory(prefix="echo_mic_e2e_") as td:
         tmp = Path(td)
         run_dir = tmp / "run"

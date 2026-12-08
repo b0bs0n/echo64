@@ -17,44 +17,42 @@
 #include <string.h>
 #include <unistd.h>
 
-static void test_abi_golden_offsets(void)
+/* ABI field offsets are pinned with _Static_assert in echo_mic_abi.h. */
+
+/* Seqlock round trip through the word view: every field survives, odd seq is rejected. */
+static void test_state_seqlock(void)
 {
-	assert(sizeof(echo_mic_state_t) == 128);
-	assert(offsetof(echo_mic_state_t, magic) == 0);
-	assert(offsetof(echo_mic_state_t, version) == 4);
-	assert(offsetof(echo_mic_state_t, seq) == 8);
-	assert(offsetof(echo_mic_state_t, flags) == 12);
-	assert(offsetof(echo_mic_state_t, daemon_gen) == 16);
-	assert(offsetof(echo_mic_state_t, heartbeat_ns) == 24);
-	assert(offsetof(echo_mic_state_t, mic_gain_db) == 32);
-	assert(offsetof(echo_mic_state_t, wake_threshold) == 36);
-	assert(offsetof(echo_mic_state_t, model_gen) == 40);
-	assert(offsetof(echo_mic_state_t, model_err_gen) == 44);
-	assert(offsetof(echo_mic_state_t, doa_deg) == 48);
-	assert(offsetof(echo_mic_state_t, gain_db) == 52);
-	assert(offsetof(echo_mic_state_t, peak_score) == 56);
-	assert(offsetof(echo_mic_state_t, wake_seq) == 60);
-	assert(offsetof(echo_mic_state_t, last_wake_frame) == 64);
-	assert(offsetof(echo_mic_state_t, last_wake_score) == 72);
-	assert(offsetof(echo_mic_state_t, last_wake_doa) == 76);
-	assert(offsetof(echo_mic_state_t, last_wake_flags) == 80);
-	assert(offsetof(echo_mic_state_t, xruns) == 84);
-	assert(offsetof(echo_mic_state_t, board_id) == 88);
-	assert(offsetof(echo_mic_state_t, raw_rate) == 92);
-	assert(offsetof(echo_mic_state_t, raw_channels) == 96);
-	assert(offsetof(echo_mic_state_t, clean_rate) == 100);
-	assert(offsetof(echo_mic_state_t, sliding_window) == 104);
-	assert(offsetof(echo_mic_state_t, reserved) == 108);
+	echo_mic_state_words_t shm, src;
+	memset(&shm, 0, sizeof(shm));
+	memset(&src, 0, sizeof(src));
+	src.s.magic = ECHO_MIC_STATE_MAGIC;
+	src.s.version = ECHO_MIC_ABI_VERSION;
+	src.s.daemon_gen = 0x1122334455667788ull;
+	src.s.last_wake_frame = 0x0102030405060708ull;
+	src.s.doa_deg = 123.5f;
+	src.s.reserved[4] = 7u;
 
-	assert(sizeof(echo_mic_ring_hdr_t) == 128);
-	assert(offsetof(echo_mic_ring_hdr_t, daemon_gen) == 40);
-	assert(offsetof(echo_mic_ring_hdr_t, latest_block) == 64);
+	uint32_t seq = echo_mic_seqlock_begin(&shm);
+	assert((shm.s.seq & 1u) == 1u);
+	echo_mic_state_t out;
+	assert(echo_mic_state_snapshot(&shm, &out) == 0);
+	for (size_t i = 0; i < sizeof(src.w) / sizeof(src.w[0]); i++) {
+		if (i != ECHO_MIC_STATE_WORD(seq))
+			shm.w[i] = src.w[i];
+	}
+	echo_mic_seqlock_end(&shm, seq);
 
-	assert(sizeof(echo_mic_slot_hdr_t) == 64);
-	assert(offsetof(echo_mic_slot_hdr_t, seq_begin) == 0);
-	assert(offsetof(echo_mic_slot_hdr_t, seq_end) == 8);
-	assert(offsetof(echo_mic_slot_hdr_t, block_id) == 16);
-	assert(offsetof(echo_mic_slot_hdr_t, frame_start) == 24);
+	assert(echo_mic_state_snapshot(&shm, &out) == 1);
+	assert(out.seq == 2u);
+	assert(out.daemon_gen == src.s.daemon_gen && out.last_wake_frame == src.s.last_wake_frame);
+	assert(out.doa_deg == 123.5f && out.reserved[4] == 7u);
+
+	/* A stale odd seq (crashed writer) is skipped by the next writer. */
+	shm.s.seq = 5u;
+	seq = echo_mic_seqlock_begin(&shm);
+	assert(seq == 6u && shm.s.seq == 7u);
+	echo_mic_seqlock_end(&shm, seq);
+	assert(echo_mic_state_snapshot(&shm, &out) == 1 && out.seq == 8u);
 }
 
 static void test_ring_wrap_and_torn_read(void)
@@ -219,7 +217,7 @@ static void test_concurrent_stress(void)
 
 int main(void)
 {
-	test_abi_golden_offsets();
+	test_state_seqlock();
 	test_ring_wrap_and_torn_read();
 	test_concurrent_stress();
 	printf("test_echo_mic_ring: ALL PASSED\n");

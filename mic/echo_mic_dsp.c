@@ -71,6 +71,7 @@ void echo_mic_decim_reset(echo_mic_decim_t *dec)
 	if (!dec)
 		return;
 	memset(dec->hist, 0, sizeof(dec->hist));
+	dec->pos = 0;
 }
 
 void echo_mic_decim_process(echo_mic_decim_t *dec, const int32_t *raw_5ch, uint32_t raw_frames,
@@ -100,26 +101,34 @@ void echo_mic_decim_process(echo_mic_decim_t *dec, const int32_t *raw_5ch, uint3
 		return;
 	}
 
+	/* taps is a multiple of ratio, so pos + k never wraps inside one output step. */
+	uint32_t pos = dec->pos;
 	for (uint32_t i = 0; i < limit; i++) {
 		for (uint32_t c = 0; c < ECHO_MIC_DECIM_CH; c++) {
 			float *h = dec->hist[c];
-			memmove(h, h + ratio, (size_t)(taps - ratio) * sizeof(float));
+			/* The ratio oldest samples (logical pos .. pos + ratio - 1) become the newest. */
 			for (uint32_t k = 0; k < ratio; k++) {
 				const int32_t *f = raw_5ch + (size_t)(i * ratio + k) * ECHO_MIC_RAW_CHANNELS;
 				float v = (c < 3u) ? (float)((double)f[c] * inv_s32)
 						   : (float)(0.5 * ((double)f[3] + (double)f[4]) * inv_s32);
-				h[taps - ratio + k] = v;
+				h[pos + k] = v;
+				h[pos + k + taps] = v;
 			}
-			float acc = 0.0f;
+			const float *w = h + pos + ratio;
 			const float *cf = dec->coeff;
+			float acc = 0.0f;
 			for (uint32_t t = 0; t < taps; t++)
-				acc += h[t] * cf[t];
+				acc += w[t] * cf[t];
 			if (c < 3u)
 				mics_320[i * 3u + c] = (double)acc;
 			else
 				ref_320[i] = (double)acc;
 		}
+		pos += ratio;
+		if (pos == taps)
+			pos = 0;
 	}
+	dec->pos = pos;
 	for (uint32_t i = limit; i < ECHO_MIC_CLEAN_BLOCK; i++) {
 		mics_320[i * 3u + 0] = 0.0;
 		mics_320[i * 3u + 1] = 0.0;

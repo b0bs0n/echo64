@@ -8,7 +8,7 @@
  *                          runs in-process FlushLock v2 (NEON Kalman AEC + WPE + WPD +
  *                          quiet-idle 1-MWW / noisy 8-9-MWW wake) -> clean.ring + state.
  *   Thread 1 (Control):    single owner of ctl.sock, per-client wakeups (eventfd/pipe),
- *                          evdev SW_MUTE_DEVICE, model uploads, and event fan-out.
+ *                          evdev SW_MUTE_DEVICE, and model uploads.
  */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
@@ -25,7 +25,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -44,21 +43,51 @@
 #include <sys/eventfd.h>
 #endif
 
-#define MAX_CLIENTS     16
-#define CLIENT_OUT_CAP  4096
-#define EVT_QUEUE_CAP   64
-#define MAX_RAW_FRAMES  1920u
+#define MAX_CLIENTS    16
+#define CLIENT_OUT_CAP 4096
 
-typedef struct {
-	uint16_t type;
-	uint8_t  payload[32];
-} queued_evt_t;
+#ifdef MSG_NOSIGNAL
+#define SEND_FLAGS (MSG_NOSIGNAL | MSG_DONTWAIT)
+#else
+#define SEND_FLAGS MSG_DONTWAIT
+#endif
+
+/*
+ * ctl_bits holds the ECHO_MIC_SET_* booleans plus a private hardware-mute bit that only
+ * the evdev switch sets; SET_CTL masks to ECHO_MIC_SET_BOOL_MASK so clients cannot forge it.
+ */
+#define CTL_HW_MUTED  (1u << 31)
+#define CTL_CUT       (CTL_HW_MUTED | ECHO_MIC_SET_SOFT_MUTE | ECHO_MIC_SET_HUSH)
+#define CTL_PERSIST   (CTL_HW_MUTED | ECHO_MIC_SET_SOFT_MUTE) /* codec cut + history scrub */
+
+_Static_assert((CTL_HW_MUTED & ECHO_MIC_SET_BOOL_MASK) == 0, "hardware mute must stay private");
+
+static const struct {
+	uint32_t ctl;
+	uint32_t st;
+} k_ctl_state[] = {
+	{ CTL_HW_MUTED,             ECHO_MIC_ST_HW_MUTED },
+	{ ECHO_MIC_SET_SOFT_MUTE,   ECHO_MIC_ST_SOFT_MUTED },
+	{ ECHO_MIC_SET_HUSH,        ECHO_MIC_ST_HUSHED },
+	{ ECHO_MIC_SET_ENABLE_WAKE, ECHO_MIC_ST_ENABLE_WAKE },
+	{ ECHO_MIC_SET_AEC_ADAPT,   ECHO_MIC_ST_AEC_ADAPT },
+	{ ECHO_MIC_SET_LEVELING,    ECHO_MIC_ST_LEVELING },
+};
+
+/* State words refreshed on every publish; the remaining words are written once at startup. */
+static const struct {
+	uint8_t lo, hi;
+} k_dyn_words[] = {
+	{ ECHO_MIC_STATE_WORD(flags), ECHO_MIC_STATE_WORD(flags) + 1u },
+	{ ECHO_MIC_STATE_WORD(heartbeat_ns), ECHO_MIC_STATE_WORD(board_id) },
+	{ ECHO_MIC_STATE_WORD(sliding_window), ECHO_MIC_STATE_WORD(sliding_window) + 1u },
+};
+
+#define N_OF(a) (sizeof(a) / sizeof((a)[0]))
 
 typedef struct {
 	int      fd;
-	uid_t    peer_uid;
 	int      sub_ring;       /* 0 = none, 1 = raw, 2 = clean */
-	int      sub_events;
 	int      notify_wr_fd;   /* owned exclusively by Thread 1 */
 
 	/* Incremental non-blocking receive state */
@@ -80,7 +109,7 @@ typedef struct {
 	int      allow_unpriv_ctl;
 	int      lock_fd;
 	int      state_fd;
-	echo_mic_state_t *state_shm;
+	echo_mic_state_words_t *state_shm;
 	uint64_t daemon_gen;
 
 	echo_mic_hw_t   *hw;
@@ -97,41 +126,24 @@ typedef struct {
 
 	volatile int stop;
 
-	/* Shared atomic control flags (accessed via __atomic_*; written by Thread 1, read by 0 & 2) */
-	int      hw_muted;
-	int      soft_muted;
-	int      hushed;
-	int      enable_wake;
-	int      aec_adapt;
-	int      leveling;
+	/* Controls (accessed via __atomic_*; Thread 1 is the only writer unless noted). */
+	uint32_t ctl_bits;
 	int      mic_gain_db;
 	uint32_t wake_threshold_bits;
 	uint32_t sliding_window;
-	int      force_lock_pending;
-	int      clean_scrub_req;
-	int      raw_scrub_req;   /* set with clean_scrub_req on persistent mute 0 -> 1 */
-	uint32_t xruns;
+	int      force_lock_pending; /* consumed by Thread 2 */
+	int      raw_scrub_req;      /* consumed by Thread 0 */
+	int      clean_scrub_req;    /* consumed by Thread 2 */
+	uint32_t xruns;              /* written by Thread 0 */
 
-	/* Owned heap-buffer model handoff (Thread 1 -> Thread 2 -> FlushLock MWWModel) */
+	/* Owned heap-buffer model handoff (Thread 1 -> Thread 2 -> FlushLock), under model_mu. */
 	pthread_mutex_t model_mu;
-	uint8_t *pending_model_buf;
+	uint8_t *pending_model_buf;  /* NULL with pending_model_dirty = unload */
 	uint32_t pending_model_len;
-	uint32_t pending_model_gen;
 	uint32_t pending_model_sw;
 	int      pending_model_dirty;
 	uint32_t active_model_gen;
 	uint32_t next_model_gen;
-
-	/* Bounded event queue (Thread 2 -> Thread 1) */
-	pthread_mutex_t evt_mu;
-	queued_evt_t    evt_q[EVT_QUEUE_CAP];
-	uint32_t        evt_head;
-	uint32_t        evt_tail;
-
-	/* Cached snapshot for state-change broadcasts */
-	uint32_t        last_broadcast_flags;
-	uint64_t        last_doa_evt_ns;
-	float           last_doa_evt_deg;
 } daemon_t;
 
 static daemon_t *g_daemon = NULL;
@@ -171,135 +183,109 @@ static void drain_pipe(int fd)
 		;
 }
 
-static int effective_cut(const daemon_t *d)
+static uint32_t load_ctl(const daemon_t *d)
 {
-	return (__atomic_load_n(&d->hw_muted, __ATOMIC_ACQUIRE) ||
-		__atomic_load_n(&d->soft_muted, __ATOMIC_ACQUIRE) ||
-		__atomic_load_n(&d->hushed, __ATOMIC_ACQUIRE)) ? 1 : 0;
+	return __atomic_load_n(&d->ctl_bits, __ATOMIC_ACQUIRE);
 }
 
-static int effective_hw_mute(const daemon_t *d)
+/*
+ * Thread 1 only: replace the masked ctl_bits, then drive the persistent-mute edge. The codec
+ * ASI cut follows both edges; on engage, both rings are scrubbed (T0 owns raw.ring, T2 owns
+ * clean.ring) so pre-mute audio is gone even when hush had already cut capture.
+ */
+static void set_ctl_bits(daemon_t *d, uint32_t mask, uint32_t values)
 {
-	return (__atomic_load_n(&d->hw_muted, __ATOMIC_ACQUIRE) ||
-		__atomic_load_n(&d->soft_muted, __ATOMIC_ACQUIRE)) ? 1 : 0;
-}
+	uint32_t old = __atomic_load_n(&d->ctl_bits, __ATOMIC_RELAXED);
+	uint32_t now = (old & ~mask) | (values & mask);
+	__atomic_store_n(&d->ctl_bits, now, __ATOMIC_RELEASE);
 
-/* Persistent mute just engaged: scrub both rings (T0 owns raw.ring, T2 owns clean.ring). */
-static void request_scrub(daemon_t *d)
-{
-	__atomic_store_n(&d->raw_scrub_req, 1, __ATOMIC_RELEASE);
-	__atomic_store_n(&d->clean_scrub_req, 1, __ATOMIC_RELEASE);
-}
-
-static void push_evt(daemon_t *d, uint16_t type, const void *payload)
-{
-	pthread_mutex_lock(&d->evt_mu);
-	uint32_t next = (d->evt_head + 1u) % EVT_QUEUE_CAP;
-	if (next == d->evt_tail) {
-		/* Never evict a pending WAKE event; drop incoming non-wake if queue is full. */
-		if (type != ECHO_MIC_MSG_EVT_WAKE) {
-			pthread_mutex_unlock(&d->evt_mu);
-			return;
-		}
-		/* Find oldest non-wake entry to overwrite, or drop oldest as last resort. */
-		uint32_t cur = d->evt_tail;
-		int evicted = 0;
-		while (cur != d->evt_head) {
-			if (d->evt_q[cur].type != ECHO_MIC_MSG_EVT_WAKE) {
-				d->evt_q[cur].type = type;
-				memcpy(d->evt_q[cur].payload, payload, 32);
-				evicted = 1;
-				break;
-			}
-			cur = (cur + 1u) % EVT_QUEUE_CAP;
-		}
-		if (!evicted) {
-			d->evt_tail = (d->evt_tail + 1u) % EVT_QUEUE_CAP;
-			d->evt_q[d->evt_head].type = type;
-			memcpy(d->evt_q[d->evt_head].payload, payload, 32);
-			d->evt_head = next;
-		}
-	} else {
-		d->evt_q[d->evt_head].type = type;
-		memcpy(d->evt_q[d->evt_head].payload, payload, 32);
-		d->evt_head = next;
-	}
-	pthread_mutex_unlock(&d->evt_mu);
-
-	uint8_t b = 'E';
-	(void)write(d->notify_ctl[1], &b, 1);
-}
-
-static void state_publish(daemon_t *d, uint32_t dyn_flags, float doa_deg, float gain_db,
-			  float peak_score, uint32_t wake_seq, uint64_t last_wake_frame,
-			  float last_wake_score, float last_wake_doa, uint32_t last_wake_flags,
-			  uint32_t model_gen, uint32_t model_err_gen)
-{
-	echo_mic_state_t *s = d->state_shm;
-	if (!s)
+	int was_cut = (old & CTL_PERSIST) != 0;
+	int is_cut = (now & CTL_PERSIST) != 0;
+	if (was_cut == is_cut)
 		return;
-
-	uint32_t flags = ECHO_MIC_ST_RUNNING | dyn_flags;
-	if (__atomic_load_n(&d->hw_muted, __ATOMIC_RELAXED))    flags |= ECHO_MIC_ST_HW_MUTED;
-	if (__atomic_load_n(&d->soft_muted, __ATOMIC_RELAXED))  flags |= ECHO_MIC_ST_SOFT_MUTED;
-	if (__atomic_load_n(&d->hushed, __ATOMIC_RELAXED))      flags |= ECHO_MIC_ST_HUSHED;
-	if (echo_mic_hw_ref_valid(d->hw))                       flags |= ECHO_MIC_ST_REF_VALID;
-	if (__atomic_load_n(&d->enable_wake, __ATOMIC_RELAXED)) flags |= ECHO_MIC_ST_ENABLE_WAKE;
-	if (__atomic_load_n(&d->aec_adapt, __ATOMIC_RELAXED))   flags |= ECHO_MIC_ST_AEC_ADAPT;
-	if (__atomic_load_n(&d->leveling, __ATOMIC_RELAXED))    flags |= ECHO_MIC_ST_LEVELING;
-	if (model_gen > 0)                                      flags |= ECHO_MIC_ST_MODEL_LOADED;
-	if (model_gen > 0 && model_err_gen == model_gen)        flags |= ECHO_MIC_ST_MODEL_ERR;
-
-	uint32_t seq = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
-	if (seq & 1u)
-		seq++;
-	__atomic_store_n(&s->seq, seq + 1u, __ATOMIC_RELAXED);
-	__atomic_thread_fence(__ATOMIC_RELEASE);
-
-	uint32_t th_bits = __atomic_load_n(&d->wake_threshold_bits, __ATOMIC_RELAXED);
-	float th_val;
-	memcpy(&th_val, &th_bits, sizeof(th_val));
-
-	__atomic_store_n(&s->magic, ECHO_MIC_STATE_MAGIC, __ATOMIC_RELAXED);
-	__atomic_store_n(&s->version, ECHO_MIC_ABI_VERSION, __ATOMIC_RELAXED);
-	__atomic_store_n(&s->flags, flags, __ATOMIC_RELAXED);
-	__atomic_store_n(&s->daemon_gen, d->daemon_gen, __ATOMIC_RELAXED);
-	__atomic_store_n(&s->heartbeat_ns, now_mono_ns(), __ATOMIC_RELAXED);
-	__atomic_store_n(&s->mic_gain_db, __atomic_load_n(&d->mic_gain_db, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-	echo_mic_store_f32(&s->wake_threshold, th_val);
-	__atomic_store_n(&s->model_gen, model_gen, __ATOMIC_RELAXED);
-	__atomic_store_n(&s->model_err_gen, model_err_gen, __ATOMIC_RELAXED);
-	echo_mic_store_f32(&s->doa_deg, doa_deg);
-	echo_mic_store_f32(&s->gain_db, gain_db);
-	echo_mic_store_f32(&s->peak_score, peak_score);
-	__atomic_store_n(&s->wake_seq, wake_seq, __ATOMIC_RELAXED);
-	__atomic_store_n(&s->last_wake_frame, last_wake_frame, __ATOMIC_RELAXED);
-	echo_mic_store_f32(&s->last_wake_score, last_wake_score);
-	echo_mic_store_f32(&s->last_wake_doa, last_wake_doa);
-	__atomic_store_n(&s->last_wake_flags, last_wake_flags, __ATOMIC_RELAXED);
-	__atomic_store_n(&s->xruns, __atomic_load_n(&d->xruns, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-	__atomic_store_n(&s->board_id, echo_mic_hw_board(d->hw), __ATOMIC_RELAXED);
-	__atomic_store_n(&s->raw_rate, echo_mic_hw_rate(d->hw), __ATOMIC_RELAXED);
-	__atomic_store_n(&s->raw_channels, ECHO_MIC_RAW_CHANNELS, __ATOMIC_RELAXED);
-	__atomic_store_n(&s->clean_rate, ECHO_MIC_CLEAN_RATE, __ATOMIC_RELAXED);
-	__atomic_store_n(&s->sliding_window, __atomic_load_n(&d->sliding_window, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-	for (size_t i = 0; i < 5; i++)
-		__atomic_store_n(&s->reserved[i], 0u, __ATOMIC_RELAXED);
-
-	__atomic_store_n(&s->seq, seq + 2u, __ATOMIC_RELEASE);
-
-	if (flags != d->last_broadcast_flags) {
-		d->last_broadcast_flags = flags;
-		echo_mic_evt_state_t ev;
-		memset(&ev, 0, sizeof(ev));
-		ev.daemon_gen    = d->daemon_gen;
-		ev.state_flags   = flags;
-		ev.model_gen     = model_gen;
-		ev.model_err_gen = model_err_gen;
-		ev.mic_gain_db   = __atomic_load_n(&d->mic_gain_db, __ATOMIC_RELAXED);
-		ev.xruns         = __atomic_load_n(&d->xruns, __ATOMIC_RELAXED);
-		push_evt(d, ECHO_MIC_MSG_EVT_STATE, &ev);
+	echo_mic_hw_set_codec_cut(d->hw, is_cut);
+	if (is_cut) {
+		__atomic_store_n(&d->raw_scrub_req, 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&d->clean_scrub_req, 1, __ATOMIC_RELEASE);
 	}
+}
+
+static void store_threshold(daemon_t *d, float th)
+{
+	uint32_t bits;
+	memcpy(&bits, &th, sizeof(bits));
+	__atomic_store_n(&d->wake_threshold_bits, bits, __ATOMIC_RELEASE);
+}
+
+/* Hand a model buffer (NULL = unload) to Thread 2; returns the new active generation. */
+static uint32_t queue_model(daemon_t *d, uint8_t *buf, uint32_t len, uint32_t sliding_window)
+{
+	pthread_mutex_lock(&d->model_mu);
+	free(d->pending_model_buf);
+	d->pending_model_buf   = buf;
+	d->pending_model_len   = len;
+	d->pending_model_sw    = sliding_window;
+	d->pending_model_dirty = 1;
+	d->active_model_gen    = buf ? ++d->next_model_gen : 0u;
+	uint32_t gen = d->active_model_gen;
+	pthread_mutex_unlock(&d->model_mu);
+	return gen;
+}
+
+static void state_store_words(daemon_t *d, const echo_mic_state_words_t *st, size_t lo, size_t hi)
+{
+	for (size_t i = lo; i < hi; i++)
+		__atomic_store_n(&d->state_shm->w[i], st->w[i], __ATOMIC_RELAXED);
+}
+
+/* Write the constant header words once (dynamic words start zeroed, RUNNING clear). */
+static void state_init(daemon_t *d)
+{
+	echo_mic_state_words_t st;
+	memset(&st, 0, sizeof(st));
+	st.s.magic        = ECHO_MIC_STATE_MAGIC;
+	st.s.version      = ECHO_MIC_ABI_VERSION;
+	st.s.daemon_gen   = d->daemon_gen;
+	st.s.board_id     = echo_mic_hw_board(d->hw);
+	st.s.raw_rate     = echo_mic_hw_rate(d->hw);
+	st.s.raw_channels = ECHO_MIC_RAW_CHANNELS;
+	st.s.clean_rate   = ECHO_MIC_CLEAN_RATE;
+
+	uint32_t seq = echo_mic_seqlock_begin(d->state_shm);
+	state_store_words(d, &st, 0, ECHO_MIC_STATE_WORD(seq));
+	state_store_words(d, &st, ECHO_MIC_STATE_WORD(seq) + 1u, N_OF(st.w));
+	echo_mic_seqlock_end(d->state_shm, seq);
+}
+
+/*
+ * Publish one state snapshot. The caller fills the DSP fields of *st (flags holds only the
+ * LOCKED/CANCELING/HAS_DOA bits); control-derived fields are filled in here from ctl.
+ */
+static void state_publish(daemon_t *d, echo_mic_state_words_t *st, uint32_t ctl)
+{
+	uint32_t flags = st->s.flags | ECHO_MIC_ST_RUNNING;
+	for (size_t i = 0; i < N_OF(k_ctl_state); i++) {
+		if (ctl & k_ctl_state[i].ctl)
+			flags |= k_ctl_state[i].st;
+	}
+	if (echo_mic_hw_ref_valid(d->hw))
+		flags |= ECHO_MIC_ST_REF_VALID;
+	if (st->s.model_gen > 0)
+		flags |= ECHO_MIC_ST_MODEL_LOADED;
+	if (st->s.model_gen > 0 && st->s.model_err_gen == st->s.model_gen)
+		flags |= ECHO_MIC_ST_MODEL_ERR;
+
+	st->s.flags          = flags;
+	st->s.heartbeat_ns   = now_mono_ns();
+	st->s.mic_gain_db    = __atomic_load_n(&d->mic_gain_db, __ATOMIC_RELAXED);
+	st->s.xruns          = __atomic_load_n(&d->xruns, __ATOMIC_RELAXED);
+	st->s.sliding_window = __atomic_load_n(&d->sliding_window, __ATOMIC_RELAXED);
+	st->w[ECHO_MIC_STATE_WORD(wake_threshold)] = __atomic_load_n(&d->wake_threshold_bits, __ATOMIC_RELAXED);
+
+	uint32_t seq = echo_mic_seqlock_begin(d->state_shm);
+	for (size_t r = 0; r < N_OF(k_dyn_words); r++)
+		state_store_words(d, st, k_dyn_words[r].lo, k_dyn_words[r].hi);
+	echo_mic_seqlock_end(d->state_shm, seq);
 }
 
 /* ==================== Thread 0: Hardware Capture RT ==================== */
@@ -307,7 +293,7 @@ static void state_publish(daemon_t *d, uint32_t dyn_flags, float doa_deg, float 
 static void *capture_thread_main(void *arg)
 {
 	daemon_t *d = (daemon_t *)arg;
-	static int32_t raw_buf[MAX_RAW_FRAMES * ECHO_MIC_RAW_CHANNELS];
+	static int32_t raw_buf[ECHO_MIC_RAW_MAX_BLOCK * ECHO_MIC_RAW_CHANNELS];
 	const uint32_t block_frames = echo_mic_hw_block_frames(d->hw);
 	const size_t block_bytes = (size_t)block_frames * ECHO_MIC_RAW_CHANNELS * sizeof(int32_t);
 	int fail_streak = 0;
@@ -338,7 +324,7 @@ static void *capture_thread_main(void *arg)
 		 * Consume the request before sampling cut so this block observes the mute. */
 		if (__atomic_exchange_n(&d->raw_scrub_req, 0, __ATOMIC_ACQ_REL))
 			echo_mic_ring_scrub(&d->raw_ring, ECHO_MIC_RAW_CUT);
-		int cut = effective_cut(d);
+		int cut = (load_ctl(d) & CTL_CUT) != 0;
 
 		if (cut)
 			memset(raw_buf, 0, block_bytes);
@@ -376,18 +362,14 @@ static void *proc_thread_main(void *arg)
 		return NULL;
 	}
 
-	static int32_t raw_5ch[MAX_RAW_FRAMES * ECHO_MIC_RAW_CHANNELS];
+	static int32_t raw_5ch[ECHO_MIC_RAW_MAX_BLOCK * ECHO_MIC_RAW_CHANNELS];
 	static double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MICS];
 	static double ref_320[ECHO_MIC_CLEAN_BLOCK];
 	static int16_t clean_s16[ECHO_MIC_CLEAN_BLOCK];
 
+	echo_mic_state_words_t pub; /* wake history persists across blocks */
+	memset(&pub, 0, sizeof(pub));
 	uint64_t next_block = 0;
-	uint32_t wake_seq = 0;
-	uint64_t last_wake_frame = 0;
-	float last_wake_score = 0.0f;
-	float last_wake_doa = 0.0f;
-	uint32_t last_wake_flags = 0;
-	uint32_t model_err_gen = 0;
 	int pending_discont = 0;
 
 	while (!d->stop) {
@@ -423,7 +405,9 @@ static void *proc_thread_main(void *arg)
 			pending_discont = 1;
 		}
 
-		int cut_in = ((rsh.flags & ECHO_MIC_RAW_CUT) != 0) || effective_cut(d);
+		/* One atomic control snapshot per block. */
+		const uint32_t ctl = load_ctl(d);
+		int cut_in = ((rsh.flags & ECHO_MIC_RAW_CUT) != 0) || ((ctl & CTL_CUT) != 0);
 		int discont = pending_discont || ((rsh.flags & ECHO_MIC_RAW_DISCONT) != 0);
 		pending_discont = 0;
 		int ref_valid = ((rsh.flags & ECHO_MIC_RAW_REF_VALID) != 0);
@@ -438,16 +422,14 @@ static void *proc_thread_main(void *arg)
 
 		/* Apply any pending wake model hot-swap or unload (takes heap buffer ownership). */
 		uint8_t *new_mbuf = NULL;
-		uint32_t new_mlen = 0, new_mgen = 0, new_msw = 0;
+		uint32_t new_mlen = 0, new_msw = 0;
 		int model_dirty = 0;
-		uint32_t mgen = 0;
 		pthread_mutex_lock(&d->model_mu);
-		mgen = d->active_model_gen;
+		uint32_t mgen = d->active_model_gen;
 		if (d->pending_model_dirty) {
 			model_dirty = 1;
 			new_mbuf = d->pending_model_buf;
 			new_mlen = d->pending_model_len;
-			new_mgen = d->pending_model_gen;
 			new_msw  = d->pending_model_sw;
 			d->pending_model_buf = NULL;
 			d->pending_model_len = 0;
@@ -455,99 +437,62 @@ static void *proc_thread_main(void *arg)
 		}
 		pthread_mutex_unlock(&d->model_mu);
 		if (model_dirty) {
-			if (new_mgen == 0) {
-				free(new_mbuf);
+			if (new_mbuf)
+				echo_mic_fl_load_model(mgen, new_mbuf, new_mlen, new_msw);
+			else
 				echo_mic_fl_unload_model();
-			} else {
-				echo_mic_fl_load_model(new_mgen, new_mbuf, new_mlen, new_msw);
-			}
 		}
 
 		uint32_t th_bits = __atomic_load_n(&d->wake_threshold_bits, __ATOMIC_RELAXED);
-		float wake_th = 0.0f;
-		memcpy(&wake_th, &th_bits, sizeof(wake_th));
-
 		echo_mic_fl_ctrl_t fctrl;
 		memset(&fctrl, 0, sizeof(fctrl));
-		fctrl.enable_wake    = __atomic_load_n(&d->enable_wake, __ATOMIC_RELAXED);
-		fctrl.aec_adapt      = __atomic_load_n(&d->aec_adapt, __ATOMIC_RELAXED);
-		fctrl.muted          = cut_in;
-		fctrl.force_lock     = __atomic_exchange_n(&d->force_lock_pending, 0, __ATOMIC_ACQ_REL);
-		fctrl.leveling       = __atomic_load_n(&d->leveling, __ATOMIC_RELAXED);
-		fctrl.mic_gain_db    = __atomic_load_n(&d->mic_gain_db, __ATOMIC_RELAXED);
-		fctrl.wake_threshold = wake_th;
+		fctrl.enable_wake = (ctl & ECHO_MIC_SET_ENABLE_WAKE) != 0;
+		fctrl.aec_adapt   = (ctl & ECHO_MIC_SET_AEC_ADAPT) != 0;
+		fctrl.leveling    = (ctl & ECHO_MIC_SET_LEVELING) != 0;
+		fctrl.muted       = cut_in;
+		fctrl.force_lock  = __atomic_exchange_n(&d->force_lock_pending, 0, __ATOMIC_ACQ_REL);
+		fctrl.mic_gain_db = __atomic_load_n(&d->mic_gain_db, __ATOMIC_RELAXED);
+		memcpy(&fctrl.wake_threshold, &th_bits, sizeof(th_bits));
 
 		echo_mic_fl_out_t fout;
 		echo_mic_fl_process(mics_320, ref_320, ref_valid, &fctrl, clean_s16, &fout);
 		uint32_t cflags = fout.clean_flags;
-		float doa_deg   = fout.doa_deg;
-		float gain_db   = fout.gain_db;
-		float score     = fout.score;
-		int fired       = ((cflags & ECHO_MIC_CLN_FIRED) != 0);
-		model_err_gen   = fout.model_err_gen;
+		float score = fout.score;
 
 		/* Second privacy gate right before publication: never publish audio/wakes when cut. */
-		int cut_pub = cut_in || effective_cut(d);
-		if (cut_pub) {
+		const uint32_t ctl_pub = load_ctl(d);
+		if (cut_in || (ctl_pub & CTL_CUT)) {
 			memset(clean_s16, 0, sizeof(clean_s16));
 			cflags |= ECHO_MIC_CLN_CUT;
 			cflags &= ~ECHO_MIC_CLN_FIRED;
-			fired = 0;
 			score = 0.0f;
 		}
 		if (discont)
 			cflags |= ECHO_MIC_CLN_DISCONT;
 
-		uint32_t cur_wake_seq = wake_seq;
+		int fired = (cflags & ECHO_MIC_CLN_FIRED) != 0;
+		if (fired)
+			pub.s.wake_seq++;
+
+		uint64_t cid = echo_mic_ring_write(&d->clean_ring, clean_s16, cflags, pub.s.wake_seq,
+						   mgen, score, fout.doa_deg, fout.gain_db);
 		if (fired) {
-			wake_seq++;
-			cur_wake_seq = wake_seq;
+			pub.s.last_wake_frame = (cid + 1u) * (uint64_t)ECHO_MIC_CLEAN_BLOCK;
+			pub.s.last_wake_score = score;
+			pub.s.last_wake_doa   = fout.doa_deg;
+			pub.s.last_wake_flags = cflags;
 		}
 
-		uint64_t cid = echo_mic_ring_write(&d->clean_ring, clean_s16, cflags,
-						   cur_wake_seq, mgen, score, doa_deg, gain_db);
-		uint64_t frame_end = (cid + 1u) * (uint64_t)ECHO_MIC_CLEAN_BLOCK;
-
-		if (fired) {
-			last_wake_frame = frame_end;
-			last_wake_score = score;
-			last_wake_doa   = doa_deg;
-			last_wake_flags = cflags;
-
-			echo_mic_evt_wake_t wev;
-			memset(&wev, 0, sizeof(wev));
-			wev.daemon_gen  = d->daemon_gen;
-			wev.clean_frame = frame_end;
-			wev.wake_seq    = wake_seq;
-			wev.flags       = cflags;
-			wev.score       = score;
-			wev.doa_deg     = doa_deg;
-			push_evt(d, ECHO_MIC_MSG_EVT_WAKE, &wev);
-		}
-
-		uint64_t now = now_mono_ns();
-		if ((cflags & (ECHO_MIC_CLN_HAS_DOA | ECHO_MIC_CLN_LOCKED)) &&
-		    (now - d->last_doa_evt_ns >= 100000000ULL ||
-		     fabsf(doa_deg - d->last_doa_evt_deg) >= 2.0f)) {
-			d->last_doa_evt_ns = now;
-			d->last_doa_evt_deg = doa_deg;
-			echo_mic_evt_doa_t dev;
-			memset(&dev, 0, sizeof(dev));
-			dev.daemon_gen = d->daemon_gen;
-			dev.flags      = cflags;
-			dev.doa_deg    = doa_deg;
-			dev.gain_db    = gain_db;
-			dev.peak_score = score;
-			push_evt(d, ECHO_MIC_MSG_EVT_DOA, &dev);
-		}
-
-		uint32_t dyn = 0;
-		if (cflags & ECHO_MIC_CLN_LOCKED)    dyn |= ECHO_MIC_ST_LOCKED;
-		if (cflags & ECHO_MIC_CLN_CANCELING) dyn |= ECHO_MIC_ST_CANCELING;
-		if (cflags & ECHO_MIC_CLN_HAS_DOA)   dyn |= ECHO_MIC_ST_HAS_DOA;
-
-		state_publish(d, dyn, doa_deg, gain_db, score, wake_seq, last_wake_frame,
-			      last_wake_score, last_wake_doa, last_wake_flags, mgen, model_err_gen);
+		pub.s.flags = 0;
+		if (cflags & ECHO_MIC_CLN_LOCKED)    pub.s.flags |= ECHO_MIC_ST_LOCKED;
+		if (cflags & ECHO_MIC_CLN_CANCELING) pub.s.flags |= ECHO_MIC_ST_CANCELING;
+		if (cflags & ECHO_MIC_CLN_HAS_DOA)   pub.s.flags |= ECHO_MIC_ST_HAS_DOA;
+		pub.s.doa_deg       = fout.doa_deg;
+		pub.s.gain_db       = fout.gain_db;
+		pub.s.peak_score    = score;
+		pub.s.model_gen     = mgen;
+		pub.s.model_err_gen = fout.model_err_gen;
+		state_publish(d, &pub, ctl_pub);
 
 		uint8_t sig = 'C';
 		(void)write(d->notify_ctl[1], &sig, 1);
@@ -557,7 +502,7 @@ static void *proc_thread_main(void *arg)
 	return NULL;
 }
 
-/* ==================== Thread 1: Control, Privacy & Events ==================== */
+/* ==================== Thread 1: Control & Privacy ==================== */
 
 static int get_peer_uid(int fd, uid_t *uid_out)
 {
@@ -576,18 +521,21 @@ static int get_peer_uid(int fd, uid_t *uid_out)
 
 static void client_close(client_t *c)
 {
-	if (c->fd >= 0) {
+	if (c->fd >= 0)
 		close(c->fd);
-		c->fd = -1;
-	}
-	if (c->notify_wr_fd >= 0) {
+	if (c->notify_wr_fd >= 0)
 		close(c->notify_wr_fd);
-		c->notify_wr_fd = -1;
-	}
 	free(c->rx_body);
 	memset(c, 0, sizeof(*c));
 	c->fd = -1;
 	c->notify_wr_fd = -1;
+}
+
+static echo_mic_msg_hdr_t msg_hdr(uint16_t type, uint32_t seq, uint32_t len)
+{
+	echo_mic_msg_hdr_t h = { .magic = ECHO_MIC_MSG_MAGIC, .type = type, .flags = 0,
+				 .payload_len = len, .seq = seq };
+	return h;
 }
 
 static int client_queue_msg(client_t *c, uint16_t type, uint32_t seq,
@@ -601,13 +549,7 @@ static int client_queue_msg(client_t *c, uint16_t type, uint32_t seq,
 	if (c->tx_len + total > sizeof(c->tx_buf))
 		return -1;
 
-	echo_mic_msg_hdr_t h;
-	h.magic       = ECHO_MIC_MSG_MAGIC;
-	h.type        = type;
-	h.flags       = 0;
-	h.payload_len = len;
-	h.seq         = seq;
-
+	echo_mic_msg_hdr_t h = msg_hdr(type, seq, len);
 	memcpy(c->tx_buf + c->tx_len, &h, sizeof(h));
 	c->tx_len += sizeof(h);
 	if (len > 0 && payload) {
@@ -620,13 +562,7 @@ static int client_queue_msg(client_t *c, uint16_t type, uint32_t seq,
 static int client_flush_tx(client_t *c)
 {
 	while (c->tx_len > 0) {
-		ssize_t w = send(c->fd, c->tx_buf + c->tx_off, c->tx_len,
-#ifdef MSG_NOSIGNAL
-				 MSG_NOSIGNAL | MSG_DONTWAIT
-#else
-				 MSG_DONTWAIT
-#endif
-		);
+		ssize_t w = send(c->fd, c->tx_buf + c->tx_off, c->tx_len, SEND_FLAGS);
 		if (w < 0) {
 			if (errno == EAGAIN || errno == EWOULDBLOCK)
 				return 0;
@@ -655,12 +591,8 @@ static int send_reply_with_fds(client_t *c, uint32_t seq, const echo_mic_reply_t
 		echo_mic_msg_hdr_t h;
 		echo_mic_reply_t   r;
 	} pkt;
-	pkt.h.magic       = ECHO_MIC_MSG_MAGIC;
-	pkt.h.type        = ECHO_MIC_MSG_REPLY;
-	pkt.h.flags       = 0;
-	pkt.h.payload_len = sizeof(echo_mic_reply_t);
-	pkt.h.seq         = seq;
-	pkt.r             = *rep;
+	pkt.h = msg_hdr(ECHO_MIC_MSG_REPLY, seq, sizeof(echo_mic_reply_t));
+	pkt.r = *rep;
 
 	struct iovec iov = { .iov_base = &pkt, .iov_len = sizeof(pkt) };
 	union {
@@ -683,196 +615,140 @@ static int send_reply_with_fds(client_t *c, uint32_t seq, const echo_mic_reply_t
 	int fds[2] = { fd0, fd1 };
 	memcpy(CMSG_DATA(cm), fds, sizeof(fds));
 
-	ssize_t w = sendmsg(c->fd, &msg,
-#ifdef MSG_NOSIGNAL
-			    MSG_NOSIGNAL | MSG_DONTWAIT
-#else
-			    MSG_DONTWAIT
-#endif
-	);
+	ssize_t w = sendmsg(c->fd, &msg, SEND_FLAGS);
 	return (w == (ssize_t)sizeof(pkt)) ? 0 : -1;
 }
 
-static int client_authorized_mut(const daemon_t *d, const client_t *c)
+/* (Re)create the client's ring wakeup; returns the read end to pass over SCM_RIGHTS. */
+static int client_make_notify(client_t *c)
 {
-	if (d->allow_unpriv_ctl)
-		return 1;
-	return (c->peer_uid == 0) ? 1 : 0;
+	if (c->notify_wr_fd >= 0) {
+		close(c->notify_wr_fd);
+		c->notify_wr_fd = -1;
+	}
+#ifdef __linux__
+	int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	c->notify_wr_fd = efd;
+	return efd;
+#else
+	int pfd[2];
+	if (pipe(pfd) < 0)
+		return -1;
+	set_nonblock_cloexec(pfd[0]);
+	set_nonblock_cloexec(pfd[1]);
+	c->notify_wr_fd = pfd[1];
+	return pfd[0];
+#endif
 }
 
 static int handle_client_msg(daemon_t *d, client_t *c)
 {
+	const uint32_t seq = c->rx_hdr.seq;
+	const uint32_t len = c->rx_hdr.payload_len;
+	const uint8_t *body = c->rx_body;
+
 	echo_mic_reply_t rep;
 	memset(&rep, 0, sizeof(rep));
 	rep.status = ECHO_MIC_OK;
 	rep.daemon_gen = d->daemon_gen;
-
 	pthread_mutex_lock(&d->model_mu);
 	rep.model_gen = d->active_model_gen;
 	pthread_mutex_unlock(&d->model_mu);
 
 	switch (c->rx_hdr.type) {
 	case ECHO_MIC_MSG_SUB_RING: {
-		if (c->rx_hdr.payload_len != sizeof(echo_mic_sub_ring_req_t)) {
-			rep.status = ECHO_MIC_ERR_INVAL;
-			return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
-		}
 		echo_mic_sub_ring_req_t req;
-		memcpy(&req, c->rx_body, sizeof(req));
-		int ring_fd = -1;
-		if (req.ring_kind == ECHO_MIC_RING_RAW)
-			ring_fd = d->raw_ro_fd;
-		else if (req.ring_kind == ECHO_MIC_RING_CLEAN)
-			ring_fd = d->clean_ro_fd;
-		else {
+		if (len != sizeof(req)) {
 			rep.status = ECHO_MIC_ERR_INVAL;
-			return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+			break;
 		}
-
-		if (c->notify_wr_fd >= 0) {
-			close(c->notify_wr_fd);
-			c->notify_wr_fd = -1;
+		memcpy(&req, body, sizeof(req));
+		int ring_fd = (req.ring_kind == ECHO_MIC_RING_RAW)   ? d->raw_ro_fd :
+			      (req.ring_kind == ECHO_MIC_RING_CLEAN) ? d->clean_ro_fd : -1;
+		if (ring_fd < 0) {
+			rep.status = ECHO_MIC_ERR_INVAL;
+			break;
 		}
-		int client_notify_fd = -1;
-#ifdef __linux__
-		int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-		if (efd < 0) {
+		int notify_rd = client_make_notify(c);
+		if (notify_rd < 0) {
 			rep.status = ECHO_MIC_ERR_IO;
-			return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+			break;
 		}
-		c->notify_wr_fd = efd;
-		client_notify_fd = efd;
-#else
-		int pfd[2];
-		if (pipe(pfd) < 0) {
-			rep.status = ECHO_MIC_ERR_IO;
-			return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
-		}
-		set_nonblock_cloexec(pfd[0]);
-		set_nonblock_cloexec(pfd[1]);
-		c->notify_wr_fd = pfd[1];
-		client_notify_fd = pfd[0];
-#endif
 		c->sub_ring = (int)req.ring_kind;
-		int rc = send_reply_with_fds(c, c->rx_hdr.seq, &rep, client_notify_fd, ring_fd);
+		int rc = send_reply_with_fds(c, seq, &rep, notify_rd, ring_fd);
 #ifndef __linux__
-		close(client_notify_fd);
+		close(notify_rd);
 #endif
 		return rc;
 	}
 
-	case ECHO_MIC_MSG_SUB_EVENTS:
-		c->sub_events = 1;
-		return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
-
 	case ECHO_MIC_MSG_SET_CTL: {
-		if (c->rx_hdr.payload_len != sizeof(echo_mic_set_ctl_req_t)) {
-			rep.status = ECHO_MIC_ERR_INVAL;
-			return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
-		}
 		echo_mic_set_ctl_req_t req;
-		memcpy(&req, c->rx_body, sizeof(req));
-		int was_hw_cut = effective_hw_mute(d);
-
-		if (req.mask & ECHO_MIC_SET_SOFT_MUTE)
-			__atomic_store_n(&d->soft_muted, (req.values & ECHO_MIC_SET_SOFT_MUTE) ? 1 : 0, __ATOMIC_RELEASE);
-		if (req.mask & ECHO_MIC_SET_HUSH)
-			__atomic_store_n(&d->hushed, (req.values & ECHO_MIC_SET_HUSH) ? 1 : 0, __ATOMIC_RELEASE);
-		if (req.mask & ECHO_MIC_SET_ENABLE_WAKE)
-			__atomic_store_n(&d->enable_wake, (req.values & ECHO_MIC_SET_ENABLE_WAKE) ? 1 : 0, __ATOMIC_RELEASE);
-		if (req.mask & ECHO_MIC_SET_AEC_ADAPT)
-			__atomic_store_n(&d->aec_adapt, (req.values & ECHO_MIC_SET_AEC_ADAPT) ? 1 : 0, __ATOMIC_RELEASE);
-		if (req.mask & ECHO_MIC_SET_LEVELING)
-			__atomic_store_n(&d->leveling, (req.values & ECHO_MIC_SET_LEVELING) ? 1 : 0, __ATOMIC_RELEASE);
+		if (len != sizeof(req)) {
+			rep.status = ECHO_MIC_ERR_INVAL;
+			break;
+		}
+		memcpy(&req, body, sizeof(req));
+		/* Privacy bits first so capture observes a mute as early as possible. */
+		set_ctl_bits(d, req.mask & ECHO_MIC_SET_BOOL_MASK, req.values);
 		if (req.mask & ECHO_MIC_SET_GAIN_DB) {
 			int g = echo_mic_clamp_gain_db(req.mic_gain_db);
 			__atomic_store_n(&d->mic_gain_db, g, __ATOMIC_RELEASE);
 			(void)echo_mic_hw_set_gain(d->hw, g);
 		}
-		if (req.mask & ECHO_MIC_SET_THRESHOLD) {
-			float th = echo_mic_clamp_threshold(req.threshold);
-			uint32_t bits;
-			memcpy(&bits, &th, sizeof(bits));
-			__atomic_store_n(&d->wake_threshold_bits, bits, __ATOMIC_RELEASE);
-		}
-
-		int now_hw_cut = effective_hw_mute(d);
-		if (now_hw_cut != was_hw_cut) {
-			echo_mic_hw_set_codec_cut(d->hw, now_hw_cut);
-			if (now_hw_cut)
-				request_scrub(d);
-		}
-		return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+		if (req.mask & ECHO_MIC_SET_THRESHOLD)
+			store_threshold(d, echo_mic_clamp_threshold(req.threshold));
+		break;
 	}
 
 	case ECHO_MIC_MSG_FORCE_LOCK:
 		__atomic_store_n(&d->force_lock_pending, 1, __ATOMIC_RELEASE);
-		return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+		break;
 
 	case ECHO_MIC_MSG_LOAD_MODEL: {
-		if (c->rx_hdr.payload_len < sizeof(echo_mic_load_model_hdr_t)) {
-			rep.status = ECHO_MIC_ERR_INVAL;
-			return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
-		}
 		echo_mic_load_model_hdr_t mhdr;
-		memcpy(&mhdr, c->rx_body, sizeof(mhdr));
+		if (len < sizeof(mhdr)) {
+			rep.status = ECHO_MIC_ERR_INVAL;
+			break;
+		}
+		memcpy(&mhdr, body, sizeof(mhdr));
 		if (mhdr.model_bytes == 0 || mhdr.model_bytes > ECHO_MIC_MAX_MODEL_SIZE ||
-		    c->rx_hdr.payload_len != sizeof(mhdr) + mhdr.model_bytes) {
+		    len != sizeof(mhdr) + mhdr.model_bytes) {
 			rep.status = ECHO_MIC_ERR_TOOBIG;
-			return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+			break;
 		}
 		if (mhdr.sliding_window > 32u) {
 			rep.status = ECHO_MIC_ERR_INVAL;
-			return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+			break;
 		}
-
 		uint8_t *mbuf = malloc(mhdr.model_bytes);
 		if (!mbuf) {
 			rep.status = ECHO_MIC_ERR_IO;
-			return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+			break;
 		}
-		memcpy(mbuf, c->rx_body + sizeof(mhdr), mhdr.model_bytes);
-
-		pthread_mutex_lock(&d->model_mu);
-		free(d->pending_model_buf);
-		d->next_model_gen++;
-		d->pending_model_buf = mbuf;
-		d->pending_model_len = mhdr.model_bytes;
-		d->pending_model_gen = d->next_model_gen;
-		d->pending_model_sw  = mhdr.sliding_window;
-		d->pending_model_dirty = 1;
-		d->active_model_gen = d->next_model_gen;
-		rep.model_gen = d->active_model_gen;
-		pthread_mutex_unlock(&d->model_mu);
-
+		memcpy(mbuf, body + sizeof(mhdr), mhdr.model_bytes);
+		rep.model_gen = queue_model(d, mbuf, mhdr.model_bytes, mhdr.sliding_window);
 		__atomic_store_n(&d->sliding_window, mhdr.sliding_window, __ATOMIC_RELEASE);
 		float load_th = echo_mic_clamp_threshold(mhdr.threshold);
-		if (load_th > 0.0f) {
-			uint32_t bits;
-			memcpy(&bits, &load_th, sizeof(bits));
-			__atomic_store_n(&d->wake_threshold_bits, bits, __ATOMIC_RELEASE);
-		}
+		if (load_th > 0.0f)
+			store_threshold(d, load_th);
 		/* Do not implicitly override enable_wake; callers control wake enable via SET_CTL. */
-		return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+		break;
 	}
 
 	case ECHO_MIC_MSG_UNLOAD_MODEL:
-		pthread_mutex_lock(&d->model_mu);
-		free(d->pending_model_buf);
-		d->pending_model_buf = NULL;
-		d->pending_model_len = 0;
-		d->pending_model_gen = 0;
-		d->pending_model_sw  = 0;
-		d->pending_model_dirty = 1;
-		d->active_model_gen = 0;
-		pthread_mutex_unlock(&d->model_mu);
-		rep.model_gen = 0;
-		return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+		rep.model_gen = queue_model(d, NULL, 0, 0);
+		break;
+
+	case ECHO_MIC_MSG_SUB_EVENTS:
+		rep.status = ECHO_MIC_ERR_UNSUP;
+		break;
 
 	default:
 		rep.status = ECHO_MIC_ERR_INVAL;
-		return client_queue_msg(c, ECHO_MIC_MSG_REPLY, c->rx_hdr.seq, &rep, sizeof(rep));
+		break;
 	}
+	return client_queue_msg(c, ECHO_MIC_MSG_REPLY, seq, &rep, sizeof(rep));
 }
 
 static int client_on_readable(daemon_t *d, client_t *c)
@@ -895,8 +771,6 @@ static int client_on_readable(daemon_t *d, client_t *c)
 				return 0;
 
 			if (c->rx_hdr.magic != ECHO_MIC_MSG_MAGIC)
-				return -1;
-			if (!client_authorized_mut(d, c))
 				return -1;
 			uint32_t max_len = (c->rx_hdr.type == ECHO_MIC_MSG_LOAD_MODEL)
 						   ? (sizeof(echo_mic_load_model_hdr_t) + ECHO_MIC_MAX_MODEL_SIZE)
@@ -958,6 +832,30 @@ static void signal_ring_subscribers(client_t clients[MAX_CLIENTS], int kind)
 	}
 }
 
+/* Unauthorized peers are refused at accept() so they never occupy a client slot. */
+static void accept_clients(daemon_t *d, client_t clients[MAX_CLIENTS])
+{
+	for (;;) {
+		int cfd = accept(d->listen_fd, NULL, NULL);
+		if (cfd < 0)
+			return;
+		set_nonblock_cloexec(cfd);
+		uid_t uid = (uid_t)-1;
+		int slot = -1;
+		if (d->allow_unpriv_ctl || (get_peer_uid(cfd, &uid) == 0 && uid == 0)) {
+			for (int i = 0; i < MAX_CLIENTS && slot < 0; i++) {
+				if (clients[i].fd < 0)
+					slot = i;
+			}
+		}
+		if (slot < 0) {
+			close(cfd);
+			continue;
+		}
+		clients[slot].fd = cfd;
+	}
+}
+
 static void run_ctl_loop(daemon_t *d)
 {
 	client_t clients[MAX_CLIENTS];
@@ -1006,9 +904,11 @@ static void run_ctl_loop(daemon_t *d)
 				continue;
 			break;
 		}
+		if (pr == 0)
+			continue;
 
-		/* 1. Internal notifications from Thread 0 / Thread 2 */
-		if (pr > 0 && (pfds[idx_notify].revents & POLLIN)) {
+		/* 1. Block notifications from Thread 0 / Thread 2 */
+		if (pfds[idx_notify].revents & POLLIN) {
 			uint8_t buf[64];
 			int sig_raw = 0, sig_clean = 0;
 			ssize_t n;
@@ -1024,31 +924,6 @@ static void run_ctl_loop(daemon_t *d)
 				signal_ring_subscribers(clients, ECHO_MIC_RING_CLEAN);
 		}
 
-		/* Always drain event queue even if a prior 'E' byte hit EAGAIN on a full pipe. */
-		for (;;) {
-			queued_evt_t ev;
-			pthread_mutex_lock(&d->evt_mu);
-			if (d->evt_tail == d->evt_head) {
-				pthread_mutex_unlock(&d->evt_mu);
-				break;
-			}
-			ev = d->evt_q[d->evt_tail];
-			d->evt_tail = (d->evt_tail + 1u) % EVT_QUEUE_CAP;
-			pthread_mutex_unlock(&d->evt_mu);
-
-			for (int i = 0; i < MAX_CLIENTS; i++) {
-				if (clients[i].fd < 0 || !clients[i].sub_events)
-					continue;
-				if (client_queue_msg(&clients[i], ev.type, 0, ev.payload, 32) < 0 ||
-				    client_flush_tx(&clients[i]) < 0) {
-					client_close(&clients[i]);
-				}
-			}
-		}
-
-		if (pr == 0)
-			continue;
-
 		/* 2. Hardware SW_MUTE_DEVICE evdev updates */
 		if (idx_evdev >= 0 && pfds[idx_evdev].revents != 0) {
 			if (pfds[idx_evdev].revents & (POLLHUP | POLLNVAL)) {
@@ -1056,43 +931,14 @@ static void run_ctl_loop(daemon_t *d)
 				evdev_fd = -1;
 			} else if (pfds[idx_evdev].revents & (POLLIN | POLLERR)) {
 				int muted = 0;
-				if (echo_mic_hw_read_mute(d->hw, &muted) == 0) {
-					int was_hw_cut = effective_hw_mute(d);
-					__atomic_store_n(&d->hw_muted, muted ? 1 : 0, __ATOMIC_RELEASE);
-					int now_hw_cut = effective_hw_mute(d);
-					if (now_hw_cut != was_hw_cut) {
-						echo_mic_hw_set_codec_cut(d->hw, now_hw_cut);
-						if (now_hw_cut)
-							request_scrub(d);
-					}
-				}
+				if (echo_mic_hw_read_mute(d->hw, &muted) == 0)
+					set_ctl_bits(d, CTL_HW_MUTED, muted ? CTL_HW_MUTED : 0u);
 			}
 		}
 
 		/* 3. Accept new clients */
-		if (pfds[idx_listen].revents & POLLIN) {
-			for (;;) {
-				int cfd = accept(d->listen_fd, NULL, NULL);
-				if (cfd < 0)
-					break;
-				set_nonblock_cloexec(cfd);
-				int slot = -1;
-				for (int i = 0; i < MAX_CLIENTS; i++) {
-					if (clients[i].fd < 0) {
-						slot = i;
-						break;
-					}
-				}
-				if (slot < 0) {
-					close(cfd);
-					continue;
-				}
-				uid_t uid = (uid_t)-1;
-				(void)get_peer_uid(cfd, &uid);
-				clients[slot].fd = cfd;
-				clients[slot].peer_uid = uid;
-			}
-		}
+		if (pfds[idx_listen].revents & POLLIN)
+			accept_clients(d, clients);
 
 		/* 4. Existing client I/O */
 		for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -1100,22 +946,10 @@ static void run_ctl_loop(daemon_t *d)
 			if (pi < 0 || clients[i].fd < 0)
 				continue;
 			short rev = pfds[pi].revents;
-			if (rev & (POLLHUP | POLLERR | POLLNVAL)) {
+			if ((rev & (POLLHUP | POLLERR | POLLNVAL)) ||
+			    ((rev & POLLIN) && client_on_readable(d, &clients[i]) < 0) ||
+			    ((rev & POLLOUT) && client_flush_tx(&clients[i]) < 0))
 				client_close(&clients[i]);
-				continue;
-			}
-			if (rev & POLLIN) {
-				if (client_on_readable(d, &clients[i]) < 0) {
-					client_close(&clients[i]);
-					continue;
-				}
-			}
-			if (rev & POLLOUT) {
-				if (client_flush_tx(&clients[i]) < 0) {
-					client_close(&clients[i]);
-					continue;
-				}
-			}
 		}
 	}
 
@@ -1138,7 +972,7 @@ static void usage(void)
 		"  --mock-rate <Hz>             host mock mode (96000, 48000, or 16000)\n"
 		"  --mock-file <raw_5ch_s32>    raw 5-ch S32_LE file for mock mode\n"
 		"  --mock-fast                  accelerated pacing for tests\n"
-		"  --allow-unprivileged-ctl     allow non-root ctl mutations (testing only)\n",
+		"  --allow-unprivileged-ctl     allow non-root ctl clients (testing only)\n",
 		ECHO_MIC_RUN_DIR_DEFAULT);
 }
 
@@ -1169,15 +1003,7 @@ static int preload_model_file(daemon_t *d, const char *path)
 		got += (size_t)r;
 	}
 	close(fd);
-	free(d->pending_model_buf);
-	d->pending_model_buf = mbuf;
-	d->pending_model_len = (uint32_t)need;
-	d->pending_model_gen = 1u;
-	d->pending_model_sw  = 0u;
-	d->pending_model_dirty = 1;
-	d->active_model_gen = 1u;
-	d->next_model_gen = 1u;
-	__atomic_store_n(&d->enable_wake, 1, __ATOMIC_RELEASE);
+	(void)queue_model(d, mbuf, (uint32_t)need, 0u);
 	return 0;
 }
 
@@ -1196,7 +1022,6 @@ int main(int argc, char **argv)
 	d->notify_ctl[0] = d->notify_ctl[1] = -1;
 	d->listen_fd = -1;
 	pthread_mutex_init(&d->model_mu, NULL);
-	pthread_mutex_init(&d->evt_mu, NULL);
 
 	echo_mic_hw_cfg_t hw_cfg;
 	memset(&hw_cfg, 0, sizeof(hw_cfg));
@@ -1286,7 +1111,7 @@ int main(int argc, char **argv)
 		perror("mmap state");
 		return 1;
 	}
-	d->state_shm = (echo_mic_state_t *)sp;
+	d->state_shm = (echo_mic_state_words_t *)sp;
 
 	echo_mic_state_t prev_st;
 	if (echo_mic_state_snapshot(d->state_shm, &prev_st) && prev_st.daemon_gen > 0)
@@ -1295,18 +1120,15 @@ int main(int argc, char **argv)
 		d->daemon_gen = 1u;
 
 	/* Initialize default controls before opening hardware. */
-	__atomic_store_n(&d->soft_muted, start_muted ? 1 : 0, __ATOMIC_RELEASE);
-	__atomic_store_n(&d->hushed, 0, __ATOMIC_RELEASE);
-	__atomic_store_n(&d->aec_adapt, 1, __ATOMIC_RELEASE);
-	__atomic_store_n(&d->leveling, 1, __ATOMIC_RELEASE);
+	uint32_t ctl = ECHO_MIC_SET_AEC_ADAPT | ECHO_MIC_SET_LEVELING;
+	if (start_muted)
+		ctl |= ECHO_MIC_SET_SOFT_MUTE;
 	__atomic_store_n(&d->mic_gain_db, hw_cfg.init_gain_db, __ATOMIC_RELEASE);
-	{
-		uint32_t bits;
-		memcpy(&bits, &init_threshold, sizeof(bits));
-		__atomic_store_n(&d->wake_threshold_bits, bits, __ATOMIC_RELEASE);
-	}
+	store_threshold(d, init_threshold);
 	if (init_model_path) {
-		if (preload_model_file(d, init_model_path) < 0)
+		if (preload_model_file(d, init_model_path) == 0)
+			ctl |= ECHO_MIC_SET_ENABLE_WAKE;
+		else
 			fprintf(stderr, "echo-micd: failed to preload model %s\n", init_model_path);
 	}
 
@@ -1317,11 +1139,11 @@ int main(int argc, char **argv)
 		fprintf(stderr, "echo-micd: hw open failed: %s\n", err);
 		return 1;
 	}
-	{
-		int init_hw_mute = 0;
-		(void)echo_mic_hw_read_mute(d->hw, &init_hw_mute);
-		__atomic_store_n(&d->hw_muted, init_hw_mute, __ATOMIC_RELEASE);
-	}
+	int init_hw_mute = 0;
+	(void)echo_mic_hw_read_mute(d->hw, &init_hw_mute);
+	if (init_hw_mute)
+		ctl |= CTL_HW_MUTED;
+	__atomic_store_n(&d->ctl_bits, ctl, __ATOMIC_RELEASE);
 
 	echo_mic_decim_init(&d->decim, echo_mic_hw_rate(d->hw));
 	if (echo_mic_fl_init(echo_mic_hw_board(d->hw)) < 0) {
@@ -1391,8 +1213,14 @@ int main(int argc, char **argv)
 	}
 	(void)chmod(path, d->allow_unpriv_ctl ? 0666 : 0600);
 
-	/* Publish initial RUNNING state snapshot before launching worker threads. */
-	state_publish(d, 0, 0.0f, 0.0f, 0.0f, 0, 0, 0.0f, 0.0f, 0, d->active_model_gen, 0);
+	/* Publish the initial RUNNING snapshot before launching worker threads. */
+	state_init(d);
+	{
+		echo_mic_state_words_t init_st;
+		memset(&init_st, 0, sizeof(init_st));
+		init_st.s.model_gen = d->active_model_gen;
+		state_publish(d, &init_st, ctl);
+	}
 
 	/* musl's default pthread stack (128 KiB) is too small for FlushLock DSP frames under GCC -O3. */
 	pthread_attr_t th_attr;
@@ -1408,7 +1236,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* Main thread acts as Thread 1 (Control, Privacy & Events). */
+	/* Main thread acts as Thread 1 (Control & Privacy). */
 	run_ctl_loop(d);
 
 	d->stop = 1;
@@ -1418,14 +1246,11 @@ int main(int argc, char **argv)
 	pthread_join(th_proc, NULL);
 
 	/* Mark state stopped cleanly before exit. */
-	if (d->state_shm) {
-		uint32_t seq = __atomic_load_n(&d->state_shm->seq, __ATOMIC_RELAXED);
-		if (seq & 1u) seq++;
-		__atomic_store_n(&d->state_shm->seq, seq + 1u, __ATOMIC_RELAXED);
-		__atomic_thread_fence(__ATOMIC_RELEASE);
-		uint32_t fl = __atomic_load_n(&d->state_shm->flags, __ATOMIC_RELAXED);
-		__atomic_store_n(&d->state_shm->flags, fl & ~ECHO_MIC_ST_RUNNING, __ATOMIC_RELAXED);
-		__atomic_store_n(&d->state_shm->seq, seq + 2u, __ATOMIC_RELEASE);
+	{
+		uint32_t seq = echo_mic_seqlock_begin(d->state_shm);
+		uint32_t *fl = &d->state_shm->w[ECHO_MIC_STATE_WORD(flags)];
+		__atomic_store_n(fl, __atomic_load_n(fl, __ATOMIC_RELAXED) & ~ECHO_MIC_ST_RUNNING, __ATOMIC_RELAXED);
+		echo_mic_seqlock_end(d->state_shm, seq);
 		munmap(d->state_shm, sizeof(echo_mic_state_t));
 	}
 
@@ -1444,7 +1269,6 @@ int main(int argc, char **argv)
 	if (d->state_fd >= 0) close(d->state_fd);
 	if (d->lock_fd >= 0) close(d->lock_fd);
 	pthread_mutex_destroy(&d->model_mu);
-	pthread_mutex_destroy(&d->evt_mu);
 	free(d);
 	return 0;
 }

@@ -17,12 +17,17 @@
 #define ECHO_MIC_DECIM_MAX_TAPS  (ECHO_MIC_DECIM_MAX_RATIO * ECHO_MIC_DECIM_PHASE_LEN) /* 240 */
 #define ECHO_MIC_DECIM_CH        4u /* 3 canonical mics + 1 mono AEC reference */
 
+/*
+ * hist is a double-length circular buffer: every sample is stored at j and j + taps, so
+ * the FIR window hist[c][pos .. pos + taps - 1] is always contiguous (no per-block memmove).
+ */
 typedef struct {
 	uint32_t raw_rate;
 	uint32_t ratio;
 	uint32_t taps;
+	uint32_t pos;
 	float    coeff[ECHO_MIC_DECIM_MAX_TAPS];
-	float    hist[ECHO_MIC_DECIM_CH][ECHO_MIC_DECIM_MAX_TAPS];
+	float    hist[ECHO_MIC_DECIM_CH][2u * ECHO_MIC_DECIM_MAX_TAPS];
 } echo_mic_decim_t;
 
 void echo_mic_decim_init(echo_mic_decim_t *dec, uint32_t raw_rate);

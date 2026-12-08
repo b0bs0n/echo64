@@ -8,7 +8,7 @@
  *   - /run/echo-mic/state      128-byte read-only (0644) seqlock telemetry & config snapshot
  *   - /run/echo-mic/raw.ring   versioned SPMC block ring (native 96/48 kHz 5-ch S32_LE)
  *   - /run/echo-mic/clean.ring versioned SPMC block ring (16 kHz mono S16_LE + WAKE/DOA)
- *   - /run/echo-mic/ctl.sock   AF_UNIX SOCK_STREAM for subscriptions, events, and mutations
+ *   - /run/echo-mic/ctl.sock   AF_UNIX SOCK_STREAM for ring subscriptions and mutations
  *
  * Little-endian wire convention throughout (AArch64 / x86_64).
  */
@@ -52,6 +52,7 @@
 #define ECHO_MIC_CLEAN_CHANNELS 1u
 #define ECHO_MIC_CLEAN_RATE     16000u
 #define ECHO_MIC_CLEAN_BLOCK    320u  /* 20 ms @ 16 kHz */
+#define ECHO_MIC_RAW_MAX_BLOCK  1920u /* raw frames per 20 ms block @ 96 kHz (largest rate) */
 #define ECHO_MIC_RAW_SLOTS      32u   /* 640 ms @ 20 ms/slot (power of 2) */
 #define ECHO_MIC_CLEAN_SLOTS    128u  /* 2.56 s @ 20 ms/slot (power of 2) */
 #define ECHO_MIC_MAX_MODEL_SIZE (512u * 1024u)
@@ -119,15 +120,46 @@ typedef struct {
 	uint32_t reserved[5];     /* offset 108..127: zeroed */
 } echo_mic_state_t;
 
+/* Frozen wire layout shared with the Go reader: pin every field offset at compile time. */
+#define ECHO_MIC_PIN(T, f, off) _Static_assert(offsetof(T, f) == (off), #T "." #f " offset")
+
 _Static_assert(sizeof(echo_mic_state_t) == 128, "echo_mic_state_t must be 128 bytes");
-_Static_assert(offsetof(echo_mic_state_t, seq) == 8, "seq offset");
-_Static_assert(offsetof(echo_mic_state_t, daemon_gen) == 16, "daemon_gen offset");
-_Static_assert(offsetof(echo_mic_state_t, heartbeat_ns) == 24, "heartbeat_ns offset");
-_Static_assert(offsetof(echo_mic_state_t, mic_gain_db) == 32, "mic_gain_db offset");
-_Static_assert(offsetof(echo_mic_state_t, doa_deg) == 48, "doa_deg offset");
-_Static_assert(offsetof(echo_mic_state_t, last_wake_frame) == 64, "last_wake_frame offset");
-_Static_assert(offsetof(echo_mic_state_t, xruns) == 84, "xruns offset");
-_Static_assert(offsetof(echo_mic_state_t, reserved) == 108, "reserved offset");
+ECHO_MIC_PIN(echo_mic_state_t, magic, 0);
+ECHO_MIC_PIN(echo_mic_state_t, version, 4);
+ECHO_MIC_PIN(echo_mic_state_t, seq, 8);
+ECHO_MIC_PIN(echo_mic_state_t, flags, 12);
+ECHO_MIC_PIN(echo_mic_state_t, daemon_gen, 16);
+ECHO_MIC_PIN(echo_mic_state_t, heartbeat_ns, 24);
+ECHO_MIC_PIN(echo_mic_state_t, mic_gain_db, 32);
+ECHO_MIC_PIN(echo_mic_state_t, wake_threshold, 36);
+ECHO_MIC_PIN(echo_mic_state_t, model_gen, 40);
+ECHO_MIC_PIN(echo_mic_state_t, model_err_gen, 44);
+ECHO_MIC_PIN(echo_mic_state_t, doa_deg, 48);
+ECHO_MIC_PIN(echo_mic_state_t, gain_db, 52);
+ECHO_MIC_PIN(echo_mic_state_t, peak_score, 56);
+ECHO_MIC_PIN(echo_mic_state_t, wake_seq, 60);
+ECHO_MIC_PIN(echo_mic_state_t, last_wake_frame, 64);
+ECHO_MIC_PIN(echo_mic_state_t, last_wake_score, 72);
+ECHO_MIC_PIN(echo_mic_state_t, last_wake_doa, 76);
+ECHO_MIC_PIN(echo_mic_state_t, last_wake_flags, 80);
+ECHO_MIC_PIN(echo_mic_state_t, xruns, 84);
+ECHO_MIC_PIN(echo_mic_state_t, board_id, 88);
+ECHO_MIC_PIN(echo_mic_state_t, raw_rate, 92);
+ECHO_MIC_PIN(echo_mic_state_t, raw_channels, 96);
+ECHO_MIC_PIN(echo_mic_state_t, clean_rate, 100);
+ECHO_MIC_PIN(echo_mic_state_t, sliding_window, 104);
+ECHO_MIC_PIN(echo_mic_state_t, reserved, 108);
+
+/* Word view of the state page: the seqlock copies it one relaxed 32-bit atomic at a time. */
+typedef union {
+	echo_mic_state_t s;
+	uint32_t         w[sizeof(echo_mic_state_t) / 4u];
+} echo_mic_state_words_t;
+
+_Static_assert(sizeof(echo_mic_state_t) % 4u == 0, "state must be whole 32-bit words");
+_Static_assert(sizeof(echo_mic_state_words_t) == sizeof(echo_mic_state_t), "state union size");
+
+#define ECHO_MIC_STATE_WORD(f) (offsetof(echo_mic_state_t, f) / 4u)
 
 /*
  * 128-byte ring buffer header (two 64-byte cache lines).
@@ -153,8 +185,20 @@ typedef struct {
 } echo_mic_ring_hdr_t;
 
 _Static_assert(sizeof(echo_mic_ring_hdr_t) == 128, "echo_mic_ring_hdr_t must be 128 bytes");
-_Static_assert(offsetof(echo_mic_ring_hdr_t, daemon_gen) == 40, "daemon_gen offset");
-_Static_assert(offsetof(echo_mic_ring_hdr_t, latest_block) == 64, "latest_block offset");
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, magic, 0);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, version, 4);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, kind, 8);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, format, 12);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, rate, 16);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, channels, 20);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, frame_bytes, 24);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, block_frames, 28);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, slot_count, 32);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, slot_stride, 36);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, daemon_gen, 40);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, reserved0, 48);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, latest_block, 64);
+ECHO_MIC_PIN(echo_mic_ring_hdr_t, reserved1, 72);
 
 /*
  * 64-byte versioned block slot header (followed immediately by block_frames * frame_bytes PCM).
@@ -187,31 +231,40 @@ typedef struct {
 } echo_mic_slot_hdr_t;
 
 _Static_assert(sizeof(echo_mic_slot_hdr_t) == 64, "echo_mic_slot_hdr_t must be 64 bytes");
-_Static_assert(offsetof(echo_mic_slot_hdr_t, seq_begin) == 0, "seq_begin offset");
-_Static_assert(offsetof(echo_mic_slot_hdr_t, seq_end) == 8, "seq_end offset");
-_Static_assert(offsetof(echo_mic_slot_hdr_t, block_id) == 16, "block_id offset");
-_Static_assert(offsetof(echo_mic_slot_hdr_t, frame_start) == 24, "frame_start offset");
-_Static_assert(offsetof(echo_mic_slot_hdr_t, flags) == 36, "flags offset");
-_Static_assert(offsetof(echo_mic_slot_hdr_t, score) == 48, "score offset");
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, seq_begin, 0);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, seq_end, 8);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, block_id, 16);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, frame_start, 24);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, frames, 32);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, flags, 36);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, wake_seq, 40);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, model_gen, 44);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, score, 48);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, doa_deg, 52);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, gain_db, 56);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, reserved, 60);
 
-/* Control & event socket framing (AF_UNIX SOCK_STREAM) */
+/*
+ * Control socket framing (AF_UNIX SOCK_STREAM, request/reply). Peers must be root unless
+ * the daemon runs with --allow-unprivileged-ctl. Wake, heading, and state changes are read
+ * from clean.ring slots and the state page, not pushed over the socket.
+ */
 enum {
 	ECHO_MIC_MSG_REPLY       = 1,
 	ECHO_MIC_MSG_SUB_RING    = 2,  /* payload: echo_mic_sub_ring_req_t; reply sends 2 fds (notify_fd, ring_fd) */
-	ECHO_MIC_MSG_SUB_EVENTS  = 3,  /* payload: empty; daemon pushes EVT_* frames */
-	ECHO_MIC_MSG_SET_CTL     = 4,  /* payload: echo_mic_set_ctl_req_t (root only) */
-	ECHO_MIC_MSG_FORCE_LOCK  = 5,  /* payload: empty (root only) */
-	ECHO_MIC_MSG_LOAD_MODEL  = 6,  /* payload: echo_mic_load_model_hdr_t + raw .tflite (root only) */
-	ECHO_MIC_MSG_UNLOAD_MODEL= 7,  /* payload: empty (root only) */
-	ECHO_MIC_MSG_EVT_WAKE    = 16, /* payload: echo_mic_evt_wake_t */
-	ECHO_MIC_MSG_EVT_DOA     = 17, /* payload: echo_mic_evt_doa_t */
-	ECHO_MIC_MSG_EVT_STATE   = 18, /* payload: echo_mic_evt_state_t */
+	ECHO_MIC_MSG_SUB_EVENTS  = 3,  /* retired; replies ECHO_MIC_ERR_UNSUP */
+	ECHO_MIC_MSG_SET_CTL     = 4,  /* payload: echo_mic_set_ctl_req_t */
+	ECHO_MIC_MSG_FORCE_LOCK  = 5,  /* payload: empty */
+	ECHO_MIC_MSG_LOAD_MODEL  = 6,  /* payload: echo_mic_load_model_hdr_t + raw .tflite */
+	ECHO_MIC_MSG_UNLOAD_MODEL= 7,  /* payload: empty */
+	/* 16..18 reserved (retired push events) */
 };
 
 /* Reply status codes */
 enum {
 	ECHO_MIC_OK          = 0,
 	ECHO_MIC_ERR_INVAL   = 1,
+	ECHO_MIC_ERR_UNSUP   = 2,
 	ECHO_MIC_ERR_TOOBIG  = 4,
 	ECHO_MIC_ERR_IO      = 6,
 };
@@ -224,6 +277,8 @@ enum {
 #define ECHO_MIC_SET_LEVELING    (1u << 4)
 #define ECHO_MIC_SET_GAIN_DB     (1u << 6)
 #define ECHO_MIC_SET_THRESHOLD   (1u << 7)
+#define ECHO_MIC_SET_BOOL_MASK   (ECHO_MIC_SET_SOFT_MUTE | ECHO_MIC_SET_HUSH | ECHO_MIC_SET_ENABLE_WAKE | \
+				  ECHO_MIC_SET_AEC_ADAPT | ECHO_MIC_SET_LEVELING)
 
 typedef struct {
 	uint32_t magic;       /* ECHO_MIC_MSG_MAGIC */
@@ -268,55 +323,6 @@ typedef struct {
 
 _Static_assert(sizeof(echo_mic_load_model_hdr_t) == 16, "echo_mic_load_model_hdr_t must be 16 bytes");
 
-typedef struct {
-	uint64_t daemon_gen;
-	uint64_t clean_frame; /* frame_end of reporting 20 ms clean block */
-	uint32_t wake_seq;
-	uint32_t flags;       /* ECHO_MIC_CLN_* */
-	float    score;
-	float    doa_deg;
-} echo_mic_evt_wake_t;
-
-_Static_assert(sizeof(echo_mic_evt_wake_t) == 32, "echo_mic_evt_wake_t must be 32 bytes");
-
-typedef struct {
-	uint64_t daemon_gen;
-	uint32_t flags;       /* ECHO_MIC_CLN_* */
-	float    doa_deg;
-	float    gain_db;
-	float    peak_score;
-	uint32_t reserved;
-} echo_mic_evt_doa_t;
-
-_Static_assert(sizeof(echo_mic_evt_doa_t) == 32, "echo_mic_evt_doa_t must be 32 bytes");
-
-typedef struct {
-	uint64_t daemon_gen;
-	uint32_t state_flags; /* ECHO_MIC_ST_* */
-	uint32_t model_gen;
-	uint32_t model_err_gen;
-	int32_t  mic_gain_db;
-	uint32_t xruns;
-	uint32_t reserved;
-} echo_mic_evt_state_t;
-
-_Static_assert(sizeof(echo_mic_evt_state_t) == 32, "echo_mic_evt_state_t must be 32 bytes");
-
-static inline float echo_mic_load_f32(const float *p)
-{
-	uint32_t bits = __atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED);
-	float v;
-	memcpy(&v, &bits, sizeof(v));
-	return v;
-}
-
-static inline void echo_mic_store_f32(float *p, float v)
-{
-	uint32_t bits;
-	memcpy(&bits, &v, sizeof(bits));
-	__atomic_store_n((uint32_t *)p, bits, __ATOMIC_RELAXED);
-}
-
 #define ECHO_MIC_GAIN_DB_MIN   0
 #define ECHO_MIC_GAIN_DB_MAX   59
 #define ECHO_MIC_THRESHOLD_MIN 0.01f
@@ -355,50 +361,46 @@ static inline size_t echo_mic_ring_bytes(uint32_t block_frames, uint32_t frame_b
 	return sizeof(echo_mic_ring_hdr_t) + (size_t)stride * (size_t)slot_count;
 }
 
+/*
+ * Seqlock writer bracket (single writer). seq is odd while words are being stored;
+ * a stale odd value from a crashed writer is skipped.
+ */
+static inline uint32_t echo_mic_seqlock_begin(echo_mic_state_words_t *shm)
+{
+	uint32_t *seq = &shm->w[ECHO_MIC_STATE_WORD(seq)];
+	uint32_t s = __atomic_load_n(seq, __ATOMIC_RELAXED);
+	if (s & 1u)
+		s++;
+	__atomic_store_n(seq, s + 1u, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	return s;
+}
+
+static inline void echo_mic_seqlock_end(echo_mic_state_words_t *shm, uint32_t s)
+{
+	__atomic_store_n(&shm->w[ECHO_MIC_STATE_WORD(seq)], s + 2u, __ATOMIC_RELEASE);
+}
+
 /* Lock-free bounded seqlock snapshot of /run/echo-mic/state. Returns 1 on valid snapshot, 0 otherwise. */
-static inline int echo_mic_state_snapshot(const echo_mic_state_t *shm, echo_mic_state_t *out)
+static inline int echo_mic_state_snapshot(const echo_mic_state_words_t *shm, echo_mic_state_t *out)
 {
 	if (!shm || !out)
 		return 0;
+	const uint32_t *seq = &shm->w[ECHO_MIC_STATE_WORD(seq)];
 	for (int tries = 0; tries < 8; tries++) {
-		uint32_t s1 = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
+		uint32_t s1 = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
 		if (s1 & 1u)
 			continue;
-		echo_mic_state_t tmp;
-		tmp.magic           = __atomic_load_n(&shm->magic, __ATOMIC_RELAXED);
-		tmp.version         = __atomic_load_n(&shm->version, __ATOMIC_RELAXED);
-		tmp.seq             = s1;
-		tmp.flags           = __atomic_load_n(&shm->flags, __ATOMIC_RELAXED);
-		tmp.daemon_gen      = __atomic_load_n(&shm->daemon_gen, __ATOMIC_RELAXED);
-		tmp.heartbeat_ns    = __atomic_load_n(&shm->heartbeat_ns, __ATOMIC_RELAXED);
-		tmp.mic_gain_db     = __atomic_load_n(&shm->mic_gain_db, __ATOMIC_RELAXED);
-		tmp.wake_threshold  = echo_mic_load_f32(&shm->wake_threshold);
-		tmp.model_gen       = __atomic_load_n(&shm->model_gen, __ATOMIC_RELAXED);
-		tmp.model_err_gen   = __atomic_load_n(&shm->model_err_gen, __ATOMIC_RELAXED);
-		tmp.doa_deg         = echo_mic_load_f32(&shm->doa_deg);
-		tmp.gain_db         = echo_mic_load_f32(&shm->gain_db);
-		tmp.peak_score      = echo_mic_load_f32(&shm->peak_score);
-		tmp.wake_seq        = __atomic_load_n(&shm->wake_seq, __ATOMIC_RELAXED);
-		tmp.last_wake_frame = __atomic_load_n(&shm->last_wake_frame, __ATOMIC_RELAXED);
-		tmp.last_wake_score = echo_mic_load_f32(&shm->last_wake_score);
-		tmp.last_wake_doa   = echo_mic_load_f32(&shm->last_wake_doa);
-		tmp.last_wake_flags = __atomic_load_n(&shm->last_wake_flags, __ATOMIC_RELAXED);
-		tmp.xruns           = __atomic_load_n(&shm->xruns, __ATOMIC_RELAXED);
-		tmp.board_id        = __atomic_load_n(&shm->board_id, __ATOMIC_RELAXED);
-		tmp.raw_rate        = __atomic_load_n(&shm->raw_rate, __ATOMIC_RELAXED);
-		tmp.raw_channels    = __atomic_load_n(&shm->raw_channels, __ATOMIC_RELAXED);
-		tmp.clean_rate      = __atomic_load_n(&shm->clean_rate, __ATOMIC_RELAXED);
-		tmp.sliding_window  = __atomic_load_n(&shm->sliding_window, __ATOMIC_RELAXED);
-		for (size_t i = 0; i < 5; i++)
-			tmp.reserved[i] = __atomic_load_n(&shm->reserved[i], __ATOMIC_RELAXED);
+		echo_mic_state_words_t tmp;
+		for (size_t i = 0; i < sizeof(tmp.w) / sizeof(tmp.w[0]); i++)
+			tmp.w[i] = __atomic_load_n(&shm->w[i], __ATOMIC_RELAXED);
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		uint32_t s2 = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
-		if (s1 == s2) {
-			if (tmp.magic != ECHO_MIC_STATE_MAGIC || tmp.version != ECHO_MIC_ABI_VERSION)
-				return 0;
-			*out = tmp;
-			return 1;
-		}
+		if (__atomic_load_n(seq, __ATOMIC_RELAXED) != s1)
+			continue;
+		if (tmp.s.magic != ECHO_MIC_STATE_MAGIC || tmp.s.version != ECHO_MIC_ABI_VERSION)
+			return 0;
+		*out = tmp.s;
+		return 1;
 	}
 	return 0;
 }

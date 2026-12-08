@@ -20,21 +20,17 @@
 #define _GNU_SOURCE
 
 #include "echo_mic_abi.h"
+#include "echo_mic_client.h"
 #include "echo_mic_ring.h"
 
 #include <alsa/asoundlib.h>
 #include <alsa/pcm_external.h>
 #include <alsa/pcm_ioplug.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 typedef struct {
@@ -49,138 +45,6 @@ typedef struct {
 	uint64_t               consumed_frames;
 	snd_pcm_uframes_t      avail_min;
 } echo_mic_ioplug_t;
-
-static int write_exact_sock(int fd, const void *buf, size_t len)
-{
-	const uint8_t *p = (const uint8_t *)buf;
-	size_t done = 0;
-	while (done < len) {
-		ssize_t w = send(fd, p + done, len - done, MSG_NOSIGNAL);
-		if (w < 0) {
-			if (errno == EINTR)
-				continue;
-			return -errno;
-		}
-		if (w == 0)
-			return -EPIPE;
-		done += (size_t)w;
-	}
-	return 0;
-}
-
-static int subscribe_ring(const char *run_dir, uint32_t ring_kind,
-			  int *ctl_fd_out, int *notify_fd_out, int *ring_fd_out)
-{
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0)
-		return -errno;
-
-	struct sockaddr_un sun;
-	memset(&sun, 0, sizeof(sun));
-	sun.sun_family = AF_UNIX;
-	int n = snprintf(sun.sun_path, sizeof(sun.sun_path), "%s/%s", run_dir, ECHO_MIC_SOCK_NAME);
-	if (n <= 0 || (size_t)n >= sizeof(sun.sun_path)) {
-		close(fd);
-		return -ENAMETOOLONG;
-	}
-	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
-		int e = errno;
-		close(fd);
-		return -e;
-	}
-
-	/* Bounded handshake timeout so snd_pcm_open cannot hang forever if echo-micd wedges. */
-	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-	struct {
-		echo_mic_msg_hdr_t      h;
-		echo_mic_sub_ring_req_t req;
-	} msg_out;
-	memset(&msg_out, 0, sizeof(msg_out));
-	msg_out.h.magic       = ECHO_MIC_MSG_MAGIC;
-	msg_out.h.type        = ECHO_MIC_MSG_SUB_RING;
-	msg_out.h.payload_len = sizeof(msg_out.req);
-	msg_out.h.seq         = 1u;
-	msg_out.req.ring_kind = ring_kind;
-
-	int rc = write_exact_sock(fd, &msg_out, sizeof(msg_out));
-	if (rc < 0) {
-		close(fd);
-		return rc;
-	}
-
-	struct {
-		echo_mic_msg_hdr_t h;
-		echo_mic_reply_t   r;
-	} pkt;
-	memset(&pkt, 0, sizeof(pkt));
-
-	struct iovec iov = { .iov_base = &pkt, .iov_len = sizeof(pkt) };
-	union {
-		char buf[CMSG_SPACE(sizeof(int) * 2)];
-		struct cmsghdr align;
-	} cbuf;
-	memset(&cbuf, 0, sizeof(cbuf));
-
-	struct msghdr mh;
-	memset(&mh, 0, sizeof(mh));
-	mh.msg_iov = &iov;
-	mh.msg_iovlen = 1;
-	mh.msg_control = cbuf.buf;
-	mh.msg_controllen = sizeof(cbuf.buf);
-
-	ssize_t r;
-	do {
-		r = recvmsg(fd, &mh, MSG_CMSG_CLOEXEC);
-	} while (r < 0 && errno == EINTR);
-
-	/* Extract any received FDs FIRST so even malformed/truncated replies never leak FDs. */
-	int fds[2] = { -1, -1 };
-	if (r > 0) {
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wsign-compare"
-#endif
-		for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm != NULL; cm = CMSG_NXTHDR(&mh, cm)) {
-			if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-				size_t nfd = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-				int tmp[8];
-				if (nfd > 8) nfd = 8;
-				memcpy(tmp, CMSG_DATA(cm), nfd * sizeof(int));
-				for (size_t k = 0; k < nfd; k++) {
-					if (k < 2 && fds[k] < 0)
-						fds[k] = tmp[k];
-					else if (tmp[k] >= 0)
-						close(tmp[k]);
-				}
-			}
-		}
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
-	}
-
-	if (r != (ssize_t)sizeof(pkt) || (mh.msg_flags & MSG_CTRUNC) ||
-	    pkt.h.magic != ECHO_MIC_MSG_MAGIC || pkt.h.type != ECHO_MIC_MSG_REPLY ||
-	    pkt.r.status != ECHO_MIC_OK || fds[0] < 0 || fds[1] < 0) {
-		if (fds[0] >= 0) close(fds[0]);
-		if (fds[1] >= 0) close(fds[1]);
-		close(fd);
-		return -EIO;
-	}
-
-	/* Clear timeouts after handshake. */
-	struct timeval tv0 = { .tv_sec = 0, .tv_usec = 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv0, sizeof(tv0));
-
-	*ctl_fd_out = fd;
-	*notify_fd_out = fds[0];
-	*ring_fd_out = fds[1];
-	return 0;
-}
 
 static void drain_notify(int fd)
 {
@@ -205,29 +69,51 @@ static int check_daemon_alive(echo_mic_ioplug_t *p)
 	return 0;
 }
 
-static int ioplug_prepare(snd_pcm_ioplug_t *io)
+/* prepare and start both re-anchor the stream at the newest committed block. */
+static int reset_stream(snd_pcm_ioplug_t *io, int running)
 {
 	echo_mic_ioplug_t *p = io->private_data;
 	int rc = check_daemon_alive(p);
 	if (rc < 0)
 		return rc;
-	p->running = 0;
-	p->consumed_frames = 0;
 	p->start_frame = echo_mic_ring_latest(&p->ring) * (uint64_t)p->ring.block_frames;
+	p->consumed_frames = 0;
+	p->running = running;
 	drain_notify(p->notify_fd);
 	return 0;
 }
 
+static int ioplug_prepare(snd_pcm_ioplug_t *io)
+{
+	return reset_stream(io, 0);
+}
+
 static int ioplug_start(snd_pcm_ioplug_t *io)
 {
+	return reset_stream(io, 1);
+}
+
+/*
+ * Committed-but-unread frames, or -EPIPE (with XRUN state set) once the reader fell behind
+ * either the negotiated ALSA buffer or the ring's physical retention.
+ */
+static int ring_unread(snd_pcm_ioplug_t *io, uint64_t *committed_out, uint64_t *unread_out)
+{
 	echo_mic_ioplug_t *p = io->private_data;
-	int rc = check_daemon_alive(p);
-	if (rc < 0)
-		return rc;
-	p->start_frame = echo_mic_ring_latest(&p->ring) * (uint64_t)p->ring.block_frames;
-	p->consumed_frames = 0;
-	p->running = 1;
-	drain_notify(p->notify_fd);
+	const uint64_t bf = p->ring.block_frames;
+	uint64_t latest_blk = echo_mic_ring_latest(&p->ring);
+	uint64_t committed = latest_blk * bf;
+	/* latest_block is monotonic and transfer only consumes published blocks: read_pos <= committed. */
+	uint64_t read_pos = p->start_frame + p->consumed_frames;
+	uint64_t unread = committed - read_pos;
+	uint64_t read_blk = read_pos / bf;
+	if (unread > (uint64_t)io->buffer_size ||
+	    (latest_blk > read_blk && (latest_blk - read_blk) >= (uint64_t)(p->ring.slot_count - 1u))) {
+		snd_pcm_ioplug_set_state(io, SND_PCM_STATE_XRUN);
+		return -EPIPE;
+	}
+	*committed_out = committed;
+	*unread_out = unread;
 	return 0;
 }
 
@@ -259,20 +145,10 @@ static snd_pcm_sframes_t ioplug_pointer(snd_pcm_ioplug_t *io)
 	if (!p->running)
 		return 0;
 
-	uint64_t latest_blk = echo_mic_ring_latest(&p->ring);
-	uint64_t committed = latest_blk * (uint64_t)p->ring.block_frames;
-	/* latest_block is monotonic and transfer only consumes published blocks: read_pos <= committed. */
-	uint64_t read_pos = p->start_frame + p->consumed_frames;
-	uint64_t unread = committed - read_pos;
-	uint64_t read_blk = read_pos / (uint64_t)p->ring.block_frames;
-
-	/* Detect overrun against BOTH negotiated ALSA buffer_size and physical ring retention. */
-	if (unread > (uint64_t)io->buffer_size ||
-	    (latest_blk > read_blk && (latest_blk - read_blk) >= (uint64_t)(p->ring.slot_count - 1u))) {
-		snd_pcm_ioplug_set_state(io, SND_PCM_STATE_XRUN);
-		return -EPIPE;
-	}
-
+	uint64_t committed = 0, unread = 0;
+	rc = ring_unread(io, &committed, &unread);
+	if (rc < 0)
+		return rc;
 	uint64_t delta = committed - p->start_frame;
 	return (snd_pcm_sframes_t)(delta % (uint64_t)io->buffer_size);
 }
@@ -361,14 +237,8 @@ static int ioplug_poll_revents(snd_pcm_ioplug_t *io, struct pollfd *pfd,
 		return 0;
 
 	/* Level-sensitive readiness: check actual unread frames AFTER draining eventfd. */
-	uint64_t latest_blk = echo_mic_ring_latest(&p->ring);
-	uint64_t committed = latest_blk * (uint64_t)p->ring.block_frames;
-	uint64_t read_pos = p->start_frame + p->consumed_frames;
-	uint64_t unread = committed - read_pos;
-	uint64_t read_blk = read_pos / (uint64_t)p->ring.block_frames;
-	if (unread > (uint64_t)io->buffer_size ||
-	    (latest_blk > read_blk && (latest_blk - read_blk) >= (uint64_t)(p->ring.slot_count - 1u))) {
-		snd_pcm_ioplug_set_state(io, SND_PCM_STATE_XRUN);
+	uint64_t committed = 0, unread = 0;
+	if (ring_unread(io, &committed, &unread) < 0) {
 		*revents = POLLERR;
 		return 0;
 	}
@@ -474,7 +344,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(echo_mic)
 	p->ring.fd = -1;
 
 	int ring_fd = -1;
-	int err = subscribe_ring(run_dir, kind, &p->ctl_fd, &p->notify_fd, &ring_fd);
+	int err = echo_mic_sub_ring(run_dir, kind, &p->ctl_fd, &p->notify_fd, &ring_fd);
 	if (err < 0) {
 		free(p);
 		return err;

@@ -51,7 +51,9 @@ echo-micd: echo_micd.c echo_mic_hw.c echo_mic_dsp.c $(FL_DEPS) \
            echo_mic_abi.h echo_mic_ring.h echo_mic_hw.h echo_mic_dsp.h
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=3 echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
 
-echo-mic-ctl: echo_mic_ctl.c echo_mic_abi.h
+CTL_DEPS = echo_mic_ctl.c echo_mic_abi.h echo_mic_client.h echo_mic_ring.h
+
+echo-mic-ctl: $(CTL_DEPS)
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) echo_mic_ctl.c -lm -o $@
 
 test_echo_mic_ring: test_echo_mic_ring.c echo_mic_abi.h echo_mic_ring.h
@@ -102,7 +104,7 @@ $(TB)/echo-micd-host-release: echo_micd.c echo_mic_hw.c echo_mic_dsp.c $(FL_DEPS
 	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=3 \
 		echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
 
-$(TB)/echo-mic-ctl-host-release: echo_mic_ctl.c echo_mic_abi.h | $(TB)
+$(TB)/echo-mic-ctl-host-release: $(CTL_DEPS) | $(TB)
 	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) echo_mic_ctl.c -lm -o $@
 
 # Two runs must be byte-identical; set GOLDEN_EXPECT=<file> (same-host baseline) to diff.
