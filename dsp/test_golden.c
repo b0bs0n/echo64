@@ -1,8 +1,8 @@
 /*
  * test_golden.c — Deterministic full-chain golden oracle for the playback DSP.
  *
- * Built once per board (-DTEST_BOARD_CANNOLI or -DTEST_BOARD_CHURRO), with and
- * without the board's *_DSP_NO_NEON switch. Each case drives three DSP instances
+ * Built once per board (-DEDSP_BOARD_CANNOLI or -DEDSP_BOARD_CHURRO, see board.h),
+ * with and without -DEDSP_NO_NEON. Each case drives three DSP instances
  * (f32, S16 and S32 entry points) with identical synthetic input and control
  * schedules, then hashes the exact output bytes (little-endian IEEE-754 float
  * bits followed by the integer outputs) with SHA-256:
@@ -25,46 +25,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(TEST_BOARD_CANNOLI)
-#include "cannoli_dsp.h"
-#define BOARD          "cannoli"
-#define RATE           CANNOLI_DSP_RATE
-#define FRAME          CANNOLI_DSP_FRAME
-typedef cannoli_dsp_t  dsp_t;
-typedef int16_t        out_int_t;
-#define dsp_init       cannoli_dsp_init
-#define dsp_apply      cannoli_dsp_apply_state
-#define dsp_f32        cannoli_dsp_process_f32
-#define dsp_from_s16   cannoli_dsp_process_s16_to_s16
-#define dsp_from_s32   cannoli_dsp_process_s32_to_s16
-#if defined(CANNOLI_DSP_NO_NEON)
+#include "board.h"
+
+#define BOARD          EDSP_BOARD_NAME
+#define RATE           EDSP_BOARD_RATE
+#define FRAME          EDSP_BOARD_FRAME
+typedef board_dsp_t    dsp_t;
+typedef board_out_t    out_int_t;
+
+#if defined(EDSP_NO_NEON)
 #define VARIANT "scalar"
 #elif defined(__aarch64__)
 #define VARIANT "neon"
 #else
 #define VARIANT "native"
-#endif
-#elif defined(TEST_BOARD_CHURRO)
-#include "churro_dsp.h"
-#define BOARD          "churro"
-#define RATE           CHURRO_DSP_RATE
-#define FRAME          CHURRO_DSP_FRAME
-typedef churro_dsp_t   dsp_t;
-typedef int32_t        out_int_t;
-#define dsp_init       churro_dsp_init
-#define dsp_apply      churro_dsp_apply_state
-#define dsp_f32        churro_dsp_process_f32
-#define dsp_from_s16   churro_dsp_process_s16_to_s32
-#define dsp_from_s32   churro_dsp_process_s32_to_s32
-#if defined(CHURRO_DSP_NO_NEON)
-#define VARIANT "scalar"
-#elif defined(__aarch64__)
-#define VARIANT "neon"
-#else
-#define VARIANT "native"
-#endif
-#else
-#error "define TEST_BOARD_CANNOLI or TEST_BOARD_CHURRO"
 #endif
 
 #define MAX_N    ((size_t)RATE * 2) /* 2 s per case */
@@ -462,7 +436,7 @@ static void ctl_mixed(size_t pos, size_t n, ctl_t *c)
 	c->st.ultrasound_hz = (k >= 2 && k <= 3) ? 30000u : 0u;
 }
 
-#if defined(TEST_BOARD_CANNOLI)
+#if defined(EDSP_BOARD_CANNOLI)
 /* 8a. Ultrasound presence tone: 32 -> 36 kHz -> off, vol 0, mute, thermal tier 1, invalid Hz. */
 static void ctl_uspd(size_t pos, size_t n, ctl_t *c)
 {
@@ -531,9 +505,9 @@ static void quantize_inputs(size_t n)
 
 static void process_block(size_t pos, size_t len)
 {
-	dsp_f32(&g_dsp[0], g_in_f32 + 2 * pos, g_out_f32 + pos, len);
-	dsp_from_s16(&g_dsp[1], g_in_s16 + 2 * pos, g_out_a + 2 * pos, len);
-	dsp_from_s32(&g_dsp[2], g_in_s32 + 2 * pos, g_out_b + 2 * pos, len);
+	board_dsp_f32(&g_dsp[0], g_in_f32 + 2 * pos, g_out_f32 + pos, len);
+	board_dsp_from_s16(&g_dsp[1], g_in_s16 + 2 * pos, g_out_a + 2 * pos, len);
+	board_dsp_from_s32(&g_dsp[2], g_in_s32 + 2 * pos, g_out_b + 2 * pos, len);
 }
 
 /*
@@ -547,7 +521,7 @@ static void run_case(const golden_case_t *gc, size_t n, const size_t *chunks, si
 	echo_dsp_state_defaults(&c.st);
 	c.tier = 0;
 	for (int k = 0; k < 3; k++)
-		dsp_init(&g_dsp[k], (double)RATE);
+		board_dsp_init(&g_dsp[k], (double)RATE);
 
 	const size_t period = (size_t)FRAME * gc->ctl_frames;
 	size_t pos = 0, ci = 0;
@@ -556,7 +530,7 @@ static void run_case(const golden_case_t *gc, size_t n, const size_t *chunks, si
 			gc->ctl(pos, n, &c);
 			c.st.seq += 2;
 			for (int k = 0; k < 3; k++)
-				dsp_apply(&g_dsp[k], &c.st, c.tier);
+				board_dsp_apply(&g_dsp[k], &c.st, c.tier);
 		}
 		size_t len  = chunks ? chunks[ci++ % nchunks] : (size_t)FRAME;
 		size_t next = (pos / period + 1) * period;
@@ -646,7 +620,7 @@ static const golden_case_t k_cases[] = {
 	{ "bypass_toggle",    0.9, 1, gen_tones,   ctl_bypass  },
 	{ "silence_denormal", 1.0, 1, gen_silence, ctl_silence },
 	{ "mixed_chunks",     1.0, 8, gen_mixed,   ctl_mixed   },
-#if defined(TEST_BOARD_CANNOLI)
+#if defined(EDSP_BOARD_CANNOLI)
 	{ "ultrasound_uspd",  1.5, 1, gen_mixed,   ctl_uspd    },
 #else
 	{ "mbc_recovery",     1.6, 1, gen_mbc,     ctl_mbc     },
@@ -699,8 +673,8 @@ static void run_raw(const char *path)
 	c.st.volume = 1.0f;
 	c.st.seq    = 2;
 	for (int k = 0; k < 3; k++) {
-		dsp_init(&g_dsp[k], (double)RATE);
-		dsp_apply(&g_dsp[k], &c.st, 0);
+		board_dsp_init(&g_dsp[k], (double)RATE);
+		board_dsp_apply(&g_dsp[k], &c.st, 0);
 	}
 
 	sha256_t sf, sa, sb;

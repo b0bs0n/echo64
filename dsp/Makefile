@@ -9,50 +9,48 @@ override BASE_CFLAGS := -std=c11 -Wall -Wextra -Werror
 # does explicitly, so both stay bit-identical. Not overridable from the command line.
 override FP_POLICY := -ffp-contract=off
 
-TESTS := test_cannoli_dsp test_cannoli_dsp_scalar test_churro_dsp test_churro_dsp_scalar
-GOLDEN_BINS := test_golden_cannoli test_golden_cannoli_scalar test_golden_churro test_golden_churro_scalar
+BOARDS      := cannoli churro
+CORE        := edsp_core.c
+CORE_H      := edsp_core.h echo_dsp_ctl.h
+BOARD_DEF_cannoli := -DEDSP_BOARD_CANNOLI
+BOARD_DEF_churro  := -DEDSP_BOARD_CHURRO
+
+PLUGINS     := $(BOARDS:%=libasound_module_pcm_%_dsp.so)
+TESTS       := $(foreach b,$(BOARDS),test_$(b)_dsp test_$(b)_dsp_scalar)
+GOLDEN_BINS := $(foreach b,$(BOARDS),test_golden_$(b) test_golden_$(b)_scalar)
+
+TEST_CC    = $(CC) $(BASE_CFLAGS) $(CFLAGS) $(FP_POLICY) $(SAN)
+RELEASE_CC = $(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(FP_POLICY)
 
 .PHONY: all release test golden clean
 
 all: release
 
-release: echo-dsp-ctl echo-dsp-play libasound_module_pcm_cannoli_dsp.so libasound_module_pcm_churro_dsp.so
+release: echo-dsp-ctl echo-dsp-play $(PLUGINS)
 
 echo-dsp-ctl: echo_dsp_ctl.c echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(FP_POLICY) -static -Wl,--gc-sections -Wl,-s echo_dsp_ctl.c -o $@
+	$(RELEASE_CC) -static -Wl,--gc-sections -Wl,-s echo_dsp_ctl.c -o $@
 
-echo-dsp-play: echo_dsp_play.c
-	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(FP_POLICY) -Wl,--gc-sections -Wl,-s echo_dsp_play.c -lasound -o $@
+echo-dsp-play: echo_dsp_play.c cannoli_dsp.h churro_dsp.h $(CORE_H)
+	$(RELEASE_CC) -Wl,--gc-sections -Wl,-s echo_dsp_play.c -lasound -o $@
 
-libasound_module_pcm_cannoli_dsp.so: cannoli_dsp.c alsa_extplug_cannoli.c cannoli_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(FP_POLICY) -fPIC -DPIC -fvisibility=hidden -shared -Wl,--gc-sections -Wl,-s \
-		cannoli_dsp.c alsa_extplug_cannoli.c -lasound -lm -o $@
-
-libasound_module_pcm_churro_dsp.so: churro_dsp.c alsa_extplug_churro.c churro_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(FP_POLICY) -fPIC -DPIC -fvisibility=hidden -shared -Wl,--gc-sections -Wl,-s \
-		churro_dsp.c alsa_extplug_churro.c -lasound -lm -o $@
+# One shared extplug source, compiled once per board (see board.h).
+$(PLUGINS): libasound_module_pcm_%_dsp.so: alsa_extplug.c board.h %_dsp.c %_dsp.h $(CORE) $(CORE_H)
+	$(RELEASE_CC) $(BOARD_DEF_$*) -fPIC -DPIC -fvisibility=hidden -shared -Wl,--gc-sections -Wl,-s \
+		$*_dsp.c $(CORE) alsa_extplug.c -lasound -lm -o $@
 
 test: $(TESTS)
-	./test_cannoli_dsp
-	./test_cannoli_dsp_scalar
-	./test_churro_dsp
-	./test_churro_dsp_scalar
+	@set -e; for t in $(TESTS); do echo "./$$t"; ./$$t; done
 
-test_cannoli_dsp: cannoli_dsp.c test_cannoli_dsp.c cannoli_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(FP_POLICY) $(SAN) cannoli_dsp.c test_cannoli_dsp.c -lm -o $@
+$(BOARDS:%=test_%_dsp): test_%_dsp: test_%_dsp.c test_dsp_common.h %_dsp.c %_dsp.h $(CORE) $(CORE_H)
+	$(TEST_CC) $*_dsp.c $(CORE) test_$*_dsp.c -lm -o $@
 
-test_cannoli_dsp_scalar: cannoli_dsp.c test_cannoli_dsp.c cannoli_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(FP_POLICY) $(SAN) -DCANNOLI_DSP_NO_NEON cannoli_dsp.c test_cannoli_dsp.c -lm -o $@
-
-test_churro_dsp: churro_dsp.c test_churro_dsp.c churro_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(FP_POLICY) $(SAN) churro_dsp.c test_churro_dsp.c -lm -o $@
-
-test_churro_dsp_scalar: churro_dsp.c test_churro_dsp.c churro_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(FP_POLICY) $(SAN) -DCHURRO_DSP_NO_NEON churro_dsp.c test_churro_dsp.c -lm -o $@
+$(BOARDS:%=test_%_dsp_scalar): test_%_dsp_scalar: test_%_dsp.c test_dsp_common.h %_dsp.c %_dsp.h $(CORE) $(CORE_H)
+	$(TEST_CC) -DEDSP_NO_NEON $*_dsp.c $(CORE) test_$*_dsp.c -lm -o $@
 
 # Full-chain golden hashes; the NEON build must match the scalar build bit for bit.
 golden: $(GOLDEN_BINS)
-	@set -e; for b in cannoli churro; do \
+	@set -e; for b in $(BOARDS); do \
 		v=$$(./test_golden_$$b); s=$$(./test_golden_$${b}_scalar); \
 		printf '%s\n%s\n' "$$v" "$$s"; \
 		printf '%s\n' "$$v" | grep -q "^GOLDEN $$b [a-z]* ALL " || { echo "golden: $$b produced no ALL line" >&2; exit 1; }; \
@@ -63,18 +61,12 @@ golden: $(GOLDEN_BINS)
 		echo "golden: $$b NEON == scalar"; \
 	done
 
-test_golden_cannoli: test_golden.c cannoli_dsp.c cannoli_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(FP_POLICY) $(SAN) -DTEST_BOARD_CANNOLI cannoli_dsp.c test_golden.c -lm -o $@
+$(BOARDS:%=test_golden_%): test_golden_%: test_golden.c board.h %_dsp.c %_dsp.h $(CORE) $(CORE_H)
+	$(TEST_CC) $(BOARD_DEF_$*) $*_dsp.c $(CORE) test_golden.c -lm -o $@
 
-test_golden_cannoli_scalar: test_golden.c cannoli_dsp.c cannoli_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(FP_POLICY) $(SAN) -DTEST_BOARD_CANNOLI -DCANNOLI_DSP_NO_NEON cannoli_dsp.c test_golden.c -lm -o $@
-
-test_golden_churro: test_golden.c churro_dsp.c churro_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(FP_POLICY) $(SAN) -DTEST_BOARD_CHURRO churro_dsp.c test_golden.c -lm -o $@
-
-test_golden_churro_scalar: test_golden.c churro_dsp.c churro_dsp.h echo_dsp_ctl.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(FP_POLICY) $(SAN) -DTEST_BOARD_CHURRO -DCHURRO_DSP_NO_NEON churro_dsp.c test_golden.c -lm -o $@
+$(BOARDS:%=test_golden_%_scalar): test_golden_%_scalar: test_golden.c board.h %_dsp.c %_dsp.h $(CORE) $(CORE_H)
+	$(TEST_CC) $(BOARD_DEF_$*) -DEDSP_NO_NEON $*_dsp.c $(CORE) test_golden.c -lm -o $@
 
 clean:
-	rm -rf echo-dsp-ctl echo-dsp-play libasound_module_pcm_*_dsp.so \
+	rm -rf echo-dsp-ctl echo-dsp-play $(PLUGINS) \
 	       $(TESTS) $(GOLDEN_BINS) $(addsuffix .dSYM,$(TESTS) $(GOLDEN_BINS))

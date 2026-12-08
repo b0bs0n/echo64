@@ -2,86 +2,7 @@
  * test_churro_dsp.c — Host unit tests for churro_dsp (built with ASan/UBSan).
  */
 #include "churro_dsp.h"
-
-#undef NDEBUG
-#include <assert.h>
-#include <math.h>
-#include <stdio.h>
-#include <string.h>
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
-static double cascade_mag_db(const churro_biquad2_t *secs, size_t n, double hz, double fs)
-{
-	double w  = 2.0 * M_PI * hz / fs;
-	double c1 = cos(w), s1 = -sin(w);
-	double c2 = cos(2.0 * w), s2 = -sin(2.0 * w);
-	double hr = 1.0, hi = 0.0;
-
-	for (size_t i = 0; i < n; i++) {
-		double nr  = secs[i].b0 + secs[i].b1 * c1 + secs[i].b2 * c2;
-		double ni  = secs[i].b1 * s1 + secs[i].b2 * s2;
-		double dr  = 1.0 + secs[i].a1 * c1 + secs[i].a2 * c2;
-		double di  = secs[i].a1 * s1 + secs[i].a2 * s2;
-		double den = dr * dr + di * di;
-		double qr  = (nr * dr + ni * di) / den;
-		double qi  = (ni * dr - nr * di) / den;
-		double nhr = hr * qr - hi * qi;
-		double nhi = hr * qi + hi * qr;
-		hr = nhr;
-		hi = nhi;
-	}
-	return 20.0 * log10(hypot(hr, hi));
-}
-
-static double max_pole_radius(const churro_biquad2_t *secs, size_t n)
-{
-	double mr = 0.0;
-	for (size_t i = 0; i < n; i++) {
-		double a1 = secs[i].a1, a2 = secs[i].a2;
-		double disc = a1 * a1 - 4.0 * a2;
-		double r;
-		if (disc < 0.0) {
-			r = sqrt(a2);
-		} else {
-			double sd = sqrt(disc);
-			double r1 = fabs((-a1 + sd) * 0.5);
-			double r2 = fabs((-a1 - sd) * 0.5);
-			r = (r1 > r2) ? r1 : r2;
-		}
-		if (r > mr) mr = r;
-	}
-	return mr;
-}
-
-static void biquad_eval_complex(const churro_biquad2_t *f, double w, double *hr, double *hi)
-{
-	double c1 = cos(w), s1 = -sin(w);
-	double c2 = cos(2.0 * w), s2 = -sin(2.0 * w);
-	double nr  = f->b0 + f->b1 * c1 + f->b2 * c2;
-	double ni  = f->b1 * s1 + f->b2 * s2;
-	double dr  = 1.0 + f->a1 * c1 + f->a2 * c2;
-	double di  = f->a1 * s1 + f->a2 * s2;
-	double den = dr * dr + di * di;
-	*hr = (nr * dr + ni * di) / den;
-	*hi = (ni * dr - nr * di) / den;
-}
-
-static void cmul(double ar, double ai, double br, double bi, double *rr, double *ri)
-{
-	*rr = ar * br - ai * bi;
-	*ri = ar * bi + ai * br;
-}
-
-static void lr4_eval_complex(const churro_lr4_t *lr, double w, double *hr, double *hi)
-{
-	double ar, ai, br, bi;
-	biquad_eval_complex(&lr->a, w, &ar, &ai);
-	biquad_eval_complex(&lr->b, w, &br, &bi);
-	cmul(ar, ai, br, bi, hr, hi);
-}
+#include "test_dsp_common.h"
 
 static void test_volume_curve(void)
 {
@@ -168,9 +89,9 @@ static void test_eq_stability_and_response(void)
 	st.bass_db = 6.0f; st.mid_db = -3.0f; st.treble_db = 4.0f;
 	st.flags = ECHO_DSP_FLAG_SPEECH_CUT;
 	churro_dsp_apply_state(&d, &st, 0);
-	double u_50  = cascade_mag_db(d.usereq, CHURRO_DSP_USEREQ_SECS,    50.0, 48000.0);
-	double u_600 = cascade_mag_db(d.usereq, CHURRO_DSP_USEREQ_SECS,   600.0, 48000.0);
-	double u_10k = cascade_mag_db(d.usereq, CHURRO_DSP_USEREQ_SECS, 10000.0, 48000.0);
+	double u_50  = cascade_mag_db(d.usereq, EDSP_USEREQ_SECS,    50.0, 48000.0);
+	double u_600 = cascade_mag_db(d.usereq, EDSP_USEREQ_SECS,   600.0, 48000.0);
+	double u_10k = cascade_mag_db(d.usereq, EDSP_USEREQ_SECS, 10000.0, 48000.0);
 	assert(fabs(u_50 - (-3.0)) < 0.6); /* +6 bass - 9 speech_cut */
 	assert(fabs(u_600 - (-3.0)) < 1.5);
 	assert(fabs(u_10k - (+4.0)) < 0.6);
@@ -186,47 +107,6 @@ static void test_eq_stability_and_response(void)
 	       mr, g80, g300, g20k, sizeof(churro_dsp_t));
 }
 
-static double check_xover_unity_flatness(const churro_xover4_t *x, const double extra_hz[3])
-{
-	double max_err_db = 0.0;
-	for (int k = 0; k < 203; k++) {
-		double hz = (k < 200)
-			? (20.0 * pow(1000.0, (double)k / 199.0))
-			: extra_hz[k - 200];
-		double w = 2.0 * M_PI * hz / 48000.0;
-
-		double br[4], bi[4];
-		double rr = 1.0, ri = 0.0;
-		for (int i = 0; i < 3; i++) {
-			double lr, li, hr, hi;
-			lr4_eval_complex(&x->low[i],  w, &lr, &li);
-			lr4_eval_complex(&x->high[i], w, &hr, &hi);
-			cmul(rr, ri, lr, li, &br[i], &bi[i]);
-			double nrr, nri;
-			cmul(rr, ri, hr, hi, &nrr, &nri);
-			rr = nrr; ri = nri;
-		}
-		br[3] = rr; bi[3] = ri;
-
-		/* Allpass alignment: band 0 passes ap[1][0] & ap[2][0]; band 1 passes ap[2][1]. */
-		for (int i = 1; i < 3; i++) {
-			for (int b = 0; b < i; b++) {
-				double ar, ai, nr, ni;
-				biquad_eval_complex(&x->ap[i][b], w, &ar, &ai);
-				cmul(br[b], bi[b], ar, ai, &nr, &ni);
-				br[b] = nr; bi[b] = ni;
-			}
-		}
-
-		double sum_r  = br[0] + br[1] + br[2] + br[3];
-		double sum_i  = bi[0] + bi[1] + bi[2] + bi[3];
-		double mag_db = fabs(20.0 * log10(hypot(sum_r, sum_i)));
-		if (mag_db > max_err_db) max_err_db = mag_db;
-		assert(mag_db <= 1e-6);
-	}
-	return max_err_db;
-}
-
 static void test_lr4_crossovers_unity_flatness(void)
 {
 	static churro_dsp_t d;
@@ -234,85 +114,11 @@ static void test_lr4_crossovers_unity_flatness(void)
 
 	static const double mbc_fc[3] = { 70.0, 200.0, 5000.0 };
 	static const double lim_fc[3] = { 70.0, 165.0, 4000.0 };
-	double err_mbc = check_xover_unity_flatness(&d.mbcomp.xover, mbc_fc);
-	double err_lim = check_xover_unity_flatness(&d.lim_xover, lim_fc);
+	double err_mbc = xover_unity_err_db(&d.mbcomp.xover, mbc_fc, 48000.0, 1e-6);
+	double err_lim = xover_unity_err_db(&d.lim_xover, lim_fc, 48000.0, 1e-6);
 
 	printf("[PASS] lr4_crossovers_unity_flatness (mbc_err=%.2e dB, lim_err=%.2e dB)\n",
 	       err_mbc, err_lim);
-}
-
-static void scalar_fma_biquad_frame(churro_biquad2_t *f, double buf[CHURRO_DSP_FRAME][2])
-{
-	double b0 = f->b0, b1 = f->b1, b2 = f->b2;
-	double na1 = -f->a1, na2 = -f->a2;
-	double z1l = f->z1[0], z1r = f->z1[1];
-	double z2l = f->z2[0], z2r = f->z2[1];
-	for (size_t i = 0; i < CHURRO_DSP_FRAME; i++) {
-		double xl = buf[i][0], xr = buf[i][1];
-		double yl = fma(b0, xl, z1l);
-		double yr = fma(b0, xr, z1r);
-		z1l = fma(na1, yl, fma(b1, xl, z2l));
-		z1r = fma(na1, yr, fma(b1, xr, z2r));
-		z2l = fma(na2, yl, b2 * xl);
-		z2r = fma(na2, yr, b2 * xr);
-		buf[i][0] = yl;
-		buf[i][1] = yr;
-	}
-	f->z1[0] = z1l; f->z1[1] = z1r;
-	f->z2[0] = z2l; f->z2[1] = z2r;
-}
-
-static void scalar_fma_xover_sum(churro_xover4_t *x, double buf[CHURRO_DSP_FRAME][2])
-{
-	static double bands[CHURRO_DSP_BANDS][CHURRO_DSP_FRAME][2];
-	double (*rest)[2] = bands[CHURRO_DSP_BANDS - 1];
-	memcpy(rest, buf, sizeof(double) * CHURRO_DSP_FRAME * 2);
-
-	for (int i = 0; i < CHURRO_DSP_BANDS - 1; i++) {
-		double (*lo)[2] = bands[i];
-		memcpy(lo, rest, sizeof(double) * CHURRO_DSP_FRAME * 2);
-		scalar_fma_biquad_frame(&x->low[i].a, lo);
-		scalar_fma_biquad_frame(&x->low[i].b, lo);
-		scalar_fma_biquad_frame(&x->high[i].a, rest);
-		scalar_fma_biquad_frame(&x->high[i].b, rest);
-	}
-	for (int i = 1; i < CHURRO_DSP_BANDS - 1; i++) {
-		for (int b = 0; b < i; b++)
-			scalar_fma_biquad_frame(&x->ap[i][b], bands[b]);
-	}
-	for (size_t i = 0; i < CHURRO_DSP_FRAME; i++) {
-		buf[i][0] = bands[0][i][0] + bands[1][i][0] + bands[2][i][0] + bands[3][i][0];
-		buf[i][1] = bands[0][i][1] + bands[1][i][1] + bands[2][i][1] + bands[3][i][1];
-	}
-}
-
-static double max_biquad_state_diff(const churro_biquad2_t *a, const churro_biquad2_t *b)
-{
-	double m = 0.0;
-	for (int ch = 0; ch < 2; ch++) {
-		double e1 = fabs(a->z1[ch] - b->z1[ch]);
-		double e2 = fabs(a->z2[ch] - b->z2[ch]);
-		if (e1 > m) m = e1;
-		if (e2 > m) m = e2;
-	}
-	return m;
-}
-
-static double max_xover_state_diff(const churro_xover4_t *a, const churro_xover4_t *b)
-{
-	double m = 0.0;
-	for (int i = 0; i < CHURRO_DSP_BANDS - 1; i++) {
-		double e;
-		e = max_biquad_state_diff(&a->low[i].a,  &b->low[i].a);  if (e > m) m = e;
-		e = max_biquad_state_diff(&a->low[i].b,  &b->low[i].b);  if (e > m) m = e;
-		e = max_biquad_state_diff(&a->high[i].a, &b->high[i].a); if (e > m) m = e;
-		e = max_biquad_state_diff(&a->high[i].b, &b->high[i].b); if (e > m) m = e;
-		for (int j = 0; j < i; j++) {
-			e = max_biquad_state_diff(&a->ap[i][j], &b->ap[i][j]);
-			if (e > m) m = e;
-		}
-	}
-	return m;
 }
 
 static void test_neon_scalar_parity(void)
@@ -333,11 +139,11 @@ static void test_neon_scalar_parity(void)
 	churro_dsp_reset(&d); /* snap vol_gain and VolEQ smoother to steady state */
 
 	/* Snapshot all biquad & crossover stages before processing. */
-	churro_biquad2_t ref_usereq[CHURRO_DSP_USEREQ_SECS];
-	churro_xover4_t  ref_mbc_xover;
-	churro_biquad2_t ref_voleq[CHURRO_DSP_VOLEQ_SECS];
-	churro_biquad2_t ref_driver[CHURRO_DSP_DRIVER_SECS];
-	churro_xover4_t  ref_lim_xover;
+	edsp_biquad2_t ref_usereq[EDSP_USEREQ_SECS];
+	edsp_xover4_t  ref_mbc_xover;
+	edsp_biquad2_t ref_voleq[CHURRO_DSP_VOLEQ_SECS];
+	edsp_biquad2_t ref_driver[CHURRO_DSP_DRIVER_SECS];
+	edsp_xover4_t  ref_lim_xover;
 	memcpy(ref_usereq, d.usereq, sizeof(ref_usereq));
 	ref_mbc_xover = d.mbcomp.xover;
 	memcpy(ref_voleq, d.voleq, sizeof(ref_voleq));
@@ -345,7 +151,7 @@ static void test_neon_scalar_parity(void)
 	ref_lim_xover = d.lim_xover;
 
 	/* Low-level stereo signal well below MBCompressor (-5 dB) and MBLimiter (-10 dB). */
-	static double buf_ref[CHURRO_DSP_FRAME][2];
+	static edsp_lr_t buf_ref[CHURRO_DSP_FRAME];
 	static float in_lr[CHURRO_DSP_FRAME * 2];
 	for (size_t i = 0; i < CHURRO_DSP_FRAME; i++) {
 		float l = 0.005f * sinf((float)(2.0 * M_PI * 180.0 * i / 48000.0));
@@ -357,25 +163,25 @@ static void test_neon_scalar_parity(void)
 	}
 
 	/* Run pure scalar FMA reference pipeline. */
-	for (size_t s = 0; s < CHURRO_DSP_USEREQ_SECS; s++)
-		scalar_fma_biquad_frame(&ref_usereq[s], buf_ref);
-	scalar_fma_xover_sum(&ref_mbc_xover, buf_ref);
+	for (size_t s = 0; s < EDSP_USEREQ_SECS; s++)
+		ref_biquad_run(&ref_usereq[s], buf_ref, CHURRO_DSP_FRAME);
+	ref_xover_sum(&ref_mbc_xover, buf_ref, CHURRO_DSP_FRAME);
 	for (size_t s = 0; s < CHURRO_DSP_VOLEQ_SECS; s++)
-		scalar_fma_biquad_frame(&ref_voleq[s], buf_ref);
+		ref_biquad_run(&ref_voleq[s], buf_ref, CHURRO_DSP_FRAME);
 	for (size_t s = 0; s < CHURRO_DSP_DRIVER_SECS; s++)
-		scalar_fma_biquad_frame(&ref_driver[s], buf_ref);
-	scalar_fma_xover_sum(&ref_lim_xover, buf_ref);
+		ref_biquad_run(&ref_driver[s], buf_ref, CHURRO_DSP_FRAME);
+	ref_xover_sum(&ref_lim_xover, buf_ref, CHURRO_DSP_FRAME);
 
 	/* Process 1 full frame through churro_dsp_process_f32 (executes on sample 384). */
 	static float out_dummy[CHURRO_DSP_FRAME];
 	churro_dsp_process_f32(&d, in_lr, out_dummy, CHURRO_DSP_FRAME);
 
 	/* Ensure compressor stayed at exact unity gain so MBC xover output is bit-comparable. */
-	for (int b = 0; b < CHURRO_DSP_BANDS; b++)
+	for (int b = 0; b < EDSP_BANDS; b++)
 		assert(d.mbcomp.band[b].prev_gain == 1.0);
 
 	double max_err = 0.0;
-	for (size_t i = 0; i < CHURRO_DSP_USEREQ_SECS; i++) {
+	for (size_t i = 0; i < EDSP_USEREQ_SECS; i++) {
 		double e = max_biquad_state_diff(&d.usereq[i], &ref_usereq[i]);
 		if (e > max_err) max_err = e;
 	}
@@ -397,13 +203,8 @@ static void test_neon_scalar_parity(void)
 	}
 	assert(max_err == 0.0);
 
-#if defined(__aarch64__) && !defined(CHURRO_DSP_NO_NEON)
-	const char *mode = "NEON float64x2_t";
-#else
-	const char *mode = "scalar FMA";
-#endif
 	printf("[PASS] neon_scalar_parity (%s vs reference FMA 51 biquads max_state_err=%.2e)\n",
-	       mode, max_err);
+	       TEST_SIMD_MODE, max_err);
 }
 
 static void test_mixed_transfer_sizes(void)
@@ -509,14 +310,14 @@ static void test_voleq_20ms_smoothing(void)
 	st.volume = 8.0f / 30.0f; /* L_eff = 50.0 */
 	churro_dsp_apply_state(&d, &st, 0);
 	churro_dsp_reset(&d);
-	assert(fabs(d.voleq_L_cur - 50.0) < 1e-6);
+	assert(fabs(d.ctl.voleq_cur - 50.0) < 1e-6);
 
 	/* Jump to step 9 (L_eff = 60.0): must glide over multiple frames, not jump in 1 frame. */
 	st.volume = 9.0f / 30.0f;
 	st.seq += 2;
 	churro_dsp_apply_state(&d, &st, 0);
-	assert(fabs(d.voleq_L_cur - 50.0) < 1e-6);
-	assert(fabs(d.voleq_L_target - 60.0) < 1e-6);
+	assert(fabs(d.ctl.voleq_cur - 50.0) < 1e-6);
+	assert(fabs(d.ctl.voleq_target - 60.0) < 1e-6);
 
 	float zero[384 * 2];
 	float out[384];
@@ -524,23 +325,23 @@ static void test_voleq_20ms_smoothing(void)
 
 	/* Frame 1 (8 ms): ~50 + 10 * (1 - exp(-8/20)) = ~53.30. */
 	churro_dsp_process_f32(&d, zero, out, 384);
-	double l1 = d.voleq_L_cur;
+	double l1 = d.ctl.voleq_cur;
 	assert(l1 > 52.5 && l1 < 54.0);
 
 	/* Frames 2 & 3: strictly advancing smoothly toward 60.0. */
 	churro_dsp_process_f32(&d, zero, out, 384);
-	double l2 = d.voleq_L_cur;
+	double l2 = d.ctl.voleq_cur;
 	churro_dsp_process_f32(&d, zero, out, 384);
-	double l3 = d.voleq_L_cur;
+	double l3 = d.ctl.voleq_cur;
 	assert(l2 > l1 + 1.0 && l3 > l2 + 0.8 && l3 < 58.5);
 
 	/* Settle within 30 frames (240 ms) to exact target 60.0. */
 	for (int b = 0; b < 30; b++)
 		churro_dsp_process_f32(&d, zero, out, 384);
-	assert(d.voleq_L_cur == 60.0);
+	assert(d.ctl.voleq_cur == 60.0);
 
 	printf("[PASS] voleq_20ms_smoothing (50.0 -> %.2f -> %.2f -> %.2f -> %.1f)\n",
-	       l1, l2, l3, d.voleq_L_cur);
+	       l1, l2, l3, d.ctl.voleq_cur);
 }
 
 static void test_mbcompressor(void)
@@ -567,7 +368,7 @@ static void test_mbcompressor(void)
 		}
 		churro_dsp_process_f32(&d, in, out, N);
 	}
-	for (int b = 0; b < CHURRO_DSP_BANDS; b++)
+	for (int b = 0; b < EDSP_BANDS; b++)
 		assert(d.mbcomp.band[b].prev_gain == 1.0);
 
 	/* 2. Hot 1 kHz sine (0.98 peak -> RMS -3.19 dB > -5 dB threshold in band 2):
@@ -693,7 +494,7 @@ static void test_limiters_thermal_and_bypass(void)
 		churro_dsp_process_f32(&d, in, out, 256);
 		if (n >= 12000) for (size_t i = 0; i < 256; i++) sum += (double)out[i] * out[i];
 	}
-	assert(d.bypass_active == 1);
+	assert(d.ctl.bypass_active == 1);
 	double rms_bypass = 10.0 * log10(sum / 12000.0);
 	assert(fabs(rms_bypass - (-23.01)) < 0.3);
 
@@ -771,7 +572,7 @@ static void test_bypass_toggle_clickfree(void)
 			prev = out[i];
 		}
 	}
-	assert(d.bypass_active == 1);
+	assert(d.ctl.bypass_active == 1);
 	assert(max_step_on < 0.035);
 
 	/* Toggle bypass OFF mid-stream on active audio. */
@@ -791,7 +592,7 @@ static void test_bypass_toggle_clickfree(void)
 			prev = out[i];
 		}
 	}
-	assert(d.bypass_active == 0);
+	assert(d.ctl.bypass_active == 0);
 	assert(max_step_off < 0.035);
 
 	printf("[PASS] bypass_toggle_clickfree (on_max_step=%.5f, off_max_step=%.5f)\n",

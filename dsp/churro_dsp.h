@@ -1,56 +1,32 @@
 /*
- * churro_dsp.h — Self-contained, malloc-free 48 kHz playback DSP for Echo Pop (churro).
+ * churro_dsp.h — Malloc-free 48 kHz playback DSP for Echo Pop (churro).
  *
- * Signal order (stereo 2-ch double-precision NEON processing, N = 384-sample / 8.0 ms frames,
+ * Signal order (stereo double precision, N = 384-sample / 8.0 ms frames,
  * summed to mono PBTL 0.5*(L+R) at the output):
- *   1. Smooth Continuous Master Volume (fitted softplus-knee curve, 5 ms exponential ramp)
+ *   1. Master Volume (fitted softplus-knee curve, 5 ms exponential ramp)
  *   2. UserEQ (4 RBJ shelves, +/-6 dB) + SpeechCut (-9 dB @ 400 Hz low shelf)
  *   3. 4-Band MBCompressor (LR4 70/200/5000 Hz, mean-square power, 2:1 @ -5 dB, 192-sample ramp)
- *   4. Continuous Click-Free VolEQ (fixed 4-biquad RBJ incl. sliding HPF, 20 ms L_eff smoothing)
+ *   4. Continuous VolEQ (fixed 4-biquad RBJ incl. sliding HPF, 20 ms level glide)
  *   5. 12-Section Parametric DriverEQ (RBJ, double-precision TDF-II)
  *   6. 4-Band MBLimiter (LR4 70/165/4000 Hz, 96-sample linear LA, hold 3/8/1/1, history-min release)
  *      + Thermal throttling (absolute dB caps: cool / -3 / -8 / -15 dB)
  *   7. Fullband Limiter (-1.0 dBFS, 96-sample linear LA, 3-frame hold, 4 ms release)
  *      + Thermal throttling
  *   8. Mono Downmix: 0.5*(L+R) written identically to L and R S32_LE I2S slots.
- *
- * All filter histories, 384-frame buffers, and 96-sample look-ahead delays live
- * statically inside churro_dsp_t with zero runtime heap allocations.
  */
 #ifndef CHURRO_DSP_H
 #define CHURRO_DSP_H
 
-#include "echo_dsp_ctl.h"
-
-#include <stddef.h>
-#include <stdint.h>
+#include "edsp_core.h"
 
 #define CHURRO_DSP_RATE          48000
-#define CHURRO_DSP_CH            2
 #define CHURRO_DSP_FRAME         384   /* 8.0 ms processing frame @ 48 kHz */
-#define CHURRO_DSP_LA            96    /* 2.0 ms look-ahead @ 48 kHz */
-#define CHURRO_DSP_MAX_HIST      16    /* >= max(H)+1 (max H = 8 frames -> 9) */
+#define CHURRO_DSP_LA            96    /* 2.0 ms look-ahead (MBL and FBL) */
 #define CHURRO_DSP_DRIVER_SECS   12
 #define CHURRO_DSP_VOLEQ_SECS    4
-#define CHURRO_DSP_USEREQ_SECS   5     /* bass + mid(2) + treble + speech_cut */
-#define CHURRO_DSP_BANDS         4
 
-/* Stereo TDF-II biquad sharing identical coefficients for L and R (NEON float64x2_t ready). */
-typedef struct {
-	double b0, b1, b2, a1, a2;
-	_Alignas(16) double z1[CHURRO_DSP_CH];
-	_Alignas(16) double z2[CHURRO_DSP_CH];
-} churro_biquad2_t;
-
-typedef struct {
-	churro_biquad2_t a, b;
-} churro_lr4_t;
-
-typedef struct {
-	churro_lr4_t     low[CHURRO_DSP_BANDS - 1];
-	churro_lr4_t     high[CHURRO_DSP_BANDS - 1];
-	churro_biquad2_t ap[CHURRO_DSP_BANDS - 1][CHURRO_DSP_BANDS - 1];
-} churro_xover4_t;
+_Static_assert(CHURRO_DSP_FRAME <= EDSP_MAX_FRAME, "frame exceeds EDSP_MAX_FRAME");
+_Static_assert(CHURRO_DSP_LA <= EDSP_MAX_LA, "look-ahead exceeds EDSP_MAX_LA");
 
 typedef struct {
 	double thresh_pow;  /* 10^(thresh_db / 10) */
@@ -59,75 +35,39 @@ typedef struct {
 	double att_co;      /* per-frame: 1 - 0.37^(N / (att_ms * fs/1000)) */
 	double rel_co;      /* per-frame: 1 - 0.37^(N / (rel_ms * fs/1000)) */
 	double power;       /* smoothed mean-square power */
-	double prev_gain;   /* previous frame's linear gain (for 192-sample ramp) */
+	double prev_gain;   /* previous frame's linear gain (for the 192-sample ramp) */
 } churro_comp_band_t;
 
 typedef struct {
-	churro_xover4_t    xover;
-	churro_comp_band_t band[CHURRO_DSP_BANDS];
+	edsp_xover4_t      xover;
+	churro_comp_band_t band[EDSP_BANDS];
 } churro_mbcomp_t;
-
-typedef struct {
-	double ceiling;      /* linear threshold */
-	double gain;         /* current running gain */
-	double prev_target;  /* previous frame target gain */
-	double rel_r;        /* per-sample release multiplier: 0.37^(1000/(rel_ms*fs)) */
-	int    hold_frames;  /* H */
-	int    hold_cnt;     /* frames held so far */
-	int    hist_len;     /* H + 1 */
-	int    hist_idx;
-	double hist[CHURRO_DSP_MAX_HIST];
-	_Alignas(16) double delay[CHURRO_DSP_LA][CHURRO_DSP_CH];
-} churro_limiter_t;
 
 typedef struct {
 	double sample_rate;
 
-	/* Smoothed master volume gain (linear) + target. */
+	/* Master volume gain (linear), target, and per-sample ramp coefficient. */
 	double vol_gain;
 	double vol_target;
 	double vol_ramp_co;
 
-	/* Cached control state for cheap change detection. */
-	float    last_vol;
-	float    last_bass;
-	float    last_mid;
-	float    last_treble;
-	uint32_t last_flags;
-	int      last_thermal;
+	edsp_ctl_t ctl;
 
-	/* 20 ms 1-pole smoothed VolEQ level (prevents zipper noise on abrupt dial jumps). */
-	double   voleq_L_cur;
-	double   voleq_L_target;
-	double   voleq_smooth_alpha;
+	edsp_biquad2_t  usereq[EDSP_USEREQ_SECS];
+	churro_mbcomp_t mbcomp;
+	edsp_biquad2_t  voleq[CHURRO_DSP_VOLEQ_SECS];
+	edsp_biquad2_t  driver[CHURRO_DSP_DRIVER_SECS];
 
-	/* Click-free bypass transition state (fade-out old path -> reset -> fade-in new path). */
-	int      bypass_active;
-	int      bypass_want;
-	int      bypass_fade_in;
+	edsp_xover4_t  lim_xover;
+	edsp_limiter_t band_lim[EDSP_BANDS];
+	edsp_limiter_t full_lim;
 
-	/* Stereo IIR stages (double precision, ARMv8 NEON float64x2_t when available). */
-	churro_biquad2_t usereq[CHURRO_DSP_USEREQ_SECS];
-	churro_mbcomp_t  mbcomp;
-	churro_biquad2_t voleq[CHURRO_DSP_VOLEQ_SECS];
-	churro_biquad2_t driver[CHURRO_DSP_DRIVER_SECS];
+	edsp_io_t io;
 
-	/* Stereo-linked 4-band limiter + fullband limiter. */
-	churro_xover4_t  lim_xover;
-	churro_limiter_t band_lim[CHURRO_DSP_BANDS];
-	churro_limiter_t full_lim;
-
-	/* Fixed 384-sample framing FIFOs (arbitrary ALSA period sizes, constant 383-sample latency). */
-	float  in_fifo[CHURRO_DSP_FRAME][CHURRO_DSP_CH];
-	size_t in_fill;
-	float  out_fifo[CHURRO_DSP_FRAME]; /* mono PBTL output ready to drain */
-	size_t out_read;
-	size_t out_avail;
-
-	/* Fixed 384-sample double-precision processing scratch buffers (off RT stack). */
-	_Alignas(16) double frame_lr[CHURRO_DSP_FRAME][CHURRO_DSP_CH];
-	_Alignas(16) double band_lr[CHURRO_DSP_BANDS][CHURRO_DSP_FRAME][CHURRO_DSP_CH];
-	_Alignas(16) double lim_delayed[CHURRO_DSP_FRAME][CHURRO_DSP_CH];
+	/* Frame scratch kept off the RT stack. */
+	_Alignas(16) edsp_lr_t frame_lr[CHURRO_DSP_FRAME];
+	_Alignas(16) edsp_lr_t band_lr[EDSP_BANDS * CHURRO_DSP_FRAME];
+	_Alignas(16) edsp_lr_t lim_scratch[CHURRO_DSP_FRAME];
 } churro_dsp_t;
 
 /* Continuous fitted volume curve: x in [0, 1] -> gain in dB (-INFINITY at 0, 0 at 1). */

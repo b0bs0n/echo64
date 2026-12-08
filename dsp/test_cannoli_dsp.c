@@ -2,71 +2,7 @@
  * test_cannoli_dsp.c — Host unit tests for cannoli_dsp (built with ASan/UBSan).
  */
 #include "cannoli_dsp.h"
-
-#undef NDEBUG
-#include <assert.h>
-#include <math.h>
-#include <stdio.h>
-#include <string.h>
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
-static double cascade_mag_db(const cannoli_biquad2_t *secs, size_t n, double hz, double fs)
-{
-	double w  = 2.0 * M_PI * hz / fs;
-	double c1 = cos(w), s1 = -sin(w);
-	double c2 = cos(2.0 * w), s2 = -sin(2.0 * w);
-	double hr = 1.0, hi = 0.0;
-
-	for (size_t i = 0; i < n; i++) {
-		double nr  = secs[i].b0 + secs[i].b1 * c1 + secs[i].b2 * c2;
-		double ni  = secs[i].b1 * s1 + secs[i].b2 * s2;
-		double dr  = 1.0 + secs[i].a1 * c1 + secs[i].a2 * c2;
-		double di  = secs[i].a1 * s1 + secs[i].a2 * s2;
-		double den = dr * dr + di * di;
-		double qr  = (nr * dr + ni * di) / den;
-		double qi  = (ni * dr - nr * di) / den;
-		double nhr = hr * qr - hi * qi;
-		double nhi = hr * qi + hi * qr;
-		hr = nhr;
-		hi = nhi;
-	}
-	return 20.0 * log10(hypot(hr, hi));
-}
-
-static double max_pole_radius(const cannoli_biquad2_t *secs, size_t n)
-{
-	double mr = 0.0;
-	for (size_t i = 0; i < n; i++) {
-		double a1 = secs[i].a1, a2 = secs[i].a2;
-		double disc = a1 * a1 - 4.0 * a2;
-		double r;
-		if (disc < 0.0) {
-			r = sqrt(a2);
-		} else {
-			double sd = sqrt(disc);
-			double r1 = fabs((-a1 + sd) * 0.5);
-			double r2 = fabs((-a1 - sd) * 0.5);
-			r = (r1 > r2) ? r1 : r2;
-		}
-		if (r > mr) mr = r;
-	}
-	return mr;
-}
-
-/* Measure single-frequency tone amplitude (peak of cosine/sine component) via DFT. */
-static double dft_tone_amp(const float *x, size_t n, double hz, double fs)
-{
-	double re = 0.0, im = 0.0;
-	for (size_t i = 0; i < n; i++) {
-		double ph = 2.0 * M_PI * hz * (double)i / fs;
-		re += (double)x[i] * cos(ph);
-		im += (double)x[i] * sin(ph);
-	}
-	return 2.0 * hypot(re, im) / (double)n;
-}
+#include "test_dsp_common.h"
 
 static void test_volume_curve(void)
 {
@@ -184,9 +120,9 @@ static void test_eq_stability_and_response(void)
 	st.bass_db = 6.0f; st.mid_db = -3.0f; st.treble_db = 4.0f;
 	st.flags = ECHO_DSP_FLAG_SPEECH_CUT;
 	cannoli_dsp_apply_state(&d, &st, 0);
-	double u_50  = cascade_mag_db(d.usereq, CANNOLI_DSP_USEREQ_SECS,    50.0, 96000.0);
-	double u_600 = cascade_mag_db(d.usereq, CANNOLI_DSP_USEREQ_SECS,   600.0, 96000.0);
-	double u_10k = cascade_mag_db(d.usereq, CANNOLI_DSP_USEREQ_SECS, 10000.0, 96000.0);
+	double u_50  = cascade_mag_db(d.usereq, EDSP_USEREQ_SECS,    50.0, 96000.0);
+	double u_600 = cascade_mag_db(d.usereq, EDSP_USEREQ_SECS,   600.0, 96000.0);
+	double u_10k = cascade_mag_db(d.usereq, EDSP_USEREQ_SECS, 10000.0, 96000.0);
 	assert(fabs(u_50 - (-3.0)) < 0.6); /* +6 bass - 9 speech_cut */
 	assert(fabs(u_600 - (-3.0)) < 1.5);
 	assert(fabs(u_10k - (+4.0)) < 0.6);
@@ -217,16 +153,16 @@ static void test_neon_scalar_parity(void)
 	cannoli_dsp_reset(&d); /* snap vol_gain and VolEQ smoother to steady state before parity check */
 
 	/* Mirror UserEQ + VolEQ + DriverEQ coefficients into a pure scalar FMA reference. */
-	enum { NALL = CANNOLI_DSP_USEREQ_SECS + CANNOLI_DSP_VOLEQ_SECS + CANNOLI_DSP_DRIVER_SECS };
-	cannoli_biquad2_t ref[NALL];
+	enum { NALL = EDSP_USEREQ_SECS + CANNOLI_DSP_VOLEQ_SECS + CANNOLI_DSP_DRIVER_SECS };
+	edsp_biquad2_t ref[NALL];
 	size_t idx = 0;
-	for (size_t i = 0; i < CANNOLI_DSP_USEREQ_SECS; i++) ref[idx++] = d.usereq[i];
+	for (size_t i = 0; i < EDSP_USEREQ_SECS; i++)       ref[idx++] = d.usereq[i];
 	for (size_t i = 0; i < CANNOLI_DSP_VOLEQ_SECS;  i++) ref[idx++] = d.voleq[i];
 	for (size_t i = 0; i < CANNOLI_DSP_DRIVER_SECS; i++) ref[idx++] = d.driver[i];
 
 	/* Feed a low-level stereo test signal (well below all limiter thresholds) and compare
 	 * the EQ section directly against scalar FMA. */
-	static double buf_ref[CANNOLI_DSP_FRAME][2];
+	static edsp_lr_t buf_ref[CANNOLI_DSP_FRAME];
 	static float in_lr[CANNOLI_DSP_FRAME * 2];
 	for (size_t i = 0; i < CANNOLI_DSP_FRAME; i++) {
 		float l = 0.01f * sinf((float)(2.0 * M_PI * 180.0 * i / 96000.0));
@@ -237,25 +173,9 @@ static void test_neon_scalar_parity(void)
 		buf_ref[i][1]    = (double)r * d.vol_gain;
 	}
 
-	/* Run scalar reference cascade. */
-	for (size_t s = 0; s < NALL; s++) {
-		double b0 = ref[s].b0, b1 = ref[s].b1, b2 = ref[s].b2;
-		double na1 = -ref[s].a1, na2 = -ref[s].a2;
-		double z1l = 0.0, z1r = 0.0, z2l = 0.0, z2r = 0.0;
-		for (size_t i = 0; i < CANNOLI_DSP_FRAME; i++) {
-			double xl = buf_ref[i][0], xr = buf_ref[i][1];
-			double yl = fma(b0, xl, z1l);
-			double yr = fma(b0, xr, z1r);
-			z1l = fma(na1, yl, fma(b1, xl, z2l));
-			z1r = fma(na1, yr, fma(b1, xr, z2r));
-			z2l = fma(na2, yl, b2 * xl);
-			z2r = fma(na2, yr, b2 * xr);
-			buf_ref[i][0] = yl;
-			buf_ref[i][1] = yr;
-		}
-		ref[s].z1[0] = z1l; ref[s].z1[1] = z1r;
-		ref[s].z2[0] = z2l; ref[s].z2[1] = z2r;
-	}
+	/* Run scalar reference cascade from zeroed state (reset above). */
+	for (size_t s = 0; s < NALL; s++)
+		ref_biquad_run(&ref[s], buf_ref, CANNOLI_DSP_FRAME);
 
 	/* Process 1 full frame through cannoli_dsp_process_f32 (frame executes on sample 768)
 	 * and compare final DriverEQ biquad states z1/z2 bit-for-bit! */
@@ -264,22 +184,14 @@ static void test_neon_scalar_parity(void)
 
 	double max_state_err = 0.0;
 	for (size_t i = 0; i < CANNOLI_DSP_DRIVER_SECS; i++) {
-		size_t ridx = CANNOLI_DSP_USEREQ_SECS + CANNOLI_DSP_VOLEQ_SECS + i;
-		for (int ch = 0; ch < 2; ch++) {
-			double e1 = fabs(d.driver[i].z1[ch] - ref[ridx].z1[ch]);
-			double e2 = fabs(d.driver[i].z2[ch] - ref[ridx].z2[ch]);
-			if (e1 > max_state_err) max_state_err = e1;
-			if (e2 > max_state_err) max_state_err = e2;
-		}
+		size_t ridx = EDSP_USEREQ_SECS + CANNOLI_DSP_VOLEQ_SECS + i;
+		double e = max_biquad_state_diff(&d.driver[i], &ref[ridx]);
+		if (e > max_state_err) max_state_err = e;
 	}
 	assert(max_state_err == 0.0);
 
-#if defined(__aarch64__) && !defined(CANNOLI_DSP_NO_NEON)
-	const char *mode = "NEON float64x2_t";
-#else
-	const char *mode = "scalar FMA";
-#endif
-	printf("[PASS] neon_scalar_parity (%s vs reference FMA max_state_err=%.2e)\n", mode, max_state_err);
+	printf("[PASS] neon_scalar_parity (%s vs reference FMA max_state_err=%.2e)\n",
+	       TEST_SIMD_MODE, max_state_err);
 }
 
 static void test_mixed_transfer_sizes(void)
@@ -497,7 +409,7 @@ static void test_limiters_thermal_uspd_and_bypass(void)
 				assert(out_b[i] == 0.0f);
 		}
 	}
-	assert(d.bypass_active == 1);
+	assert(d.ctl.bypass_active == 1);
 	assert(d.us_gain == 0.0);
 
 	/* S16 -> S16 and S32 -> S16 produce identical L and R mono slots. */
@@ -660,76 +572,13 @@ static void test_nan_inf_controls(void)
 	printf("[PASS] nan_inf_controls (ignored non-finite controls, output healthy)\n");
 }
 
-static void biquad_eval_complex(const cannoli_biquad2_t *f, double w, double *hr, double *hi)
-{
-	double c1 = cos(w), s1 = -sin(w);
-	double c2 = cos(2.0 * w), s2 = -sin(2.0 * w);
-	double nr  = f->b0 + f->b1 * c1 + f->b2 * c2;
-	double ni  = f->b1 * s1 + f->b2 * s2;
-	double dr  = 1.0 + f->a1 * c1 + f->a2 * c2;
-	double di  = f->a1 * s1 + f->a2 * s2;
-	double den = dr * dr + di * di;
-	*hr = (nr * dr + ni * di) / den;
-	*hi = (ni * dr - nr * di) / den;
-}
-
-static void cmul(double ar, double ai, double br, double bi, double *rr, double *ri)
-{
-	*rr = ar * br - ai * bi;
-	*ri = ar * bi + ai * br;
-}
-
-static void lr4_eval_complex(const cannoli_lr4_t *lr, double w, double *hr, double *hi)
-{
-	double ar, ai, br, bi;
-	biquad_eval_complex(&lr->a, w, &ar, &ai);
-	biquad_eval_complex(&lr->b, w, &br, &bi);
-	cmul(ar, ai, br, bi, hr, hi);
-}
-
 static void test_lr4_crossover_unity_flatness(void)
 {
 	static cannoli_dsp_t d;
 	cannoli_dsp_init(&d, 96000.0);
 
-	double max_err_db = 0.0;
 	static const double extra_hz[3] = { 200.0, 900.0, 5000.0 };
-	for (int k = 0; k < 203; k++) {
-		double hz = (k < 200)
-			? (20.0 * pow(1000.0, (double)k / 199.0))
-			: extra_hz[k - 200];
-		double w = 2.0 * M_PI * hz / 96000.0;
-
-		/* Compute exact complex transfer of each of the 4 phase-aligned bands. */
-		double br[4], bi[4];
-		double rr = 1.0, ri = 0.0;
-		for (int i = 0; i < 3; i++) {
-			double lr, li, hr, hi;
-			lr4_eval_complex(&d.lim_xover.low[i],  w, &lr, &li);
-			lr4_eval_complex(&d.lim_xover.high[i], w, &hr, &hi);
-			cmul(rr, ri, lr, li, &br[i], &bi[i]);
-			double nrr, nri;
-			cmul(rr, ri, hr, hi, &nrr, &nri);
-			rr = nrr; ri = nri;
-		}
-		br[3] = rr; bi[3] = ri;
-
-		/* Allpass alignment: band 0 passes ap[1][0] & ap[2][0]; band 1 passes ap[2][1]. */
-		for (int i = 1; i < 3; i++) {
-			for (int b = 0; b < i; b++) {
-				double ar, ai, nr, ni;
-				biquad_eval_complex(&d.lim_xover.ap[i][b], w, &ar, &ai);
-				cmul(br[b], bi[b], ar, ai, &nr, &ni);
-				br[b] = nr; bi[b] = ni;
-			}
-		}
-
-		double sum_r = br[0] + br[1] + br[2] + br[3];
-		double sum_i = bi[0] + bi[1] + bi[2] + bi[3];
-		double mag_db = fabs(20.0 * log10(hypot(sum_r, sum_i)));
-		if (mag_db > max_err_db) max_err_db = mag_db;
-		assert(mag_db <= 0.05);
-	}
+	double max_err_db = xover_unity_err_db(&d.lim_xover, extra_hz, 96000.0, 0.05);
 	printf("[PASS] lr4_crossover_unity_flatness (20 Hz-20 kHz max_err=%.2e dB)\n", max_err_db);
 }
 
@@ -925,14 +774,14 @@ static void test_voleq_20ms_smoothing(void)
 	st.volume = 2.0f / 30.0f; /* L_eff = 10.0 */
 	cannoli_dsp_apply_state(&d, &st, 0);
 	cannoli_dsp_reset(&d);
-	assert(fabs(d.voleq_L_cur - 10.0) < 1e-6);
+	assert(fabs(d.ctl.voleq_cur - 10.0) < 1e-6);
 
 	/* Jump to step 3 (L_eff = 20.0): must glide over multiple frames, not jump in 1 frame. */
 	st.volume = 3.0f / 30.0f;
 	st.seq += 2;
 	cannoli_dsp_apply_state(&d, &st, 0);
-	assert(fabs(d.voleq_L_cur - 10.0) < 1e-6);
-	assert(fabs(d.voleq_L_target - 20.0) < 1e-6);
+	assert(fabs(d.ctl.voleq_cur - 10.0) < 1e-6);
+	assert(fabs(d.ctl.voleq_target - 20.0) < 1e-6);
 
 	float zero[768 * 2];
 	float out[768];
@@ -940,23 +789,23 @@ static void test_voleq_20ms_smoothing(void)
 
 	/* Frame 1 (8 ms): ~10 + 10 * (1 - exp(-8/20)) = ~13.30. */
 	cannoli_dsp_process_f32(&d, zero, out, 768);
-	double l1 = d.voleq_L_cur;
+	double l1 = d.ctl.voleq_cur;
 	assert(l1 > 12.5 && l1 < 14.0);
 
 	/* Frame 2 & 3: strictly advancing smoothly toward 20.0. */
 	cannoli_dsp_process_f32(&d, zero, out, 768);
-	double l2 = d.voleq_L_cur;
+	double l2 = d.ctl.voleq_cur;
 	cannoli_dsp_process_f32(&d, zero, out, 768);
-	double l3 = d.voleq_L_cur;
+	double l3 = d.ctl.voleq_cur;
 	assert(l2 > l1 + 1.0 && l3 > l2 + 0.8 && l3 < 18.5);
 
 	/* Settle within 30 frames (240 ms) to exact target 20.0. */
 	for (int b = 0; b < 30; b++)
 		cannoli_dsp_process_f32(&d, zero, out, 768);
-	assert(d.voleq_L_cur == 20.0);
+	assert(d.ctl.voleq_cur == 20.0);
 
 	printf("[PASS] voleq_20ms_smoothing (10.0 -> %.2f -> %.2f -> %.2f -> %.1f)\n",
-	       l1, l2, l3, d.voleq_L_cur);
+	       l1, l2, l3, d.ctl.voleq_cur);
 }
 
 static void test_bypass_toggle_clickfree(void)
@@ -1010,7 +859,7 @@ static void test_bypass_toggle_clickfree(void)
 			prev = out[i];
 		}
 	}
-	assert(d.bypass_active == 1);
+	assert(d.ctl.bypass_active == 1);
 	assert(max_step_on < 0.025);
 
 	/* Toggle bypass OFF mid-stream on active audio. */
@@ -1030,7 +879,7 @@ static void test_bypass_toggle_clickfree(void)
 			prev = out[i];
 		}
 	}
-	assert(d.bypass_active == 0);
+	assert(d.ctl.bypass_active == 0);
 	assert(max_step_off < 0.025);
 
 	printf("[PASS] bypass_toggle_clickfree (on_max_step=%.5f, off_max_step=%.5f)\n",

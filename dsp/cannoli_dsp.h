@@ -1,134 +1,74 @@
 /*
- * cannoli_dsp.h — Self-contained, malloc-free 96 kHz playback DSP for Echo Dot 5th Gen (cannoli).
+ * cannoli_dsp.h — Malloc-free 96 kHz playback DSP for Echo Dot 5th Gen (cannoli).
  *
- * Signal order (stereo 2-ch double-precision NEON processing, N = 768-sample / 8.0 ms frames,
- * summed to mono 0.5*(L+R) after limiters, with optional post-FBL ultrasound presence tone):
- *   1. Smooth Master Volume (C1 Fritsch-Butland monotone Hermite curve, 8 ms linear ramp)
+ * Signal order (stereo double precision, N = 768-sample / 8.0 ms frames, summed
+ * to mono 0.5*(L+R) after the limiters, with an optional post-FBL ultrasound tone):
+ *   1. Master Volume (C1 Fritsch-Butland monotone Hermite curve, 8 ms linear ramp)
  *   2. UserEQ (4 RBJ shelves, +/-6 dB) + SpeechCut (-9 dB @ 400 Hz low shelf)
- *   3. Continuous Click-Free VolEQ (2 RBJ shelves fitted at 96 kHz, smooth C1 staircase L_eff(x))
- *   4. Clean-Room 10-Section RBJ DriverEQ (96 kHz native)
- *   5. 4-Band MBLimiter (LR4 200/900/5000 Hz, 2 ms = 192-sample LA, 0 hold, 500/300/200/200 ms rel)
+ *   3. Continuous VolEQ (2 RBJ shelves fitted at 96 kHz, smooth C1 staircase level)
+ *   4. 10-Section RBJ DriverEQ (96 kHz native)
+ *   5. 4-Band MBLimiter (LR4 200/900/5000 Hz, 192-sample LA, 0 hold, 500/300/200/200 ms rel)
  *      + Thermal throttling (absolute dB caps: cool / -2 / -3 / -5 dB)
- *   6. Fullband Limiter (-0.1 dBFS, 1 ms = 96-sample LA, 24 ms = 3-frame hold, 8 ms rel)
- *      + Thermal throttling + USPD FBL throttling (-2.23 / -1.5 / -1.0 dB when ultrasound active)
- *   7. Mono Downmix: 0.5*(L+R)
+ *   6. Fullband Limiter (-0.1 dBFS, 96-sample LA, 3-frame hold, 8 ms rel)
+ *      + Thermal throttling + USPD headroom (-2.23 / -1.5 / -1.0 dB while ultrasound plays)
+ *   7. Mono Downmix 0.5*(L+R)
  *   8. Optional Post-FBL Ultrasound Presence Tone (24..44 kHz, 20 ms fade, headroom-matched)
  *      -> Clamped [-1, +1] S16_LE written identically to both L and R ETDM2 slots.
- *
- * All filter histories, 768-frame buffers, and look-ahead delays live statically
- * inside cannoli_dsp_t with zero runtime heap allocations.
  */
 #ifndef CANNOLI_DSP_H
 #define CANNOLI_DSP_H
 
-#include "echo_dsp_ctl.h"
-
-#include <stddef.h>
-#include <stdint.h>
+#include "edsp_core.h"
 
 #define CANNOLI_DSP_RATE        96000
-#define CANNOLI_DSP_CH          2
 #define CANNOLI_DSP_FRAME       768   /* 8.0 ms processing frame @ 96 kHz */
-#define CANNOLI_DSP_MAX_LA      192   /* 2.0 ms max look-ahead @ 96 kHz */
-#define CANNOLI_DSP_MAX_HIST    8     /* >= max(H)+1 (FBL H = 3 -> 4) */
+#define CANNOLI_DSP_MBL_LA      192   /* 2.0 ms MBL look-ahead */
+#define CANNOLI_DSP_FBL_LA      96    /* 1.0 ms FBL look-ahead */
 #define CANNOLI_DSP_DRIVER_SECS 10
 #define CANNOLI_DSP_VOLEQ_SECS  2
-#define CANNOLI_DSP_USEREQ_SECS 5     /* bass + mid(2) + treble + speech_cut */
-#define CANNOLI_DSP_BANDS       4
 #define CANNOLI_VOL_STEPS       30
 
-/* Stereo TDF-II biquad sharing identical coefficients for L and R (NEON float64x2_t ready). */
-typedef struct {
-	double b0, b1, b2, a1, a2;
-	_Alignas(16) double z1[CANNOLI_DSP_CH];
-	_Alignas(16) double z2[CANNOLI_DSP_CH];
-} cannoli_biquad2_t;
-
-typedef struct {
-	cannoli_biquad2_t a, b;
-} cannoli_lr4_t;
-
-typedef struct {
-	cannoli_lr4_t     low[CANNOLI_DSP_BANDS - 1];
-	cannoli_lr4_t     high[CANNOLI_DSP_BANDS - 1];
-	cannoli_biquad2_t ap[CANNOLI_DSP_BANDS - 1][CANNOLI_DSP_BANDS - 1];
-} cannoli_xover4_t;
-
-typedef struct {
-	double ceiling;      /* linear threshold */
-	double gain;         /* current running gain */
-	double m_target;     /* tracked attack/release target across look-ahead boundary */
-	double rel_r;        /* per-sample release multiplier: 0.37^(1000/(rel_ms*fs)) */
-	int    la_samples;   /* L: look-ahead delay in samples */
-	int    hold_frames;  /* H: hold length in frames */
-	int    hold_cnt;     /* frames held since last attack */
-	int    hist_len;     /* H + 1 */
-	int    hist_idx;
-	double hist[CANNOLI_DSP_MAX_HIST];
-	_Alignas(16) double delay[CANNOLI_DSP_MAX_LA][CANNOLI_DSP_CH];
-} cannoli_limiter_t;
+_Static_assert(CANNOLI_DSP_FRAME <= EDSP_MAX_FRAME, "frame exceeds EDSP_MAX_FRAME");
+_Static_assert(CANNOLI_DSP_MBL_LA <= EDSP_MAX_LA, "look-ahead exceeds EDSP_MAX_LA");
 
 typedef struct {
 	double sample_rate;
 
-	/* Precomputed C1 Fritsch-Butland monotone Hermite volume curve (no mutable globals). */
+	/* Precomputed Fritsch-Butland volume curve. */
 	double vol_y[CANNOLI_VOL_STEPS + 1];
 	double vol_d[CANNOLI_VOL_STEPS + 1];
 	double vol_nexp;
 
-	/* Smoothed master volume gain (linear) + target (8 ms linear ramp per frame). */
+	/* Master volume gain (linear) and its per-frame ramp target. */
 	double vol_gain;
 	double vol_target;
 
-	/* Cached control state for cheap change detection. */
-	float    last_vol;
-	float    last_bass;
-	float    last_mid;
-	float    last_treble;
-	uint32_t last_flags;
-	int      last_thermal;
+	edsp_ctl_t ctl;
 
-	/* 20 ms 1-pole smoothed VolEQ level (prevents zipper noise on abrupt dial jumps). */
-	double   voleq_L_cur;
-	double   voleq_L_target;
-	double   voleq_smooth_alpha;
-
-	/* Click-free bypass transition state (fade-out old path -> reset -> fade-in new path). */
-	int      bypass_active;
-	int      bypass_want;
-	int      bypass_fade_in;
-
-	/* Post-FBL ultrasound presence tone oscillator & 20 ms fade state. */
+	/* Post-FBL ultrasound oscillator and 20 ms fade. */
 	uint32_t us_want_hz;
 	uint32_t us_cur_hz;
-	int      us_fbl_active; /* non-zero while USPD FBL headroom throttle is engaged */
+	bool     us_fbl_active; /* FBL headroom throttle engaged */
 	double   us_target_amp;
 	double   us_gain;
 	double   us_fade_alpha;
 	double   us_phase;
 	double   us_phase_inc;
 
-	/* Stereo IIR stages (double precision, ARMv8 NEON float64x2_t when available). */
-	cannoli_biquad2_t usereq[CANNOLI_DSP_USEREQ_SECS];
-	cannoli_biquad2_t voleq[CANNOLI_DSP_VOLEQ_SECS];
-	cannoli_biquad2_t driver[CANNOLI_DSP_DRIVER_SECS];
+	edsp_biquad2_t usereq[EDSP_USEREQ_SECS];
+	edsp_biquad2_t voleq[CANNOLI_DSP_VOLEQ_SECS];
+	edsp_biquad2_t driver[CANNOLI_DSP_DRIVER_SECS];
 
-	/* Stereo-linked 4-band limiter + fullband limiter. */
-	cannoli_xover4_t  lim_xover;
-	cannoli_limiter_t band_lim[CANNOLI_DSP_BANDS];
-	cannoli_limiter_t full_lim;
+	edsp_xover4_t  lim_xover;
+	edsp_limiter_t band_lim[EDSP_BANDS];
+	edsp_limiter_t full_lim;
 
-	/* Fixed 768-sample framing FIFOs (arbitrary ALSA period sizes, constant 767-sample framing latency). */
-	float  in_fifo[CANNOLI_DSP_FRAME][CANNOLI_DSP_CH];
-	size_t in_fill;
-	float  out_fifo[CANNOLI_DSP_FRAME]; /* mono output ready to drain */
-	size_t out_read;
-	size_t out_avail;
+	edsp_io_t io;
 
-	/* Fixed 768-sample double-precision processing scratch buffers (off RT stack). */
-	_Alignas(16) double frame_lr[CANNOLI_DSP_FRAME][CANNOLI_DSP_CH];
-	_Alignas(16) double band_lr[CANNOLI_DSP_BANDS][CANNOLI_DSP_FRAME][CANNOLI_DSP_CH];
-	_Alignas(16) double lim_delayed[CANNOLI_DSP_FRAME][CANNOLI_DSP_CH];
+	/* Frame scratch kept off the RT stack. */
+	_Alignas(16) edsp_lr_t frame_lr[CANNOLI_DSP_FRAME];
+	_Alignas(16) edsp_lr_t band_lr[EDSP_BANDS * CANNOLI_DSP_FRAME];
+	_Alignas(16) edsp_lr_t lim_scratch[CANNOLI_DSP_FRAME];
 } cannoli_dsp_t;
 
 /* Continuous C1 Fritsch-Butland volume curve: x in [0, 1] -> gain in dB (-INFINITY at 0, 0 at 1). */

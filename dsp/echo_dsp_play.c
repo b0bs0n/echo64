@@ -12,6 +12,9 @@
  */
 #define _POSIX_C_SOURCE 200809L
 
+#include "cannoli_dsp.h"
+#include "churro_dsp.h"
+
 #include <alloca.h>
 #include <alsa/asoundlib.h>
 #include <errno.h>
@@ -25,6 +28,18 @@
 #define MAX_PERIOD_FRAMES 4096
 #define CHANNELS          2
 #define FRAME_BYTES       (CHANNELS * (int)sizeof(int16_t))
+
+/*
+ * Zero frames that push the last real sample out of the DSP: framing FIFO
+ * (frame - 1) + MBL + FBL look-ahead, rounded up to 256 frames.
+ */
+#define TAIL_FRAMES(frame, mbl_la, fbl_la) \
+	((((frame) - 1 + (mbl_la) + (fbl_la)) + 255) / 256 * 256)
+#define TAIL_48K TAIL_FRAMES(CHURRO_DSP_FRAME, CHURRO_DSP_LA, CHURRO_DSP_LA)
+#define TAIL_96K TAIL_FRAMES(CANNOLI_DSP_FRAME, CANNOLI_DSP_MBL_LA, CANNOLI_DSP_FBL_LA)
+_Static_assert(TAIL_48K == 768, "48 kHz tail flush changed");
+_Static_assert(TAIL_96K == 1280, "96 kHz tail flush changed");
+_Static_assert(TAIL_96K <= MAX_PERIOD_FRAMES, "tail flush exceeds the period buffer");
 
 static int16_t g_buf[MAX_PERIOD_FRAMES * CHANNELS];
 static volatile sig_atomic_t g_stop = 0;
@@ -182,12 +197,8 @@ int main(int argc, char **argv)
 	}
 
 	if (clean_eof && had_audio && !g_stop) {
-		/*
-		 * Flush DSP framing FIFO and limiter look-ahead tail before draining ALSA:
-		 *   48 kHz: 383 framing + 96 MBL + 96 FBL = 575 -> 768 frames
-		 *   96 kHz: 767 framing + 192 MBL + 96 FBL = 1055 -> 1280 frames
-		 */
-		const snd_pcm_uframes_t flush_frames = (want_rate >= 88200) ? 1280 : 768;
+		/* Flush the DSP framing FIFO and limiter look-ahead before draining ALSA. */
+		const snd_pcm_uframes_t flush_frames = (want_rate >= 88200) ? TAIL_96K : TAIL_48K;
 		memset(g_buf, 0, (size_t)flush_frames * FRAME_BYTES);
 		if (write_frames(pcm, g_buf, flush_frames) == 0)
 			snd_pcm_drain(pcm);
