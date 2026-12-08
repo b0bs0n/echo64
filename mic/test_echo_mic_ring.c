@@ -12,6 +12,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,6 +137,7 @@ static void test_ring_wrap_and_torn_read(void)
 
 typedef struct {
 	const char  *path;
+	int         *ready;
 	int         *done;
 	uint64_t     valid_reads;
 	uint64_t     overruns;
@@ -146,6 +148,7 @@ static void *stress_reader_fn(void *arg)
 	stress_reader_t *sr = (stress_reader_t *)arg;
 	echo_mic_ring_reader_t r;
 	assert(echo_mic_ring_reader_open(&r, sr->path, ECHO_MIC_RING_CLEAN) == 0);
+	__atomic_fetch_add(sr->ready, 1, __ATOMIC_RELEASE);
 	int16_t buf[320];
 	echo_mic_slot_hdr_t sh;
 	uint64_t cur = 0;
@@ -183,15 +186,19 @@ static void test_concurrent_stress(void)
 	assert(echo_mic_ring_writer_create(&w, tmpl, 0600, ECHO_MIC_RING_CLEAN,
 					   ECHO_MIC_FMT_S16_LE, 16000, 1, 2, 320, 16, 7) == 0);
 
+	int ready = 0;
 	int done = 0;
 	pthread_t th[4];
 	stress_reader_t sr[4];
 	for (int i = 0; i < 4; i++) {
 		memset(&sr[i], 0, sizeof(sr[i]));
 		sr[i].path = tmpl;
+		sr[i].ready = &ready;
 		sr[i].done = &done;
 		assert(pthread_create(&th[i], NULL, stress_reader_fn, &sr[i]) == 0);
 	}
+	while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < 4)
+		sched_yield();
 
 	int16_t buf[320];
 	for (uint64_t b = 0; b < 4000; b++) {
@@ -199,6 +206,8 @@ static void test_concurrent_stress(void)
 		for (int i = 0; i < 320; i++)
 			buf[i] = val;
 		(void)echo_mic_ring_write(&w, buf, 0, 0, 0, 0, 0, 0);
+		if ((b & 31u) == 0)
+			sched_yield();
 	}
 	__atomic_store_n(&done, 1, __ATOMIC_RELEASE);
 
