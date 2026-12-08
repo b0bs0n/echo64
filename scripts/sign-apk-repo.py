@@ -44,21 +44,22 @@ def split_gzip_streams(data: bytes) -> list[tuple[bytes, bytes]]:
     return streams
 
 
-def resign_apk(apk_path: Path, privkey: str, pubkey_name: str) -> None:
-    data = apk_path.read_bytes()
-    streams = split_gzip_streams(data)
+def apk_streams(apk_path: Path) -> tuple[tuple[bytes, bytes], tuple[bytes, bytes]]:
+    """Return the (gzip, tar) control and data streams, dropping a leading .SIGN.* stream."""
+    streams = split_gzip_streams(apk_path.read_bytes())
     if len(streams) < 2:
         raise ValueError(f"{apk_path}: expected at least 2 gzip streams, got {len(streams)}")
-
     with tarfile.open(fileobj=io.BytesIO(streams[0][1]), mode="r:") as tf:
         names = tf.getnames()
     if len(names) == 1 and names[0].startswith(".SIGN."):
         streams = streams[1:]
-
     if len(streams) != 2:
         raise ValueError(f"{apk_path}: expected control+data streams, got {len(streams)}")
+    return streams[0], streams[1]
 
-    ctrl_gz, data_gz = streams[0][0], streams[1][0]
+
+def resign_apk(apk_path: Path, privkey: str, pubkey_name: str) -> None:
+    (ctrl_gz, _), (data_gz, _) = apk_streams(apk_path)
     fd, tmp_ctrl = tempfile.mkstemp(prefix="apk-ctrl-", suffix=".tar.gz")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -100,19 +101,11 @@ def verify_echo64_keys_apk(apks: list[Path], expected_keys_dir: Path) -> None:
     if len(key_apks) != 1:
         raise ValueError(f"expected exactly 1 echo64-keys-*.apk, found {len(key_apks)}: {key_apks}")
 
-    streams = split_gzip_streams(key_apks[0].read_bytes())
-    if len(streams) < 2:
-        raise ValueError(f"{key_apks[0]}: expected at least 2 gzip streams")
-    with tarfile.open(fileobj=io.BytesIO(streams[0][1]), mode="r:") as tf:
-        names = tf.getnames()
-    if len(names) == 1 and names[0].startswith(".SIGN."):
-        streams = streams[1:]
-    if len(streams) != 2:
-        raise ValueError(f"{key_apks[0]}: expected control+data streams, got {len(streams)}")
-    _reject_apk_scripts(key_apks[0], streams[0][1])
+    (_, ctrl_tar), (_, data_tar) = apk_streams(key_apks[0])
+    _reject_apk_scripts(key_apks[0], ctrl_tar)
 
     packaged: dict[str, bytes] = {}
-    with tarfile.open(fileobj=io.BytesIO(streams[1][1]), mode="r:") as tf:
+    with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as tf:
         for member in tf.getmembers():
             norm = member.name.removeprefix("./")
             if not norm.startswith("etc/apk/keys/"):
@@ -148,19 +141,11 @@ def verify_echo64_boot_apks(apks: list[Path], expected_boot_dir: Path) -> None:
         if len(boot_apks) != 1:
             raise ValueError(f"expected exactly 1 {prefix}*.apk, found {len(boot_apks)}: {boot_apks}")
 
-        streams = split_gzip_streams(boot_apks[0].read_bytes())
-        if len(streams) < 2:
-            raise ValueError(f"{boot_apks[0]}: expected at least 2 gzip streams")
-        with tarfile.open(fileobj=io.BytesIO(streams[0][1]), mode="r:") as tf:
-            names = tf.getnames()
-        if len(names) == 1 and names[0].startswith(".SIGN."):
-            streams = streams[1:]
-        if len(streams) != 2:
-            raise ValueError(f"{boot_apks[0]}: expected control+data streams, got {len(streams)}")
-        _reject_apk_scripts(boot_apks[0], streams[0][1])
+        (_, ctrl_tar), (_, data_tar) = apk_streams(boot_apks[0])
+        _reject_apk_scripts(boot_apks[0], ctrl_tar)
 
         packaged_fit: bytes | None = None
-        with tarfile.open(fileobj=io.BytesIO(streams[1][1]), mode="r:") as tf:
+        with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as tf:
             for member in tf.getmembers():
                 norm = member.name.removeprefix("./")
                 if member.isdir():

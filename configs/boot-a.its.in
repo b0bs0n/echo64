@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+@cannoli@ * U-Boot FIT source for flashable slot A (boot_a, max 13.04 MiB / 0xD0B000).
+@churro@ * U-Boot FIT source for flashable Echo Pop (churro) slot A (boot_a, max 13.04 MiB / 0xD0B000).
+ *
+@cannoli@ * Pairs with system_a SquashFS (Alpine v3.25 aarch64, up to 125.02 MiB).
+@cannoli@ *
+@cannoli@ * Memory layout (verified against U-Boot loadaddr=0x41000000 and fastboot
+@cannoli@ * buffer 0x47000000):
+@cannoli@ *   - FIT staged by U-Boot ubi read at 0x41000000..0x41d0b000 (~11.6 MiB, max 13.04 MiB)
+@cannoli@ *   - kernel-1 uncompressed Image at 0x40200000 (~10.2 MiB file excluding BSS -> ends ~0x40c40000 < 0x41000000)
+@cannoli@ *   - fdt-1 DTB at 0x46000000 (clear of ATF 0x42fc0000..0x43340000 and ramoops 0x44400000)
+@cannoli@ *   - ramdisk-1 (~1.4 MiB switch_root initramfs + early mt7663 fw) at 0x52000000
+@cannoli@ *     (clear of fastboot 0x47000000 and HiFi5 DSP carveout 0x50000000..0x50f00000)
+@cannoli@ *
+@cannoli@ * Includes all 15 stock U-Boot #loadcfg configuration names so every Echo Dot 5
+@cannoli@ * revision (HVT/EVT/DVT/PVT, aluminum/plastic, normal/recovery, conf-1) matches.
+@churro@ * Pairs with system_a SquashFS (Alpine v3.25 aarch64).
+@churro@ * Includes all churro U-Boot #loadcfg configuration names (conf-1, proto..pvt-doe,
+@churro@ * plus -recovery variants).
+ */
+
+/dts-v1/;
+
+/ {
+	description = "@BOARD@ Linux 6.12.120 arm64 + Alpine 3.25 flash boot_a FIT";
+	#address-cells = <1>;
+
+	images {
+		kernel-1 {
+			description = "Linux 6.12.120 arm64 Image";
+			data = /incbin/("../out/Image-alpine");
+			type = "kernel";
+			arch = "arm64";
+			os = "linux";
+			compression = "none";
+			load = <0x40200000>;
+			entry = <0x40200000>;
+			hash-1 { algo = "sha256"; };
+		};
+
+		fdt-1 {
+			description = "mt8519-amazon-@BOARD@";
+			data = /incbin/("../out/mt8519-amazon-@BOARD@-flash.dtb");
+			type = "flat_dt";
+			arch = "arm64";
+			compression = "none";
+			load = <0x46000000>;
+			hash-1 { algo = "sha256"; };
+		};
+
+		ramdisk-1 {
+			description = "Alpine 3.25 UBI SquashFS switch_root initramfs (zstd)";
+			data = /incbin/("../out/initramfs-boot-a.cpio.zst");
+			type = "ramdisk";
+			arch = "arm64";
+			os = "linux";
+			compression = "none";
+			load = <0x52000000>;
+			hash-1 { algo = "sha256"; };
+		};
+	};
+
+	configurations {
+		default = "@BOARD@-@DEFAULT@";
+
+@CONFIGS@
+	};
+};

@@ -1,5 +1,5 @@
 From: Louis <louis@dnge.de>
-Subject: [PATCH 16/16] mt8519: wire MT8519 clk, pinctrl, gpio, leds, regulator, and ASoC into Kconfig/Makefile
+Subject: [PATCH 16/20] mt8519: wire MT8519 clk, pinctrl, gpio, leds, regulator, and ASoC into Kconfig/Makefile
 
 Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
 ---
@@ -86,7 +86,7 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
 +	depends on I2C
 +	select GPIOLIB_IRQCHIP
 +	help
-+	  GPIO and IRQ expander driver for Amazon Echo Dot 5th Gen CPLD.
++	  GPIO and IRQ expander driver for the CPLD on MT8519 Echo boards.
 --- a/drivers/gpio/Makefile
 +++ b/drivers/gpio/Makefile
 @@ -204,3 +204,5 @@
@@ -169,12 +169,10 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
  config SND_SOC_ES83XX_DSM_COMMON
  	depends on ACPI
  	tristate
-@@ -2602,3 +2610,13 @@
+@@ -2602,3 +2610,11 @@
  	tristate "Qualcomm TX Macro in LPASS(Low Power Audio SubSystem)"
- 
+
  endmenu
-+# Insert into sound/soc/codecs/Kconfig after the SND_SOC_AK5558 block,
-+# and add "imply SND_SOC_AK5704" to the SND_SOC_ALL_CODECS list.
 +
 +config SND_SOC_AK5704
 +	tristate "AKM AK5704 4-channel microphone ADC"
@@ -194,23 +192,19 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
  obj-$(CONFIG_SND_SOC_ES7241)	+= snd-soc-es7241.o
  obj-$(CONFIG_SND_SOC_ES83XX_DSM_COMMON)    += snd-soc-es83xx-dsm-common.o
  obj-$(CONFIG_SND_SOC_ES8311)    += snd-soc-es8311.o
-@@ -822,3 +824,7 @@
- 
+@@ -822,3 +824,6 @@
+
  # Mux
  obj-$(CONFIG_SND_SOC_SIMPLE_MUX)	+= snd-soc-simple-mux.o
-+# Insert into sound/soc/codecs/Makefile: the first line next to
-+# snd-soc-ak5558-y, the second next to the SND_SOC_AK5558 obj- line.
++
 +snd-soc-ak5704-y := ak5704.o
 +obj-$(CONFIG_SND_SOC_AK5704)	+= snd-soc-ak5704.o
 --- a/sound/soc/mediatek/Kconfig
 +++ b/sound/soc/mediatek/Kconfig
-@@ -318,3 +318,36 @@
+@@ -318,3 +318,33 @@
  	  boards with the MT6357 PMIC codec.
  	  Select Y if you have such device.
  	  If unsure select "N".
-+# Insert into sound/soc/mediatek/Kconfig before the SND_SOC_MT8183 block.
-+# Also add to sound/soc/mediatek/Makefile:
-+#   obj-$(CONFIG_SND_SOC_MT8519) += mt8519/
 +
 +config SND_SOC_MT8519
 +	tristate "ASoC support for Mediatek MT8519 chip"
@@ -237,8 +231,8 @@ Add Kconfig and Makefile entries for the MT8519 drop-in drivers.
 +	select SND_SOC_TLV320ADCX140
 +	help
 +	  This adds the ASoC machine driver for MT8519 boards with an
-+	  ETDM speaker amplifier (MAX98396 or TAS2764) and an ETDM
-+	  microphone ADC (AK5704 or TLV320ADCx140).
++	  ETDM speaker amplifier (MAX98396, TAS2764 or TAS5805M) and
++	  ETDM microphone ADCs (AK5704, TLV320ADCx140 or ES7243L).
 +	  Select Y if you have such device.
 +	  If unsure select "N".
 --- a/sound/soc/mediatek/Makefile

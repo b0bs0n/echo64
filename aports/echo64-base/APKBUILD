@@ -62,68 +62,10 @@ build() {
 }
 
 check() {
-	# Unit-test atomic LEB-3 slot switching and hash verification on synthetic cannoli & churro images
-	python3 - "$builddir/echo64-slot-ctl" << 'PY'
-import hashlib, subprocess, sys, tempfile
-
-ctl = sys.argv[1]
-UBOOT_SIZE = 1032192
-PAYLOAD_OFF = 0xCC
-SLOT_A_I1, SLOT_A_I2 = bytes.fromhex("01020054"), bytes.fromhex("81010054")
-BOARDS = {
-    "cannoli": (988520, 0xF16BC, PAYLOAD_OFF + 0xD5634, PAYLOAD_OFF + 0xD5644),
-    "churro":  (982128, 0xEFDC4, PAYLOAD_OFF + 0xD5254, PAYLOAD_OFF + 0xD5264),
-}
-
-for board, (pay_len, hash_off, i1_off, i2_off) in BOARDS.items():
-    img = bytearray(UBOOT_SIZE)
-    img[0:4] = b"\xd0\x0d\xfe\xed"
-    img[i1_off:i1_off + 4] = SLOT_A_I1
-    img[i2_off:i2_off + 4] = SLOT_A_I2
-    img[hash_off:hash_off + 32] = hashlib.sha256(img[PAYLOAD_OFF:PAYLOAD_OFF + pay_len]).digest()
-
-    with tempfile.NamedTemporaryFile(suffix=".img") as tf:
-        tf.write(img)
-        tf.flush()
-
-        out = subprocess.check_output([ctl, "status", "--file", tf.name, "--board", board], text=True)
-        assert out.startswith("a "), out
-
-        out = subprocess.check_output([ctl, "check", "--file", tf.name, "--board", board], text=True)
-        assert "Preflight OK" in out and "default=slot a" in out, out
-
-        subprocess.check_call([ctl, "set", "b", "--file", tf.name, "--board", board])
-        out = subprocess.check_output([ctl, "status", "--file", tf.name, "--board", board], text=True)
-        assert out.startswith("b "), out
-
-        # Verify no-op when already on b
-        subprocess.check_call([ctl, "set", "b", "--file", tf.name, "--board", board])
-
-        # Switch back to a and assert exact original byte equality
-        subprocess.check_call([ctl, "set", "a", "--file", tf.name, "--board", board])
-        tf.seek(0)
-        assert tf.read() == bytes(img), f"{board} roundtrip mismatch"
-
-        # Corrupt hash-1 and verify both check and set refuse
-        bad = bytearray(img)
-        bad[hash_off] ^= 0xFF
-        tf.seek(0)
-        tf.write(bad)
-        tf.flush()
-        assert subprocess.run([ctl, "check", "--file", tf.name, "--board", board]).returncode != 0
-        assert subprocess.run([ctl, "set", "b", "--file", tf.name, "--board", board]).returncode != 0
-
-        # Corrupt branch pair with valid hash and verify check refuses
-        bad_br = bytearray(img)
-        bad_br[i1_off:i1_off + 4] = b"\x00\x00\x00\x00"
-        bad_br[hash_off:hash_off + 32] = hashlib.sha256(bad_br[PAYLOAD_OFF:PAYLOAD_OFF + pay_len]).digest()
-        tf.seek(0)
-        tf.write(bad_br)
-        tf.flush()
-        assert subprocess.run([ctl, "check", "--file", tf.name, "--board", board]).returncode != 0
-
-print("echo64-slot-ctl unit tests passed for cannoli and churro!")
-PY
+	# Slot switching on synthetic images plus C <-> scripts/echo64lib.py board table parity
+	ECHO64_SLOT_CTL_BIN="$builddir/echo64-slot-ctl" \
+		python3 "$(_src_root)/scripts/tests/test_slot_ctl.py" \
+		TestSlotCtlBehavior TestBoardTableParity
 }
 
 package() {

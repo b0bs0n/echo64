@@ -282,26 +282,26 @@ static bool find_ubi_volume(const char *vol_name, char *dev_out, size_t dev_cap,
 	while ((de = readdir(dir)) != NULL) {
 		if (strncmp(de->d_name, "ubi0_", 5) != 0)
 			continue;
-		char path[256], val[64];
-		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%s/name", de->d_name);
+		char path[512], val[64];
+		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%.255s/name", de->d_name);
 		if (!read_text_file(path, val, sizeof(val)) || strcmp(val, vol_name) != 0)
 			continue;
 
-		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%s/data_bytes", de->d_name);
+		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%.255s/data_bytes", de->d_name);
 		if (!read_text_file(path, val, sizeof(val)))
 			break;
 		*data_bytes_out = (uint32_t)strtoul(val, NULL, 10);
 
-		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%s/usable_eb_size", de->d_name);
+		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%.255s/usable_eb_size", de->d_name);
 		if (!read_text_file(path, val, sizeof(val)))
 			break;
 		*leb_size_out = (uint32_t)strtoul(val, NULL, 10);
 
-		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%s/type", de->d_name);
+		snprintf(path, sizeof(path), "/sys/class/ubi/ubi0/%.255s/type", de->d_name);
 		if (!read_text_file(path, vol_type_out, vol_type_cap) || vol_type_out[0] == '\0')
 			snprintf(vol_type_out, vol_type_cap, "unknown");
 
-		snprintf(dev_out, dev_cap, "/dev/%s", de->d_name);
+		snprintf(dev_out, dev_cap, "/dev/%.120s", de->d_name);
 		found = true;
 		break;
 	}

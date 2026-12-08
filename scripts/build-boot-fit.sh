@@ -108,6 +108,54 @@ fetch_verified() {
 	fi
 }
 
+# Render configs/boot-a.its.in for one board. Lines tagged @<board>@ are kept
+# (tag stripped) only for that board; @CONFIGS@ expands to conf-1 plus every
+# bootloader #loadcfg name and its -recovery twin.
+render_its() {
+	case "$1" in
+		cannoli)
+			its_default="pvt-aluminum"
+			its_loadcfgs="hvt evt-aluminum evt-plastic dvt-aluminum dvt-plastic pvt-aluminum pvt-plastic"
+			;;
+		churro)
+			its_default="pvt"
+			its_loadcfgs="proto hvt hvt-doe1 hvt-doe2 evt evt-1.1 dvt dvt-doe pvt pvt-doe"
+			;;
+	esac
+	awk -v board="$1" -v def="${its_default}" -v loadcfgs="${its_loadcfgs}" '
+		function conf(name, what) {
+			printf "\t\t%s {\n", name
+			printf "\t\t\tdescription = \"%s Linux 6.12 + Alpine 3.25 (%s)\";\n", board, what
+			printf "\t\t\tkernel = \"kernel-1\"; fdt = \"fdt-1\"; ramdisk = \"ramdisk-1\";\n"
+			printf "\t\t};\n"
+		}
+		match($0, /^@[a-z]+@/) {
+			tag = substr($0, 2, RLENGTH - 2)
+			if (tag != "cannoli" && tag != "churro") {
+				printf "ERROR: unknown board tag @%s@ in boot-a.its.in\n", tag > "/dev/stderr"
+				exit 1
+			}
+			if (tag != board)
+				next
+			$0 = substr($0, RLENGTH + 1)
+		}
+		$0 == "@CONFIGS@" {
+			conf("conf-1", "conf-1")
+			n = split(loadcfgs, v, " ")
+			for (i = 1; i <= n; i++) {
+				conf(board "-" v[i], v[i])
+				conf(board "-" v[i] "-recovery", v[i] "-recovery")
+			}
+			next
+		}
+		{
+			gsub(/@BOARD@/, board)
+			gsub(/@DEFAULT@/, def)
+			print
+		}
+	' "${WORK_ROOT}/configs/boot-a.its.in"
+}
+
 # 1. Fetch & SHA-256 verify upstream Linux 6.12 tarball and MT7663 firmware
 KERNEL_TAR="${CACHE_DIR}/linux-${LINUX_VER}.tar.xz"
 FW_PR2H="${CACHE_DIR}/mt7663pr2h-${FW_TAG}.bin"
@@ -221,7 +269,8 @@ for board in ${BOARDS}; do
 	else
 		KBUILD="${BUILD_DIR}/kbuild-${board}"
 		mkdir -p "${KBUILD}"
-		cp "${WORK_ROOT}/configs/${board}-612-full.defconfig" "${KBUILD}/.config"
+		cat "${WORK_ROOT}/configs/mt8519-612-base.config" \
+			"${WORK_ROOT}/configs/${board}-612.fragment" > "${KBUILD}/.config"
 		make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 olddefconfig >/dev/null
 		make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 -j"${JOBS}" Image
 
@@ -265,7 +314,7 @@ for board in ${BOARDS}; do
 	fi
 	echo "[boot] ${board} DTB pre-flight passed (ubi0 verified, all BL2/reserve partitions read-only)."
 
-	cp "${WORK_ROOT}/configs/${board}-612-boot-a.its" "${BUILD_DIR}/fit/configs/${board}-612-boot-a.its"
+	render_its "${board}" > "${BUILD_DIR}/fit/configs/${board}-612-boot-a.its"
 
 	FIT_OUT="${OUT_DIR}/${board}-612-boot-a.itb"
 	mkimage -f "${BUILD_DIR}/fit/configs/${board}-612-boot-a.its" "${FIT_OUT}" >/dev/null

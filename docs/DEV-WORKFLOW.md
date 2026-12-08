@@ -44,7 +44,7 @@ On a fresh upstream Linux `6.12.120` tree at `/work/src/linux-6.12`:
 ```bash
 podman run --rm -v "$PWD":/work echo64:24.04 bash -c '
   set -euo pipefail
-  cp /work/configs/cannoli-612-full.defconfig /work/out/kbuild-p3/.config
+  cat /work/configs/mt8519-612-base.config /work/configs/cannoli-612.fragment > /work/out/kbuild-p3/.config
   make -C /work/src/linux-6.12 O=/work/out/kbuild-p3 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
   # Check newly modified drivers with W=1 (must be 0 warnings)

@@ -1,0 +1,4 @@
+# cannoli-only options, appended to mt8519-612-base.config.
+CONFIG_LOCALVERSION="-cannoli"
+CONFIG_DEFAULT_HOSTNAME="cannoli"
+CONFIG_TSL2540=y
