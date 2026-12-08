@@ -191,24 +191,17 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 	bool wake_en = ctrl->enable_wake && !want_muted && g_loaded_model_gen > 0 && !g_model_parse_err;
 	async_pipeline_set_ctrl(&g_fl_async, wake_en, echo_mic_clamp_threshold(ctrl->wake_threshold));
 
-	/* Track playback reference presence (1 s holdover). */
+	/* Track playback reference presence (1 s holdover) using FlushLock's smoothed ref_peak_rms.
+	 * Report canceling to echod only once smoothed ref exceeds -40 dBFS (rms > 0.01),
+	 * where residual echo can perturb wake scores; quiet playback (-55..-42 dBFS) is already
+	 * canceled below the mic floor by FlushLock and should not trigger playingSlack. */
 	double ref_eff[ECHO_MIC_CLEAN_BLOCK];
-	double ref_sum2 = 0.0;
 	if (ref_valid) {
 		memcpy(ref_eff, ref_320, sizeof(ref_eff));
-		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++)
-			ref_sum2 += ref_eff[i] * ref_eff[i];
 	} else {
 		memset(ref_eff, 0, sizeof(ref_eff));
 	}
-	if ((ref_sum2 / (double)ECHO_MIC_CLEAN_BLOCK) > 0.25e-7) {
-		g_ref_hold_samples = 16000;
-	} else if (g_ref_hold_samples > 0) {
-		g_ref_hold_samples -= (int)ECHO_MIC_CLEAN_BLOCK;
-		if (g_ref_hold_samples < 0)
-			g_ref_hold_samples = 0;
-	}
-	bool canceling = (g_ref_hold_samples > 0);
+	bool canceling = false;
 
 	/* Fast-path mute + clean OLA resume without wiping learned background covariance R_bg. */
 	if (want_muted && !g_was_muted) {
@@ -277,6 +270,15 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 			memmove(g_out_q, g_out_q + ECHO_MIC_CLEAN_BLOCK,
 				(size_t)g_out_q_len * sizeof(float));
 	}
+
+	if (!want_muted && ref_valid && g_fl_pipe.ref_peak_rms > 0.01) {
+		g_ref_hold_samples = 16000;
+	} else if (g_ref_hold_samples > 0) {
+		g_ref_hold_samples -= (int)ECHO_MIC_CLEAN_BLOCK;
+		if (g_ref_hold_samples < 0)
+			g_ref_hold_samples = 0;
+	}
+	canceling = (g_ref_hold_samples > 0);
 
 	AsyncPipelineMeta st;
 	async_pipeline_meta(&g_fl_async, &st);

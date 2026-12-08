@@ -64,6 +64,8 @@ typedef struct {
     int ww_stride;
     double ww_th;
     int64_t last_ref_wake_sample;
+    bool scan_active;
+    double recent_scan_peak;
 } AsyncWWTrigMsg;
 
 /* Bounded ring indices; every access holds the ring's mutex. */
@@ -173,6 +175,7 @@ typedef struct {
     DOAEstimate bg_last_doa;
     int64_t bg_last_any_trigger_sample;
     int64_t bg_last_lock_activity_sample;
+    int64_t bg_last_wake_sample;
     int64_t bg_reject_window_sample;
     int bg_reject_count;
     AsyncHopPacket bg_pkt_scratch;
@@ -184,6 +187,7 @@ typedef struct {
     bool rww_was_active;
     int ww_handoff_hops;
     int playback_nm_streak;
+    double ww_recent_scan_peak;
     int64_t ww_last_ref_wake_sample;
     int64_t ww_last_ref_near_sample;
 } AsyncPipelineContext;
@@ -352,6 +356,7 @@ static void async_ww_handle(AsyncPipelineContext *ctx, const AsyncWWPacket *pkt)
                 free(ctx->dyn_model);
             }
             ctx->dyn_model = swap_m;
+            ctx->ww_recent_scan_peak = 0.0;
         } else {
             mww_model_free(swap_m);
             free(swap_m);
@@ -390,6 +395,7 @@ static void async_ww_handle(AsyncPipelineContext *ctx, const AsyncWWPacket *pkt)
     memset(&l_ww_trig, 0, sizeof(l_ww_trig));
 
     bool run_lww = false;
+    bool scan_active = false;
     int64_t hop_start_cursor = pkt->sample_cursor - STFT_H;
     if (hop_start_cursor < 0) hop_start_cursor = 0;
 
@@ -400,6 +406,7 @@ static void async_ww_handle(AsyncPipelineContext *ctx, const AsyncWWPacket *pkt)
             wakeword_reset_stream(&p->wakeword, pkt->sample_cursor);
             ctx->ww_was_quiet = true;
             ctx->ww_handoff_hops = 0;
+            ctx->ww_recent_scan_peak = 0.0;
         }
         p->wakeword.sample_cursor = pkt->sample_cursor;
         if (p->cfg.enable_locked_wakeword) {
@@ -415,9 +422,18 @@ static void async_ww_handle(AsyncPipelineContext *ctx, const AsyncWWPacket *pkt)
             p->wakeword.sample_cursor = hop_start_cursor;
             /* Keep warm 1-beam detector overlapping ~1.5 s while 8 scan beams initialize. */
             ctx->ww_handoff_hops = 96;
+            ctx->ww_recent_scan_peak = 0.0;
         }
+        scan_active = (ctx->ww_handoff_hops == 0);
         for (int i = 0; i < STFT_H * B; i++) scan_hop_d[i] = (double)pkt->scan_hop[i];
         ww_rc = wakeword_feed_hop(&p->wakeword, scan_hop_d, STFT_H, scores, &ww_trig);
+        double hop_scan_max = 0.0;
+        for (int b = 0; b < B; b++) {
+            if (scores[b] > hop_scan_max) hop_scan_max = scores[b];
+            if (p->wakeword.last_p_mean[b] > hop_scan_max) hop_scan_max = p->wakeword.last_p_mean[b];
+        }
+        double decayed = ctx->ww_recent_scan_peak * 0.90;
+        ctx->ww_recent_scan_peak = (hop_scan_max > decayed) ? hop_scan_max : decayed;
         if (p->cfg.enable_locked_wakeword && (pkt->is_locked || ctx->ww_handoff_hops > 0)) {
             if (!ctx->lww_was_active) {
                 wakeword_reset_stream(&p->locked_wakeword, hop_start_cursor);
@@ -430,9 +446,9 @@ static void async_ww_handle(AsyncPipelineContext *ctx, const AsyncWWPacket *pkt)
     ctx->lww_was_active = run_lww;
 
     /* Playback-only reference-channel MWW veto (~0% CPU in quiet, ~3% during playback):
-     * flags device-played wake words (podcasts/TV/self-replies) so Guard 1 can retire its
-     * blind -10.5 dBFS barge-in veto safely. */
-    if (pkt->ref_peak_rms > 0.01 && p->ref_wakeword.model && p->ref_wakeword.model->valid) {
+     * flags device-played wake words (podcasts/TV/self-replies) down to low listening volumes
+     * (-56.5 dBFS ref) so Guard 1 can retire its blind -10.5 dBFS barge-in veto safely. */
+    if (pkt->ref_peak_rms > 0.0015 && p->ref_wakeword.model && p->ref_wakeword.model->valid) {
         if (!ctx->rww_was_active) {
             wakeword_reset_stream(&p->ref_wakeword, hop_start_cursor);
         }
@@ -454,12 +470,12 @@ static void async_ww_handle(AsyncPipelineContext *ctx, const AsyncWWPacket *pkt)
 
     {
         /* Report genuine sliding-window p_mean (excluding speculative zero-tail flush probes).
-         * During active playback (ref_peak_rms > 0.04, > -28 dBFS), require spatial
+         * During active playback (ref_peak_rms > 0.002, > -54 dBFS), require spatial
          * corroboration across two adjacent scan beams (or locked beam + scan support) and
          * two consecutive hops while suppressing reference-channel wake echoes, so single-beam
          * shelf/wall music reflections do not falsely trip near-miss volume ducking. */
         double peak_s = 0.0;
-        bool loud_playback = (pkt->ref_peak_rms > 0.04);
+        bool loud_playback = (pkt->ref_peak_rms > 0.002);
         bool ref_near_veto = loud_playback &&
             ((pkt->sample_cursor - ctx->ww_last_ref_near_sample) <= (int64_t)(0.65 * (double)p->sr));
         if (pkt->quiet_idle) {
@@ -528,6 +544,8 @@ static void async_ww_handle(AsyncPipelineContext *ctx, const AsyncWWPacket *pkt)
             ? p->wakeword.model->input_stride : 3;
         ctx->m21_trig.ww_th = p->wakeword.cfg.threshold;
         ctx->m21_trig.last_ref_wake_sample = ctx->ww_last_ref_wake_sample;
+        ctx->m21_trig.scan_active = scan_active;
+        ctx->m21_trig.recent_scan_peak = ctx->ww_recent_scan_peak;
         pthread_mutex_unlock(&ctx->m21_mu);
     }
 }
@@ -645,6 +663,7 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
     memset(&doa, 0, sizeof(doa));
 
     bool ref_wake_veto = (msg->sample_cursor - msg->last_ref_wake_sample) <= (int64_t)(0.65 * (double)p->sr);
+    bool scan_veto_lww = false;
 
     if (msg->has_ww) {
         int sw = (msg->ww_sw > 0) ? msg->ww_sw : p->cfg.wakeword.mww_sliding_window_size;
@@ -667,7 +686,7 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
             s, &p->cfg, &msg->ww_trig, &doa,
             ctx->bg_is_locked, &ctx->bg_last_doa, msg->ref_peak_rms,
             msg->ww_th, ref_wake_veto,
-            &commit_lock, &doa_rep
+            &commit_lock, &doa_rep, &scan_veto_lww
         );
 
         if (!guard_ok) {
@@ -691,20 +710,27 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
             }
             ctx->bg_last_any_trigger_sample = msg->sample_cursor;
             ctx->bg_last_lock_activity_sample = msg->sample_cursor;
+            ctx->bg_last_wake_sample = msg->sample_cursor;
             ltrig = async_locked_trigger(&msg->ww_trig, msg->ww_trig.beam_idx, doa_rep->azimuth_deg);
             trig_fired = true;
         }
     }
 
-    /* Fallback: Dedicated Locked-Target Beam (or quiet-idle omni beam) Wake-Word Trigger */
+    /* Fallback: Dedicated Locked-Target Beam (or quiet-idle omni beam) Wake-Word Trigger.
+     * Never bypass a Guard 1/2 scan veto; while all 8 scan beams are warm & active, require
+     * scan-beam corroboration so RES-gated residual echo or a stale locked beam cannot fire alone. */
     if (!trig_fired
         && !ref_wake_veto
+        && !scan_veto_lww
         && msg->has_lww
         && (msg->sample_cursor - ctx->bg_last_any_trigger_sample) >= refr_samps) {
         double ref_peak_db = 20.0 * log10(msg->ref_peak_rms + 1e-12);
+        double min_scan_corr = (ref_peak_db > -56.0) ? 0.45 : 0.35;
+        bool scan_corroborated = !msg->scan_active || (msg->recent_scan_peak >= min_scan_corr);
         if (ctx->bg_is_locked
+            && scan_corroborated
             && ref_peak_db <= -3.0
-            && (ref_peak_db <= -28.0
+            && (ref_peak_db <= -40.0
                 || (ref_peak_db <= -18.0 && msg->l_ww_trig.score >= 0.88)
                 || msg->l_ww_trig.score >= 0.91)) {
             const DOAEstimate *prev = &ctx->bg_last_doa;
@@ -720,9 +746,10 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
             }
             ctx->bg_last_any_trigger_sample = msg->sample_cursor;
             ctx->bg_last_lock_activity_sample = msg->sample_cursor;
+            ctx->bg_last_wake_sample = msg->sample_cursor;
             ltrig = async_locked_trigger(&msg->l_ww_trig, -1, prev->azimuth_deg);
             trig_fired = true;
-        } else if (!ctx->bg_is_locked && ref_peak_db <= -28.0) {
+        } else if (!ctx->bg_is_locked && !msg->scan_active && ref_peak_db <= -28.0) {
             doa = spatial_lock_from_external_trigger(s);
             if (doa.confidence >= 0.16) {
                 commit_lock = true;
@@ -731,6 +758,7 @@ static void async_bg_handle_trigger(AsyncPipelineContext *ctx, const AsyncWWTrig
             }
             ctx->bg_last_any_trigger_sample = msg->sample_cursor;
             ctx->bg_last_lock_activity_sample = msg->sample_cursor;
+            ctx->bg_last_wake_sample = msg->sample_cursor;
             ltrig = async_locked_trigger(&msg->l_ww_trig, -1, doa.azimuth_deg);
             trig_fired = true;
         }
@@ -792,16 +820,24 @@ static void async_bg_handle(AsyncPipelineContext *ctx, const AsyncHopPacket *pkt
             ctx->bg_is_locked = true;
             ctx->bg_last_doa = fdoa;
             ctx->bg_last_lock_activity_sample = pkt->sample_cursor;
+            ctx->bg_last_wake_sample = pkt->sample_cursor;
             async_bg_publish_lock_payload(ctx, &fdoa, ASYNC_LOCK_COMMIT);
             published = force_freeze = true;
             fprintf(stderr, "[LOCK-EXT] doa=%.1f conf=%.3f\n", fdoa.azimuth_deg, fdoa.confidence);
         }
-    } else if (ctx->bg_is_locked && pkt->quiet_idle &&
-               pkt->ref_peak_rms < 0.01 &&
-               (pkt->sample_cursor - ctx->bg_last_lock_activity_sample) >= (int64_t)15 * p->sr) {
-        /* Expire stale spatial lock after 15 s without wake/on-axis speech once the room
-         * is quiet (never mid-playback or mid-interferer where dropping w_locked loses
-         * the active spatial null and RES postfilter). */
+    } else if (ctx->bg_is_locked && !pkt->freeze_bg &&
+               ((pkt->quiet_idle && pkt->ref_peak_rms < 0.0015 &&
+                 (pkt->sample_cursor - ctx->bg_last_lock_activity_sample) >= (int64_t)15 * p->sr) ||
+                (pkt->ref_peak_rms < 0.0015 &&
+                 ((pkt->on_axis_hangover == 0 &&
+                   (pkt->sample_cursor - ctx->bg_last_wake_sample) >= (int64_t)30 * p->sr &&
+                   (pkt->sample_cursor - ctx->bg_last_lock_activity_sample) >= (int64_t)15 * p->sr) ||
+                  (pkt->sample_cursor - ctx->bg_last_wake_sample) >= (int64_t)45 * p->sr)) ||
+                (pkt->ref_peak_rms >= 0.0015 &&
+                 (pkt->sample_cursor - ctx->bg_last_wake_sample) >= (int64_t)60 * p->sr))) {
+        /* Expire stale spatial locks: 15 s in quiet idle, 30-45 s in non-silent idle rooms
+         * (so ambient chatter cannot pin a stale lock indefinitely), and 60 s during continuous
+         * playback without a wake. */
         ctx->bg_is_locked = false;
         if (!lock_pending) {
             async_bg_publish_lock(ctx, ASYNC_LOCK_UNLOCK);
@@ -906,6 +942,7 @@ static int async_pipeline_start(AsyncPipelineContext *ctx, VoiceIsolationPipelin
     memset(ctx, 0, sizeof(*ctx));
     ctx->pipe = pipe;
     ctx->bg_last_any_trigger_sample = -(int64_t)10 * pipe->sr;
+    ctx->bg_last_wake_sample = -(int64_t)10 * pipe->sr;
     ctx->bg_freeze_until_sample = -1;
     ctx->ww_last_ref_wake_sample = -(int64_t)10 * pipe->sr;
     ctx->ww_last_ref_near_sample = -(int64_t)10 * pipe->sr;
@@ -1166,16 +1203,17 @@ static bool async_pipeline_process_hop(
     }
 
     /* 6. Stage 6: Causal output 115 Hz sub-bass HPF + AGC.
-     * During idle playback without active wake/on-axis speech, widen floor_headroom so
-     * nonlinear cabinet/shelf residual echo stays ~-40 dBFS instead of being boosted to
-     * -24 dBFS (which trips downstream stop/VAD detectors), while full gain engages
-     * immediately on wake or on-axis speech. */
+     * During idle playback (down to low listening volumes > -56.5 dBFS ref) without active
+     * wake/on-axis speech, widen floor_headroom and cap idle gain (+36 dB internal / +16 dB net)
+     * so residual echo stays ~-40 dBFS instead of tripping downstream stop/VAD detectors,
+     * while full gain engages immediately on wake or on-axis speech. */
     double target_clean[STFT_H];
     hpf2_process_interleaved(&p->out_hp, target_raw, target_clean, STFT_H);
     if (p->cfg.enable_output_agc) {
-        bool echo_idle_agc = (p->ref_peak_rms > 0.025) && !freeze_bg && (s->on_axis_hangover == 0);
+        bool echo_idle_agc = (p->ref_peak_rms > 0.0015) && !freeze_bg && (s->on_axis_hangover == 0);
         agc_process_block_ex(&p->out_agc, target_clean, iso_agc_out, STFT_H, (double)STFT_H,
-                             echo_idle_agc ? 10.0 : 0.0);
+                             echo_idle_agc ? 10.0 : 0.0,
+                             echo_idle_agc ? 63.1 : 0.0);
     } else {
         for (int i = 0; i < STFT_H; i++) iso_agc_out[i] = (float)target_clean[i];
     }

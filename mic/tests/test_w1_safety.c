@@ -721,6 +721,109 @@ static void test_lock_channel(void)
 	echo_mic_fl_deinit();
 }
 
+/* ==================== Test 5: low-volume playback, lww corroboration & stale-lock expiry ==================== */
+
+static void test_playback_and_lww_guards(void)
+{
+	CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CHURRO) == 0, "init churro");
+	static double mics[ECHO_MIC_CLEAN_BLOCK * MAX_MICS];
+	static double ref[ECHO_MIC_CLEAN_BLOCK];
+	int16_t out[ECHO_MIC_CLEAN_BLOCK];
+	echo_mic_fl_out_t meta;
+	echo_mic_fl_ctrl_t ctrl;
+	memset(&ctrl, 0, sizeof(ctrl));
+	ctrl.aec_adapt = 1;
+	ctrl.leveling = 1;
+	ctrl.mic_gain_db = 20;
+
+	/* 1. Low-volume playback (-50 dBFS ref): canceling stays off (no premature playingSlack)
+	 *    while idle output AGC stays capped (<= +16.5 dB net at 20 dB HW PGA). */
+	uint64_t t = 0;
+	for (int b = 0; b < 60; b++) {
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++, t++) {
+			double ph = (double)t / 16000.0;
+			double r = 0.0045 * sin(2.0 * M_PI * 440.0 * ph); /* ~-50 dBFS rms */
+			ref[i] = r;
+			for (int m = 0; m < MAX_MICS; m++)
+				mics[i * MAX_MICS + (uint32_t)m] = 0.25 * r + 0.0004 * rng_unit();
+		}
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+	}
+	CHECK((meta.clean_flags & ECHO_MIC_CLN_CANCELING) == 0,
+	      "low-vol (-50 dBFS) unexpectedly set CANCELING (ref_peak_rms=%.5f)", g_fl_pipe.ref_peak_rms);
+	CHECK(meta.gain_db <= 16.5f,
+	      "low-vol idle AGC gain %.2f dB exceeded cap", (double)meta.gain_db);
+
+	/* 2. Louder playback (-26 dBFS ref) sets CANCELING cleanly. */
+	for (int b = 0; b < 25; b++) {
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++, t++) {
+			double ph = (double)t / 16000.0;
+			double r = 0.07 * sin(2.0 * M_PI * 440.0 * ph); /* ~-26 dBFS rms */
+			ref[i] = r;
+			for (int m = 0; m < MAX_MICS; m++)
+				mics[i * MAX_MICS + (uint32_t)m] = 0.25 * r + 0.0004 * rng_unit();
+		}
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+	}
+	CHECK((meta.clean_flags & ECHO_MIC_CLN_CANCELING) != 0,
+	      "loud playback (-26 dBFS) did not set CANCELING");
+
+	/* 3. Locked-beam fallback requires scan corroboration when scan_active, and never
+	 *    bypasses a Guard 1 self-echo veto. */
+	g_fl_async.bg_is_locked = true;
+	g_fl_async.bg_last_doa.azimuth_deg = 120.0;
+	g_fl_async.bg_last_doa.confidence = 0.6;
+	g_fl_async.bg_last_any_trigger_sample = 0;
+	g_fl_async.has_pending_trig = false;
+
+	AsyncWWTrigMsg msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.valid = true;
+	msg.has_lww = true;
+	msg.l_ww_trig.valid = true;
+	msg.l_ww_trig.from_flush = true;
+	msg.l_ww_trig.score = 0.96;
+	msg.sample_cursor = 100 * 16000;
+	msg.ref_peak_rms = 0.005; /* -46 dBFS playback */
+	msg.last_ref_wake_sample = 0;
+	msg.ww_th = 0.85;
+	msg.scan_active = true;
+	msg.recent_scan_peak = 0.20; /* uncorroborated RES echo spike */
+	async_bg_handle_trigger(&g_fl_async, &msg);
+	CHECK(!g_fl_async.has_pending_trig, "uncorroborated lww fired while scan_active");
+
+	/* Corroborated lww fires normally. */
+	msg.recent_scan_peak = 0.60;
+	async_bg_handle_trigger(&g_fl_async, &msg);
+	CHECK(g_fl_async.has_pending_trig, "corroborated lww failed to fire");
+
+	/* 4. Stale lock expires after 45 s without a wake even in non-silent ambient sound
+	 *    (and after 60 s during continuous playback). */
+	echo_mic_fl_reset_queues();
+	g_fl_pipe.ref_peak_rms = 1e-8;
+	g_fl_pipe.spatial.is_locked = true;
+	g_fl_async.bg_is_locked = true;
+	g_fl_async.bg_last_wake_sample = g_fl_pipe.sample_cursor - (int64_t)50 * 16000;
+	g_fl_async.bg_last_lock_activity_sample = g_fl_pipe.sample_cursor;
+	g_fl_async.bg_freeze_until_sample = -1;
+	g_fl_pipe.bg_freeze_until_sample = -1;
+	for (int b = 0; b < 5; b++) {
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+			ref[i] = 0.0;
+			for (int m = 0; m < MAX_MICS; m++)
+				mics[i * MAX_MICS + (uint32_t)m] = 0.015 * rng_unit(); /* non-silent room */
+		}
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+	}
+	CHECK(!g_fl_async.bg_is_locked && !g_fl_pipe.spatial.is_locked,
+	      "stale spatial lock did not expire (bg=%d rt=%d ref=%.5f cur=%lld wake=%lld)",
+	      g_fl_async.bg_is_locked, g_fl_pipe.spatial.is_locked, g_fl_pipe.ref_peak_rms,
+	      (long long)g_fl_pipe.sample_cursor, (long long)g_fl_async.bg_last_wake_sample);
+
+	printf("playback/lww/stale-lock guards: OK\n");
+	echo_mic_fl_deinit();
+}
+
 int main(void)
 {
 	printf("sizeof: VoiceIsolationPipeline=%zu AsyncPipelineContext=%zu MWWModel=%zu\n",
@@ -728,6 +831,7 @@ int main(void)
 	CHECK(sizeof(MWWModel) < 256u * 1024u, "MWWModel is %zu bytes (>= 256 KB)", sizeof(MWWModel));
 	test_counter_wrap();
 	test_lock_channel();
+	test_playback_and_lww_guards();
 	test_tflite();
 	if (g_fail) {
 		printf("test_w1_safety: FAILED\n");

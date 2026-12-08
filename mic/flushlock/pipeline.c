@@ -218,17 +218,19 @@ static bool pipeline_eval_scan_guards(
     double live_ww_threshold,
     bool ref_wake_veto,
     bool *commit_lock_out,
-    const DOAEstimate **doa_to_report
+    const DOAEstimate **doa_to_report,
+    bool *veto_lww_out
 ) {
     int M = s->M;
     int B = cfg->beamformer.num_scan_beams;
+    if (veto_lww_out) *veto_lww_out = false;
 
     /* Guard 1: Device Self-Reply / Reference Wake Veto / Echo-Space Cosine Guard */
     double ref_peak_db = 20.0 * log10(ref_peak_rms + 1e-12);
     bool is_self_echo = ref_wake_veto;
     if (!is_self_echo && (ref_peak_db > -3.0 || (ref_peak_db > -18.0 && s->echo_resid_updates <= 10))) {
         is_self_echo = true;
-    } else if (!is_self_echo && ref_peak_db > -28.0 && s->echo_resid_updates > 10) {
+    } else if (!is_self_echo && ref_peak_db > -42.0 && s->echo_resid_updates > 10) {
         double cos_sum = 0.0;
         int cos_cnt = 0;
         for (int f = 0; f < STFT_F; f++) {
@@ -250,7 +252,7 @@ static bool pipeline_eval_scan_guards(
             cos_cnt++;
         }
         int n_eval = (cos_cnt + 3) / 4;
-        double cos_lim = (ref_peak_db > -18.0) ? 0.85 : 0.88;
+        double cos_lim = (ref_peak_db > -18.0) ? 0.85 : ((ref_peak_db > -28.0) ? 0.88 : 0.90);
         if (n_eval > 0 && (cos_sum / (double)n_eval) > cos_lim) {
             is_self_echo = true;
         }
@@ -333,6 +335,9 @@ static bool pipeline_eval_scan_guards(
         }
     }
 
+    if (veto_lww_out && (is_self_echo || is_rear_lobe_fa)) {
+        *veto_lww_out = true;
+    }
     return false;
 }
 

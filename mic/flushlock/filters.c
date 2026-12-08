@@ -135,7 +135,7 @@ static void agc_init(CausalAGC *a, AGCConfig cfg) {
     agc_reset(a);
 }
 
-static void agc_process_block_ex(CausalAGC *a, const double *x, float *out, int n, double ref_n, double floor_hr_override) {
+static void agc_process_block_ex(CausalAGC *a, const double *x, float *out, int n, double ref_n, double floor_hr_override, double max_gain_override) {
     if (n <= 0) return;
     double sum2 = 0.0;
     for (int i = 0; i < n; i++) sum2 += x[i] * x[i];
@@ -193,7 +193,8 @@ static void agc_process_block_ex(CausalAGC *a, const double *x, float *out, int 
         g_alpha = (ref_n > 0.0 && ref_n != (double)n) ? pow(0.7, (double)n / ref_n) : 0.7;
     }
 
-    double desired = clamp_d(a->cfg.target_rms / denom, a->min_gain, a->max_gain);
+    double eff_max_gain = (max_gain_override > 0.0 && max_gain_override < a->max_gain) ? max_gain_override : a->max_gain;
+    double desired = clamp_d(a->cfg.target_rms / denom, a->min_gain, eff_max_gain);
     double g0 = a->gain;
     double g1 = g_alpha * g0 + (1.0 - g_alpha) * desired;
     a->gain = g1;
@@ -212,7 +213,7 @@ static void agc_process_block_ex(CausalAGC *a, const double *x, float *out, int 
 }
 
 static void agc_process_block_scaled(CausalAGC *a, const double *x, float *out, int n, double ref_n) {
-    agc_process_block_ex(a, x, out, n, ref_n, 0.0);
+    agc_process_block_ex(a, x, out, n, ref_n, 0.0, 0.0);
 }
 
 #endif /* ECHO_FILTERS_C */
