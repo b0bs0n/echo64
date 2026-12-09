@@ -92,17 +92,21 @@ def assemble_board(name: str, cfg: dict) -> dict:
                 ["zig", "ld.lld", "-T", str(ld_script), "--oformat=binary", str(obj), "-o", str(raw)]
             )
             code = raw.read_bytes()
-        elif shutil.which("aarch64-linux-gnu-gcc") and shutil.which("aarch64-linux-gnu-ld"):
+        elif shutil.which("aarch64-linux-gnu-gcc") and shutil.which("aarch64-linux-gnu-ld") and shutil.which("aarch64-linux-gnu-objcopy"):
             subprocess.check_call(
                 ["aarch64-linux-gnu-gcc", "-c", *defines, str(SRC_ASM), "-o", str(obj)]
             )
             subprocess.check_call(
-                ["aarch64-linux-gnu-ld", "-T", str(ld_script), "--oformat=binary", str(obj), "-o", str(raw)]
+                ["aarch64-linux-gnu-ld", "-T", str(ld_script), str(obj), "-o", str(elf)]
+            )
+            subprocess.check_call(
+                ["aarch64-linux-gnu-objcopy", "-O", "binary", "-j", ".text", str(elf), str(raw)]
             )
             code = raw.read_bytes()
-        elif shutil.which("gcc") and shutil.which("ld") and subprocess.check_output(["uname", "-m"]).strip() == b"aarch64":
+        elif shutil.which("gcc") and shutil.which("ld") and shutil.which("objcopy") and subprocess.check_output(["uname", "-m"]).strip() == b"aarch64":
             subprocess.check_call(["gcc", "-c", *defines, str(SRC_ASM), "-o", str(obj)])
-            subprocess.check_call(["ld", "-T", str(ld_script), "--oformat=binary", str(obj), "-o", str(raw)])
+            subprocess.check_call(["ld", "-T", str(ld_script), str(obj), "-o", str(elf)])
+            subprocess.check_call(["objcopy", "-O", "binary", "-j", ".text", str(elf), str(raw)])
             code = raw.read_bytes()
         else:
             raise SystemExit("error: install zig or aarch64-linux-gnu-gcc to assemble uboot-buttons.S")
