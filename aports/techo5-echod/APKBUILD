@@ -9,7 +9,7 @@ pkgdesc="TECHO5 64-bit echod daemon for echo64 (board-selected via install_if)"
 url="https://github.com/HuskerMinion/techo5"
 arch="aarch64"
 license="GPL-3.0-only"
-depends="echo64-base"
+depends="echo64-base techo5-models"
 makedepends="go"
 subpackages="
 	$pkgname-cannoli
@@ -19,6 +19,7 @@ options="!check !strip"
 source="
 	30-echod.sh
 	30-echod-stop.sh
+	techo5-addons.conf
 "
 
 build() {
@@ -40,6 +41,8 @@ build() {
 }
 
 package() {
+	install -Dm644 "$srcdir/techo5-addons.conf" \
+		"$pkgdir/etc/dbus-1/system.d/techo5-addons.conf"
 	install -Dm755 "$srcdir/30-echod.sh" \
 		"$pkgdir/etc/echo64/services.d/30-echod.sh"
 	install -Dm755 "$srcdir/30-echod-stop.sh" \

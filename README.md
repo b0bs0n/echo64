@@ -30,7 +30,7 @@ Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** 
 | **ALS (`cannoli`)** | Out-of-tree IIO `drivers/iio/light/tsl2540.c` (`in_intensity{0,1}_raw`, `calibscale`, `integration_time`) | Verified |
 | **Thermal** | `mt8519-thermal` (`cpu-thermal`) with OP-TEE eFuse calibration | Verified |
 | **USB Console** | Mainline `mtu3` + `phy-mtk-tphy` CDC-ACM `/dev/ttyGS0` (unauthenticated root recovery shell) | Verified |
-| **Streaming & Voice** | AirPlay 2 (`techo5-shairport-sync` + `techo5-nqptp` + `avahi`), 64-bit `echod` | Verified |
+| **Streaming & Voice** | AirPlay 2 + classic fallback (`techo5-shairport-sync` + `techo5-nqptp` + `shairport-sync` + `avahi`), Spotify Connect (`techo5-librespot`), pinned wake word models (`techo5-models`), 64-bit `echod`, optional `techo5-aec` & `techo5-tailscale` | Verified |
 | **Packaging & OTA** | Signed Alpine 3.25 `apk` repo (`aports/`), on-device RAM A/B SquashFS rebuild (`echo64-ota`), atomic `UBI_IOCEBCH` LEB-3 slot switcher (`echo64-slot-ctl`) | Verified on `churro` |
 
 ### Playback DSP Architecture (`dsp/`)
@@ -52,7 +52,7 @@ The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously insid
 ### Known Gaps / Not Tested Yet
 
 - **Alternate board SKUs (wired, need physical HW test):** `TAS2764`, `TLV320ADC5140`, `TLV320ADC5120`, `LP5036`, `AW21018`.
-- **Optional TECHO5 helpers not bundled yet:** `techo5-librespot` (Spotify Connect), `techo5-aec` (`webrtc-audio-processing-1`), captive-portal AP (`hostapd`/`dnsmasq`) + `iptables` firewall.
+- **Kernel firewall & captive-portal hotspot:** `configs/mt8519-612-base.config` does not yet enable `CONFIG_IP_NF_IPTABLES` / `CONFIG_IP6_NF_IPTABLES` / `CONFIG_NF_CONNTRACK` / `CONFIG_NETFILTER_XT_MATCH_{STATE,RECENT}`, so `techo5-firewall` is omitted (running it without kernel `xt_recent` would disable AirPlay 2); captive-portal hotspot (`hostapd`/`dnsmasq`) is also disabled in upstream `echod` for `cannoli`/`churro` (`here_cannoli.go`).
 - **Unwired hardware:** Echo Dot 5 **with Clock** 7-segment LED matrix, tap-to-snooze accelerometer.
 
 ---
@@ -61,8 +61,8 @@ The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously insid
 
 Every push to `main` builds, verifies, signs (in an isolated `apk-signing` environment), and publishes:
 
-- **Signed Alpine 3.25 (`aarch64`) `apk` repository:** `https://b0bs0n.github.io/echo64/apk/v3.25` (includes all `echo64-*`, `echo64-boot-*`, `techo5-airplay2`, and `techo5-echod-*` packages, signed with [keys/echo64-2026.rsa.pub](keys/echo64-2026.rsa.pub)).
-- **Rolling prebuilt flash images:** [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) — `system-{cannoli,churro}-{base,techo5}.sqfs` (~13 MiB `base`, ~34 MiB `techo5`), `{cannoli,churro}-612-boot-a.itb` (~11 MiB), `SHA256SUMS`, and `SHA256SUMS.sig`.
+- **Signed Alpine 3.25 (`aarch64`) `apk` repository:** `https://b0bs0n.github.io/echo64/apk/v3.25` (includes all `echo64-*`, `echo64-boot-*`, `techo5-models`, `techo5-airplay2`, `techo5-librespot`, `techo5-aec`, `techo5-tailscale`, and `techo5-echod-*` packages, signed with [keys/echo64-2026.rsa.pub](keys/echo64-2026.rsa.pub)).
+- **Rolling prebuilt flash images:** [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) — `system-{cannoli,churro}-{base,techo5}.sqfs` (~13 MiB `base`, ~38.5 MiB `techo5`), `{cannoli,churro}-612-boot-a.itb` (~11 MiB), `SHA256SUMS`, and `SHA256SUMS.sig`.
 
 Verify downloaded release images against the public key committed in git before flashing:
 
@@ -152,7 +152,7 @@ See [aports/README.md](aports/README.md) for package inventory, release signing/
 
 ## Layout & License
 
-- `aports/`, `keys/`, `configs/`, `dts/`, `dsp/`, `mic/`, `patches/mt8519-612/` (0001–0020 + drivers), `patches/airplay2/`, `scripts/`, `docs/` (`INSTALL.md`, `DEV-WORKFLOW.md`).
-- Licensed under **GPL-2.0-only** ([LICENSE](LICENSE)); third-party notices in [NOTICE](NOTICE) and [LICENSES/MIT](LICENSES/MIT).
+- `aports/`, `keys/`, `configs/`, `dts/`, `dsp/`, `mic/`, `patches/mt8519-612/` (0001–0020 + drivers), `patches/airplay2/`, `patches/librespot/`, `scripts/`, `docs/` (`INSTALL.md`, `DEV-WORKFLOW.md`).
+- Licensed under **GPL-2.0-only** ([LICENSE](LICENSE)); third-party notices in [NOTICE](NOTICE), [LICENSES/MIT](LICENSES/MIT), and [LICENSES/Apache-2.0](LICENSES/Apache-2.0).
 
 *Amazon, Echo, Echo Dot, Echo Pop, and Alexa are trademarks of Amazon.com, Inc. or its affiliates. MediaTek is a trademark of MediaTek Inc. Independent community project, not affiliated with or endorsed by Amazon or MediaTek.*

@@ -31,8 +31,8 @@ CORE_PKGS="echo64-keys echo64-firmware-mt7663 echo64-base echo64-dsp echo64-mic 
 
 if [ $# -gt 0 ]; then
 	if [ "$1" = "all" ]; then
-		PKGS="${CORE_PKGS} techo5-airplay2"
-		[ -n "${TECHO5_SRC:-}" ] && PKGS="${PKGS} techo5-echod"
+		PKGS="${CORE_PKGS} techo5-models techo5-airplay2 techo5-librespot techo5-tailscale"
+		[ -n "${TECHO5_SRC:-}" ] && PKGS="${PKGS} techo5-echod techo5-aec"
 		if [ -f "${ECHO64_BOOT_DIR:-${WORK_ROOT}/out}/cannoli-612-boot-a.itb" ] && \
 		   [ -f "${ECHO64_BOOT_DIR:-${WORK_ROOT}/out}/churro-612-boot-a.itb" ]; then
 			PKGS="${PKGS} echo64-boot"
@@ -50,7 +50,7 @@ if [ "$(uname -m)" != "aarch64" ]; then
 	exit 1
 fi
 
-mkdir -p "${CACHE_DIR}/apk" "${CACHE_DIR}/distfiles" "${CACHE_DIR}/go-cache" "${CACHE_DIR}/gomod-cache"
+mkdir -p "${CACHE_DIR}/apk" "${CACHE_DIR}/distfiles" "${CACHE_DIR}/go-cache" "${CACHE_DIR}/gomod-cache" "${CACHE_DIR}/cargo-home"
 
 # Compute build-time makedepends union for requested packages so abuild -d runs cleanly once
 BUILD_TOOLS="alpine-sdk sudo python3 linux-headers alsa-lib-dev alsa-plugins"
@@ -59,7 +59,13 @@ for pkg in ${PKGS}; do
 		techo5-airplay2)
 			BUILD_TOOLS="${BUILD_TOOLS} autoconf automake avahi-dev libconfig-dev libgcrypt-dev libplist-dev libplist-util libsodium-dev libtool openssl-dev pkgconf popt-dev soxr-dev util-linux-dev xxd"
 			;;
-		techo5-echod)
+		techo5-librespot)
+			BUILD_TOOLS="${BUILD_TOOLS} cargo patch rust"
+			;;
+		techo5-aec)
+			BUILD_TOOLS="${BUILD_TOOLS} pkgconf webrtc-audio-processing-1-dev"
+			;;
+		techo5-echod|techo5-tailscale)
 			BUILD_TOOLS="${BUILD_TOOLS} go"
 			;;
 	esac
@@ -82,7 +88,11 @@ pkg_inputs() {
 		echo64-mic) echo "aports/echo64-mic mic" ;;
 		echo64-board) echo "aports/echo64-board" ;;
 		echo64-boot) echo "aports/echo64-boot configs dts patches/mt8519-612 scripts/build-boot-fit.sh scripts/stage1-init.sh scripts/reboot-bootloader-arm64.S" ;;
+		techo5-models) echo "aports/techo5-models" ;;
 		techo5-airplay2) echo "aports/techo5-airplay2 patches/airplay2" ;;
+		techo5-librespot) echo "aports/techo5-librespot patches/librespot" ;;
+		techo5-aec) echo "aports/techo5-aec" ;;
+		techo5-tailscale) echo "aports/techo5-tailscale" ;;
 		# _techo5_commit lives in the APKBUILD, so bumping the pin bumps pkgrel
 		techo5-echod) echo "aports/techo5-echod" ;;
 		*) return 1 ;;
@@ -225,6 +235,7 @@ for pkg in ${PKGS}; do
 		export ECHO64_BOOT_DIR='${ECHO64_BOOT_DIR:-${WORK_ROOT}/out}'
 		export GOCACHE='${CACHE_DIR}/go-cache'
 		export GOMODCACHE='${CACHE_DIR}/gomod-cache'
+		export CARGO_HOME='${CACHE_DIR}/cargo-home'
 		cd '${pdir}'
 		abuild checksum
 		abuild -d -f

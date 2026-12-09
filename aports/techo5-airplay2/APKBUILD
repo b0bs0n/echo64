@@ -8,7 +8,7 @@ pkgdesc="AirPlay 2 shairport-sync and nqptp (SHM ABI locked) for TECHO5 on echo6
 url="https://github.com/mikebrady/shairport-sync"
 arch="aarch64"
 license="MIT AND GPL-2.0-only"
-depends="avahi dbus"
+depends="avahi dbus shairport-sync"
 makedepends="
 	autoconf
 	automake

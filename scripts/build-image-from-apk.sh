@@ -68,10 +68,10 @@ PKGS="echo64-board-${TARGET_DEVICE}"
 case "${PROFILE}" in
 	base) ;;
 	techo5)
-		PKGS="${PKGS} echo64-bluetooth techo5-airplay2 techo5-echod"
+		PKGS="${PKGS} echo64-bluetooth techo5-airplay2 techo5-librespot techo5-echod"
 		;;
 	full)
-		PKGS="${PKGS} echo64-bluetooth echo64-debug techo5-airplay2 techo5-echod"
+		PKGS="${PKGS} echo64-bluetooth echo64-debug techo5-airplay2 techo5-librespot techo5-aec techo5-tailscale techo5-echod"
 		;;
 	*)
 		echo "ERROR: unknown PROFILE '${PROFILE}' (expected: base | techo5 | full)" >&2

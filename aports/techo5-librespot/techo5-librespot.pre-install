@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+grep -q '^streaming:' /etc/group 2>/dev/null || addgroup -g 88 -S streaming 2>/dev/null || echo 'streaming:x:88:' >> /etc/group
+grep -q '^streaming:' /etc/passwd 2>/dev/null || adduser -u 88 -G streaming -S -D -H -h /var/empty -s /sbin/nologin streaming 2>/dev/null || echo 'streaming:x:88:88:streaming:/var/empty:/sbin/nologin' >> /etc/passwd
+
+if ! grep -q '^inet:' /etc/group 2>/dev/null; then
+	echo 'inet:x:3003:avahi,streaming' >> /etc/group
+else
+	addgroup streaming inet 2>/dev/null || true
+	addgroup avahi inet 2>/dev/null || true
+fi

@@ -13,9 +13,13 @@ Native `aarch64` Alpine Linux 3.25 `APKBUILD` recipes for composing `echo64` Squ
 | `echo64-mic` | `echo-micd` (unified UL9 capture + FlushLock v2 NEON AEC/BF), `echo-mic-ctl`, `libasound_module_pcm_echo_mic.so`, and service/shutdown hooks. |
 | `echo64-board` (`-cannoli`, `-churro`) | Mutually exclusive board profiles pulling `echo64-base`, board DSP (`40-echo64-dsp.conf`), `echo64-mic` (`41-echo64-mic.conf`), and installing `/etc/alsa/conf.d/50-echo64.conf` (`asym` default routing). |
 | `echo64-bluetooth` | Optional Bluetooth A2DP speaker stack (`bluez`, `bluez-btmgmt`, `bluez-alsa`, `dbus`) + runtime `/data` persistence hook. |
-| `echo64-debug` | Optional diagnostics metapackage (`htop`, `nano`, `curl`, `less`, `file`, `i2c-tools`, `usbutils`, `fastfetch`). |
-| `techo5-airplay2` | AirPlay 2 `techo5-shairport-sync` 5.6.3 (static minimal FFmpeg ALAC/AAC) + `techo5-nqptp` 1.2.9 (SHM ABI verified) + `dbus`/`avahi` + `streaming`/`inet` user/group + runtime `/usr/local/bin/techo5-*` symlinks. |
-| `techo5-echod` (`-cannoli`, `-churro`) | Board-agnostic `techo5-echod` meta + board-specific Go binaries (`GOTOOLCHAIN=local`) auto-selected via `install_if`, plus service/shutdown hooks. |
+| `echo64-debug` | Optional diagnostics metapackage (`bluez-btmon`, `htop`, `nano`, `curl`, `less`, `file`, `i2c-tools`, `usbutils`, `fastfetch`). |
+| `techo5-models` | Pinned microWakeWord v2 wake word models and manifests (11 words, SHA-256 verified) under `/usr/share/techo5/models/` + first-boot seeding hook (`25-techo5-models.sh`). |
+| `techo5-airplay2` | AirPlay 2 `techo5-shairport-sync` 5.6.3 (static minimal FFmpeg ALAC/AAC) + `techo5-nqptp` 1.2.9 (SHM ABI verified) + classic `shairport-sync` fallback + `dbus`/`avahi` + `streaming`/`inet` user/group + runtime `/usr/local/bin/techo5-*` symlinks. |
+| `techo5-librespot` | Spotify Connect `techo5-librespot` 0.8.0 (with `--volume-fifo` patch, pure-Rust Avahi + rustls) + `dbus`/`avahi` + `streaming`/`inet` user/group + runtime `/usr/local/bin/techo5-librespot` symlink. |
+| `techo5-aec` | Optional WebRTC AudioProcessing echo canceller helper (`techo5-aec`, linked against Alpine's `webrtc-audio-processing-1`) + runtime `/usr/local/bin/techo5-aec` symlink. |
+| `techo5-tailscale` | Optional size-trimmed static Tailscale daemon (`tailscaled` 1.102.4 with `ts_omit_*` tags) + runtime `/usr/local/bin/tailscaled` symlink. |
+| `techo5-echod` (`-cannoli`, `-churro`) | Board-agnostic `techo5-echod` meta (depends on `techo5-models`, ships `/etc/dbus-1/system.d/techo5-addons.conf`) + board-specific Go binaries (`GOTOOLCHAIN=local`) auto-selected via `install_if`, plus service/shutdown hooks. |
 | `echo64-boot` (`-cannoli`, `-churro`) | Signed Linux 6.12.120 `boot.itb` FIT packages built by `scripts/build-boot-fit.sh` and staged into a temp dir by `echo64-ota upgrade` / `--with-boot` (never installed into `system_<slot>`). |
 
 ## Local Build (`aarch64` container)

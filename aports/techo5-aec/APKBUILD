@@ -1,0 +1,53 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=techo5-aec
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="Optional WebRTC AudioProcessing echo canceller helper for TECHO5 on echo64"
+url="https://github.com/HuskerMinion/techo5"
+arch="aarch64"
+license="GPL-3.0-only"
+depends="webrtc-audio-processing-1"
+makedepends="
+	musl-dev
+	pkgconf
+	python3
+	webrtc-audio-processing-1-dev
+"
+source="05-techo5-aec.sh"
+
+build() {
+	if [ -z "${TECHO5_SRC:-}" ] || [ ! -f "${TECHO5_SRC}/tools/aec/techo5-aec.cpp" ]; then
+		error "Set TECHO5_SRC=/path/to/techo5 checkout when building techo5-aec"
+		return 1
+	fi
+	mkdir -p "$builddir"
+	# shellcheck disable=SC2046
+	g++ -mcpu=cortex-a55 -O2 -std=c++17 \
+		-o "$builddir/techo5-aec" \
+		"${TECHO5_SRC}/tools/aec/techo5-aec.cpp" \
+		$(pkg-config --cflags --libs webrtc-audio-processing-1)
+}
+
+check() {
+	# Feed one 20 ms 16 kHz block (320 mic + 320 ref S16_LE = 1280 bytes) and verify 640 bytes out.
+	python3 - "$builddir/techo5-aec" <<'PY'
+import subprocess, sys
+
+p = subprocess.run(
+    [sys.argv[1], "--aec", "low", "--ns", "low"],
+    input=b"\x00" * 1280,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    check=True,
+    timeout=10,
+)
+assert len(p.stdout) == 640, f"expected 640 output bytes, got {len(p.stdout)}"
+assert b"techo5-aec: ready" in p.stderr, f"unexpected stderr: {p.stderr!r}"
+PY
+}
+
+package() {
+	install -Dm755 "$builddir/techo5-aec" "$pkgdir/usr/bin/techo5-aec"
+	install -Dm755 "$srcdir/05-techo5-aec.sh" \
+		"$pkgdir/etc/echo64/services.d/05-techo5-aec.sh"
+}

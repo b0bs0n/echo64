@@ -1,0 +1,112 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=techo5-models
+pkgver=20260113
+pkgrel=0
+pkgdesc="Pinned microWakeWord v2 wake word models and manifests for TECHO5 on echo64"
+url="https://github.com/esphome/micro-wake-word-models"
+arch="noarch"
+license="Apache-2.0 AND MIT"
+makedepends="python3"
+options="!tracedeps"
+
+_esphome_commit="05b65922cc433c9df13e98e32a7fe520758c837e"
+_esphome_base="https://raw.githubusercontent.com/esphome/micro-wake-word-models/$_esphome_commit/models/v2"
+_extra_commit="8bcd2f20bb7b76c351b2eff871fa1ce873fe9be2"
+_extra_base="https://raw.githubusercontent.com/fwartner/home-assistant-wakewords-collection/$_extra_commit"
+
+source="
+	25-techo5-models.sh
+	okay_nabu.tflite::$_esphome_base/okay_nabu.tflite
+	okay_nabu.json::$_esphome_base/okay_nabu.json
+	hey_jarvis.tflite::$_esphome_base/hey_jarvis.tflite
+	hey_jarvis.json::$_esphome_base/hey_jarvis.json
+	hey_mycroft.tflite::$_esphome_base/hey_mycroft.tflite
+	hey_mycroft.json::$_esphome_base/hey_mycroft.json
+	alexa.tflite::$_esphome_base/alexa.tflite
+	alexa.json::$_esphome_base/alexa.json
+	computer.tflite::$_extra_base/en/computer/computer_v2.tflite
+	jarvis.tflite::$_extra_base/en/jarvis/jarvis_v2.tflite
+	hey_friday.tflite::$_extra_base/en/hey_friday/hey_Friday%21.tflite
+	glados.tflite::$_extra_base/en/glados/glados.tflite
+	hal.tflite::$_extra_base/en/hal/hal_v2.tflite
+	marvin.tflite::$_extra_base/en/marvin/marvin_v2.tflite
+	home_assistant.tflite::$_extra_base/en/home_assistant/Home_assistant.tflite
+"
+
+_verify_sums() {
+	cd "$srcdir"
+	sha256sum -c - <<'EOF'
+0689abe1912a95a3318a0d8cb2e67bad0cbcfe3e24dd6e050c75debddfb6f891  okay_nabu.tflite
+6dd65604f70fe5ea9d1af73a7bf239529d1fbabc363807f45d2b22ce464ddbed  okay_nabu.json
+21a7976add39ee24ec96c63d96b7aaa18e24d1d9824b963e451da8feb4b78b77  hey_jarvis.tflite
+b153867d818675d8abcc9dace474afe7f83551ae0d5a9b1d71a98681320185af  hey_jarvis.json
+c2a9b6ed51182db72e014781d5a4ece1929dc232a40b5b4be384f0295f0e1571  hey_mycroft.tflite
+57b2b06fe5fdbbe834a242fabc7af31e4194a550fc382b2c88636a6d62d0d57e  hey_mycroft.json
+9011a8155b04de858c48038529235cbc0e42e9fca05a55bf588cb80a653a723b  alexa.tflite
+1d999798b35b1fe2606465b75ab840be51c1811d2909d5e620cefb6e96f8abd0  alexa.json
+411db364955bf7b7a13a50d732a8b59c129e2fbe130a54f9eb3c20ca183bc4d0  computer.tflite
+cb2102fc9a76d4e02a740760d5ba2060978d766869489000b3565c8c4f8493a5  jarvis.tflite
+eb127d82d884a1ef4167b455ec67682bf362b9de3e232c3f8d544a5e6ab4cb8b  hey_friday.tflite
+7564b95e5deed29cecfd55fd34cac70da5307c0d86108a7f87bfc610c9724dec  glados.tflite
+8ddbdc859eed8fbd648f4b5fe137f82e5e8480c1756fd12257e3ef5645275117  hal.tflite
+ed91c4d83e28bcc0af1cdebe3ab4f2a4f2d4c9908101ad8476d2e1b9b77f4e0c  marvin.tflite
+9f54305884abde30d484f18dbff582ed6e2f1a141b93d6fa5f7feb505a0c94aa  home_assistant.tflite
+EOF
+}
+
+build() {
+	_verify_sums
+	mkdir -p "$builddir/models"
+	cp "$srcdir"/*.tflite "$srcdir"/*.json "$builddir/models/"
+	python3 - "$builddir/models" <<'PY'
+import json, os, sys
+
+out = sys.argv[1]
+extra = {
+    "computer": "Computer",
+    "jarvis": "Jarvis",
+    "hey_friday": "Hey Friday",
+    "glados": "GLaDOS",
+    "hal": "HAL",
+    "marvin": "Marvin",
+    "home_assistant": "Home Assistant",
+}
+for name, phrase in extra.items():
+    manifest = {
+        "wake_word": phrase,
+        "model": f"{name}.tflite",
+        "trained_languages": ["en"],
+    }
+    with open(os.path.join(out, f"{name}.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+PY
+}
+
+check() {
+	python3 - "$builddir/models" <<'PY'
+import json, os, sys
+
+d = sys.argv[1]
+models = [
+    "okay_nabu", "hey_jarvis", "hey_mycroft", "alexa",
+    "computer", "jarvis", "hey_friday", "glados", "hal", "marvin", "home_assistant",
+]
+for m in models:
+    tf = os.path.join(d, f"{m}.tflite")
+    js = os.path.join(d, f"{m}.json")
+    assert os.path.getsize(tf) > 1000, f"{tf} too small"
+    with open(js, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    assert data.get("model") == f"{m}.tflite", f"bad model in {js}"
+    assert data.get("wake_word"), f"missing wake_word in {js}"
+PY
+}
+
+package() {
+	install -dm755 "$pkgdir/usr/share/techo5/models"
+	install -m644 "$builddir/models"/*.tflite "$builddir/models"/*.json \
+		"$pkgdir/usr/share/techo5/models/"
+	install -Dm755 "$srcdir/25-techo5-models.sh" \
+		"$pkgdir/etc/echo64/services.d/25-techo5-models.sh"
+}
