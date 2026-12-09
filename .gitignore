@@ -30,3 +30,7 @@ mic/test_echo_mic_*
 !mic/test_echo_mic_*.py
 mic/*.so
 *.dSYM/
+
+# Rust flasher sources and build output
+!flasher/crates/*/src/
+flasher/target/

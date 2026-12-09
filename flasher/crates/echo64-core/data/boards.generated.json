@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 1,
+  "generatedFrom": [
+    "scripts/echo64lib.py",
+    "scripts/echo64-migrate-ssh.py"
+  ],
+  "constants": {
+    "ubootSize": 1032192,
+    "payloadOff": 204,
+    "ubootLebSize": 258048,
+    "ubootSlotLeb": 3,
+    "bootLimit": 13676544,
+    "unlockPoff": 84320,
+    "unlockNewHex": "20008052c0035fd6",
+    "slotABranchesHex": [
+      "01020054",
+      "81010054"
+    ],
+    "slotBBranchesHex": [
+      "a1000054",
+      "80010054"
+    ],
+    "onlyPairHex": [
+      "a1000054",
+      "1f2003d5"
+    ],
+    "envBootdelayOldHex": "626f6f7464656c61793d2d3200",
+    "envBootdelayNewHex": "626f6f7464656c61793d303300",
+    "envMtkBootOldHex": "6d746b5f626f6f743d72756e20626f6f745f72645f696d673b626f6f746d20247b6c6f6164616464727d23247b6c6f61646366677d3b726573657400",
+    "envMtkBootNewHex": "6d746b5f626f6f743d66617374626f6f742075736220303b66617374626f6f742075736220303b202020202020202020202020202020202020202000",
+    "fitMagicHex": "d00dfeed",
+    "squashfsMagicHex": "68737173",
+    "shadowMarker": "/images/archive/kernel-1",
+    "fastbootVid": 6473,
+    "bl2UsbId": [
+      3725,
+      8192
+    ],
+    "gadgetUsbIds": [
+      [
+        1317,
+        42151
+      ],
+      [
+        1317,
+        42150
+      ]
+    ]
+  },
+  "cannoliRevertOnly": [
+    {
+      "off": 874132,
+      "oldHex": "00040035",
+      "newHex": "60050035",
+      "desc": "revert TECHO5-only branch at payload+0xd55c8"
+    },
+    {
+      "off": 874140,
+      "oldHex": "c00300b4",
+      "newHex": "200500b4",
+      "desc": "revert TECHO5-only branch at payload+0xd55d0"
+    },
+    {
+      "off": 874160,
+      "oldHex": "20030035",
+      "newHex": "80040035",
+      "desc": "revert TECHO5-only branch at payload+0xd55e4"
+    },
+    {
+      "off": 874208,
+      "oldHex": "a0010035",
+      "newHex": "00030035",
+      "desc": "revert TECHO5-only branch at payload+0xd5614"
+    },
+    {
+      "off": 874240,
+      "oldHex": "a1000054",
+      "newHex": "01020054",
+      "desc": "revert TECHO5-only branch at payload+0xd5634"
+    },
+    {
+      "off": 874256,
+      "oldHex": "1f2003d5",
+      "newHex": "81010054",
+      "desc": "revert TECHO5-only branch at payload+0xd5644"
+    }
+  ],
+  "knownUboot": {
+    "05881ce6e338b1726c62c5665a4dfcb35a6c63bd513883acb190bc28cb0a2631": "cannoli 8349 root-a (slot A default)",
+    "f6103b5d95a6c885762795593411d77497c9e67a2823e79d426128644a03a246": "cannoli techo5-dot 8349 uboot_a (slot B default)",
+    "e46093154a55433f10a93ad6ec45ffa4def019bc679cd0cc8e2a445efe3eed9a": "cannoli techo5-dot 8349 uboot_a (TECHO5-only)",
+    "9c7bb0afefbc5cd1c6d6b6fd043fb58f4fce75054aff577e87aa6ae569acc42d": "churro 8349 root-a (shadowed, i2c3 Vol+ hook)"
+  },
+  "boards": {
+    "cannoli": {
+      "name": "cannoli",
+      "model": "Echo Dot 5th Gen",
+      "compatible": "amazon,cannoli",
+      "fastbootPid": 1632,
+      "payloadLen": 988520,
+      "hashOff": 988860,
+      "branchOffs": [
+        874240,
+        874256
+      ],
+      "unlockOldHex": "fd7bbfa9a00700f0",
+      "bootdelayPoff": 682270,
+      "mtkBootPoff": 682283,
+      "teeSize": 647168,
+      "teeSha256": "b3be918bb0e3dd74e5e7b436809bfd83b9667e9ce58c0081e29aa8d78e7199d6"
+    },
+    "churro": {
+      "name": "churro",
+      "model": "Echo Pop 1st Gen",
+      "compatible": "amazon,churro",
+      "fastbootPid": 1680,
+      "payloadLen": 982128,
+      "hashOff": 982468,
+      "branchOffs": [
+        873248,
+        873264
+      ],
+      "unlockOldHex": "fd7bbfa9a00700b0",
+      "bootdelayPoff": 681037,
+      "mtkBootPoff": 681050,
+      "teeSize": 647168,
+      "teeSha256": "064d2aa419f807e3b242e97be63cdd76fb0beeca4f104aa9c19db8e6777047f4"
+    }
+  }
+}

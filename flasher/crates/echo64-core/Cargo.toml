@@ -1,0 +1,23 @@
+[package]
+name = "echo64-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+lzma-rs = "0.3"
+nusb = "0.1"
+rand = "0.8"
+rsa = { version = "0.9", features = ["sha1", "sha2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4", default-features = false }
+sha1 = "0.10"
+sha2 = "0.10"
+ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "std"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+zstd = { version = "0.13", default-features = false }

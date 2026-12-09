@@ -1,0 +1,16 @@
+[package]
+name = "echo64-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "echo64"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = { version = "0.28", default-features = false, features = ["events", "windows"] }
+echo64-core = { path = "../echo64-core" }
+log = { version = "0.4", features = ["release_max_level_off"] }
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }

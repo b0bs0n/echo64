@@ -1,0 +1,134 @@
+name: echo64 Native Flasher CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["flasher-v*"]
+    paths:
+      - "flasher/**"
+      - "scripts/echo64lib.py"
+      - "scripts/echo64-migrate-ssh.py"
+      - "scripts/echo64-install.py"
+      - "scripts/export-flasher-boards.py"
+      - "keys/echo64-2026.rsa.pub"
+      - ".github/workflows/flasher.yml"
+  pull_request:
+    paths:
+      - "flasher/**"
+      - "scripts/echo64lib.py"
+      - "scripts/export-flasher-boards.py"
+      - ".github/workflows/flasher.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: flasher -> target
+      - name: Verify board constants & golden vectors match echo64lib.py
+        run: python3 scripts/export-flasher-boards.py --check
+      - name: Verify reproducible Vol+ hook assembly (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          python3 flasher/scripts/build-uboot-hooks.py --check
+      - name: Run cargo test
+        working-directory: flasher
+        run: cargo test --workspace
+      - name: Run cargo clippy
+        working-directory: flasher
+        run: cargo clippy --workspace --all-targets
+
+  release:
+    name: Build Release (${{ matrix.target }})
+    needs: [check]
+    if: startsWith(github.ref, 'refs/tags/flasher-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: echo64
+          - os: macos-14
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            bin: echo64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: echo64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            bin: echo64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: echo64.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: flasher -> target
+      - name: Build release binary
+        working-directory: flasher
+        run: cargo build --release --target ${{ matrix.target }} -p echo64-tui
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -C "flasher/target/${{ matrix.target }}/release" -czf "dist/echo64-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "flasher/target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath "dist/echo64-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flasher-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/flasher-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: sha256sum echo64-* > SHA256SUMS
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "echo64 Flasher ${GITHUB_REF_NAME}" \
+            --generate-notes
