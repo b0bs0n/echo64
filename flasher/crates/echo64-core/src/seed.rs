@@ -814,7 +814,7 @@ awk -v cc={qcc} '
       return "\"" inner "\""
     }}
     if (is_psk) {{
-      if (s ~ /^[0-9a-fA-F]{{64}}$/) return s
+      if (length(s) == 64 && s ~ /^[0-9a-fA-F]+$/) return s
       return ""
     }}
     if (s ~ /^([0-9a-fA-F][0-9a-fA-F])+$/ && length(s) <= 64) return s
@@ -886,7 +886,7 @@ awk -v cc={qcc} '
   function ok_psk(s) {{
     if (s ~ /[\001-\037\177]/) return 0
     if (substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"" && length(s) >= 2) return 1
-    if (s ~ /^[0-9a-fA-F]{{64}}$/) return 1
+    if (length(s) == 64 && s ~ /^[0-9a-fA-F]+$/) return 1
     return 0
   }}
   !inb && /^[ \t]*country[ \t]*=/ {{

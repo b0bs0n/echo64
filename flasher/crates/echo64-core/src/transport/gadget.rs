@@ -497,6 +497,9 @@ mod tests {
         let fake_ubi = dir.join("ubiupdatevol");
         fs::write(&fake_ubi, "#!/bin/sh\necho \"wrote $1 from $2\"\nexit 0\n").unwrap();
         fs::set_permissions(&fake_ubi, fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_sync = dir.join("sync");
+        fs::write(&fake_sync, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_sync, fs::Permissions::from_mode(0o755)).unwrap();
 
         let done = dir.join("boot.rc");
         let log = dir.join("boot.log");
