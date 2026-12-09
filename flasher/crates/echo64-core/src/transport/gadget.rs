@@ -172,7 +172,7 @@ pub(crate) fn format_detached_ubi_cmd(
     );
     let qinner = sh_quote(&inner);
     format!(
-        "rm -f {} {} && (trap '' HUP; if /bin/busybox setsid true 2>/dev/null; then exec /bin/busybox setsid sh -c {qinner} </dev/null >/dev/null 2>&1; else exec sh -c {qinner} </dev/null >/dev/null 2>&1; fi) &",
+        "rm -f {} {} && (trap '' HUP; if /bin/busybox setsid true 2>/dev/null; then exec /bin/busybox setsid -- sh -c {qinner} </dev/null >/dev/null 2>&1; else exec sh -c {qinner} </dev/null >/dev/null 2>&1; fi) &",
         sh_quote(done_path),
         sh_quote(log_path),
     )
