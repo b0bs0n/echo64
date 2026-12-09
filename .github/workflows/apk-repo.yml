@@ -414,9 +414,15 @@ jobs:
             "- Existing echo64 devices update wirelessly via \`echo64-ota upgrade --reboot\`.")"
 
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            # Move rolling tag ref so GitHub's auto-generated GPL source archives match GITHUB_SHA
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
-              -f "sha=${GITHUB_SHA}" -F "force=true" >/dev/null
+            # Move rolling tag ref so GitHub's auto-generated GPL source archives match GITHUB_SHA.
+            # GITHUB_TOKEN cannot update tag refs across commits that modify .github/workflows/,
+            # so warn and continue uploading signed assets if that happens.
+            CUR_TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" --jq '.object.sha' 2>/dev/null || true)"
+            if [ "${CUR_TAG_SHA}" != "${GITHUB_SHA}" ]; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+                -f "sha=${GITHUB_SHA}" -F "force=true" >/dev/null || \
+                echo "::warning::Could not move '${TAG}' tag ref to ${GITHUB_SHA} with GITHUB_TOKEN (likely a workflow file change); uploading release assets anyway."
+            fi
             # Upload binary images first, then SHA256SUMS + SHA256SUMS.sig last
             gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
               release-assets/*.sqfs release-assets/*.itb

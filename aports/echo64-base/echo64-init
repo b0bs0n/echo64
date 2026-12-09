@@ -40,8 +40,19 @@ mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts
 mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm
 mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
 
-# Runtime writable hosts + userdata-backed timezone symlinks on overlayfs
-_hn="$(cat /etc/hostname 2>/dev/null || echo echo64)"
+# Runtime writable hosts + userdata-backed hostname and timezone symlinks on overlayfs
+# Lowercase, collapse each non-[a-z0-9] run to one '-', trim edge dashes, cap at 63 chars
+sanitize_hostname() {
+	printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9][^a-z0-9]*/-/g; s/^-//' | cut -c1-63 | sed 's/-$//'
+}
+_hn=""
+for _hf in /data/techo5-linux/hostname /data/misc/echolocal/name /etc/hostname; do
+	[ -s "$_hf" ] || continue
+	_hn="$(sanitize_hostname "$(head -n 1 "$_hf" 2>/dev/null)")"
+	[ -n "$_hn" ] && break
+done
+[ -n "$_hn" ] || _hn="echo64"
+printf '%s\n' "$_hn" > /etc/hostname
 [ -e /run/hosts ] || printf '127.0.0.1\tlocalhost localhost.localdomain %s\n::1\t\tlocalhost localhost.localdomain %s\n' "$_hn" "$_hn" > /run/hosts
 ln -sfn /run/hosts /etc/hosts
 ln -sfn /data/misc/echolocal/localtime /etc/localtime
@@ -130,7 +141,7 @@ fi
 		iw dev wlan0 set power_save off 2>/dev/null || true
 		if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
 			wpa_supplicant -B -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf >/var/log/wpa.log 2>&1 || true
-			udhcpc -i wlan0 -s /usr/share/echo64/udhcpc.script -b -t 10 -p /run/udhcpc.pid >/var/log/udhcpc.log 2>&1 &
+			udhcpc -i wlan0 -x hostname:"$_hn" -s /usr/share/echo64/udhcpc.script -b -t 10 -p /run/udhcpc.pid >/var/log/udhcpc.log 2>&1 &
 		fi
 	fi
 
