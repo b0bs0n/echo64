@@ -29,8 +29,9 @@ Single-binary cross-platform installer, backup tool, and RAM-boot utility for 64
   `devices/<serial>/backups/`, refuses cross-serial restores, uses atomic checkpoints, writes
   `uboot_a` last with automatic rollback on readback mismatch, supports reusing saved Wi-Fi and
   SSH credentials from previous TECHO5, `echo64`, or stock OS installations directly on-device
-  (passphrases never leave the Echo), and keeps newly entered Wi-Fi passphrases strictly in RAM
-  (never written to disk or logs).
+  (passphrases never leave the Echo), optionally sets the TECHO5 display name, Linux hostname, and
+  ESPHome encryption key, and keeps Wi-Fi passphrases and ESPHome keys strictly in RAM (never
+  written to disk or logs).
 
 ## Installation
 
