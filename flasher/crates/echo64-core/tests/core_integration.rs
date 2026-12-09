@@ -19,8 +19,9 @@ use echo64_core::runner::{
     run_backup, BootEntryMode, FlashInputs, SshSeedPlan, WifiSeedPlan, WorkflowMode,
 };
 use echo64_core::seed::{
-    build_wpa_supplicant_conf, decode_wpa_ssid, generate_ed25519_keypair, validate_authorized_keys,
-    SecretRedactor, SshSeedMode, SshSourceKind, WifiSeedMode, WifiSourceKind,
+    build_wpa_supplicant_conf, decode_wpa_ssid, generate_ed25519_keypair, generate_esphome_key,
+    sanitize_hostname, validate_authorized_keys, validate_esphome_key, validate_hostname,
+    validate_techo5_name, SecretRedactor, SshSeedMode, SshSourceKind, WifiSeedMode, WifiSourceKind,
 };
 use echo64_core::sha256_hex;
 use echo64_core::sqfs::{SqfsBuilder, SQFS_MAGIC};
@@ -386,6 +387,9 @@ fn end_to_end_mock_install_rollback_degraded_and_restore_safety() {
             ssh: SshSeedPlan::ConfigureNew(
                 "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC test\n",
             ),
+            techo5_name: Some("Kitchen Dot"),
+            hostname: None,
+            esphome_key: None,
             rollback_uboot_path: bkp.rollback_uboot_path.as_deref(),
             rollback_uboot_sha256: bkp.rollback_uboot_sha256.as_deref(),
         };
@@ -397,6 +401,14 @@ fn end_to_end_mock_install_rollback_degraded_and_restore_safety() {
             let st = tr.state.lock().unwrap();
             assert!(st.seed_files.contains_key("/mnt/data/techo5-linux/wpa_supplicant.conf"));
             assert!(st.seed_files.contains_key("/mnt/data/techo5-linux/authorized_keys"));
+            assert_eq!(
+                String::from_utf8(st.userdata_files["misc/echolocal/name"].clone()).unwrap(),
+                "Kitchen Dot\n"
+            );
+            assert_eq!(
+                String::from_utf8(st.userdata_files["techo5-linux/hostname"].clone()).unwrap(),
+                "kitchen-dot\n"
+            );
         }
 
         let fw_vols: Vec<String> = FIRMWARE_OPT_IN_VOLUMES.iter().map(|s| (*s).to_string()).collect();
@@ -426,6 +438,9 @@ fn end_to_end_mock_install_rollback_degraded_and_restore_safety() {
             allow_old_tee: false,
             wifi: WifiSeedPlan::None,
             ssh: SshSeedPlan::None,
+            techo5_name: None,
+            hostname: None,
+            esphome_key: None,
             rollback_uboot_path: bkp.rollback_uboot_path.as_deref(),
             rollback_uboot_sha256: bkp.rollback_uboot_sha256.as_deref(),
         };
@@ -457,6 +472,9 @@ fn end_to_end_mock_install_rollback_degraded_and_restore_safety() {
             allow_old_tee: false,
             wifi: WifiSeedPlan::None,
             ssh: SshSeedPlan::None,
+            techo5_name: None,
+            hostname: None,
+            esphome_key: None,
             rollback_uboot_path: bkp.rollback_uboot_path.as_deref(),
             rollback_uboot_sha256: bkp.rollback_uboot_sha256.as_deref(),
         };
@@ -508,6 +526,8 @@ fn multi_device_per_serial_configs_backups_and_restore_isolation() {
             wifi_country: Some("DE".to_string()),
             ssh_pubkey_path: None,
             label: Some("unit-b".to_string()),
+            techo5_name: None,
+            hostname: None,
         },
     )
     .unwrap();
@@ -595,6 +615,9 @@ fn reuse_credentials_from_previous_techo5_and_stock_os() {
             allow_old_tee: false,
             wifi: WifiSeedPlan::ReuseExisting { country: Some("DE") },
             ssh: SshSeedPlan::ReuseExisting,
+            techo5_name: None,
+            hostname: None,
+            esphome_key: None,
             rollback_uboot_path: bkp.rollback_uboot_path.as_deref(),
             rollback_uboot_sha256: bkp.rollback_uboot_sha256.as_deref(),
         };
@@ -666,6 +689,9 @@ fn reuse_credentials_from_previous_techo5_and_stock_os() {
             allow_old_tee: false,
             wifi: WifiSeedPlan::ReuseExisting { country: Some("DE") },
             ssh: SshSeedPlan::ConfigureNew(TEST_PUBKEY),
+            techo5_name: None,
+            hostname: None,
+            esphome_key: None,
             rollback_uboot_path: bkp.rollback_uboot_path.as_deref(),
             rollback_uboot_sha256: bkp.rollback_uboot_sha256.as_deref(),
         };
@@ -726,6 +752,9 @@ fn reuse_credentials_from_previous_techo5_and_stock_os() {
             allow_old_tee: false,
             wifi: WifiSeedPlan::ReuseExisting { country: None },
             ssh: SshSeedPlan::ReuseExisting,
+            techo5_name: None,
+            hostname: None,
+            esphome_key: None,
             rollback_uboot_path: bkp.rollback_uboot_path.as_deref(),
             rollback_uboot_sha256: bkp.rollback_uboot_sha256.as_deref(),
         };
@@ -778,6 +807,9 @@ fn reuse_credentials_from_previous_techo5_and_stock_os() {
             allow_old_tee: false,
             wifi: WifiSeedPlan::ReuseExisting { country: Some("US") },
             ssh: SshSeedPlan::ConfigureNew(TEST_PUBKEY),
+            techo5_name: None,
+            hostname: None,
+            esphome_key: None,
             rollback_uboot_path: bkp.rollback_uboot_path.as_deref(),
             rollback_uboot_sha256: bkp.rollback_uboot_sha256.as_deref(),
         };
@@ -812,9 +844,156 @@ fn reuse_credentials_from_previous_techo5_and_stock_os() {
             allow_old_tee: false,
             wifi: WifiSeedPlan::ReuseExisting { country: None },
             ssh: SshSeedPlan::None,
+            techo5_name: None,
+            hostname: None,
+            esphome_key: None,
             rollback_uboot_path: None,
             rollback_uboot_sha256: None,
         };
         assert!(build_install_plan(&conn, &inputs).unwrap_err().contains("No existing Wi-Fi"));
     }
+}
+
+#[test]
+fn identity_and_esphome_key_probe_validation_and_seeding() {
+    assert_eq!(sanitize_hostname("Living Room Dot!"), "living-room-dot");
+    assert_eq!(sanitize_hostname("  ---Echo_5--- "), "echo-5");
+    assert_eq!(validate_hostname("Echo-Desk-1").unwrap(), "echo-desk-1");
+    assert!(validate_hostname("-bad").is_err());
+    assert!(validate_hostname("bad_name").is_err());
+    assert_eq!(validate_techo5_name("  Studio Dot ").unwrap(), "Studio Dot");
+    assert!(validate_techo5_name("bad\nname").is_err());
+
+    let gen_key = generate_esphome_key();
+    assert_eq!(gen_key.len(), 44);
+    assert_eq!(validate_esphome_key(&gen_key).unwrap(), gen_key);
+    assert!(validate_esphome_key("not-base64!!!").is_err());
+    assert!(validate_esphome_key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").is_err());
+
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/golden-vectors.json"
+    ))
+    .unwrap();
+    let golden: GoldenFile = serde_json::from_str(&raw).unwrap();
+    let fit_case = golden.fit_cases.iter().find(|c| c.board == "cannoli").unwrap();
+    let boot_fit = hex::decode(&fit_case.input_hex).unwrap();
+    let mut sqfs = vec![0x22u8; 32 * 1024];
+    sqfs[..4].copy_from_slice(&SQUASHFS_MAGIC);
+    let mut uboot = vec![0xeeu8; UBOOT_SIZE];
+    uboot[..4].copy_from_slice(&FIT_MAGIC);
+    let cancel = AtomicBool::new(false);
+    let mut prog = |_d: u64, _t: u64, _s: &str| {};
+
+    let existing_psk = generate_esphome_key();
+    let (dir, ws) = temp_ws("identity-esphome");
+    let mut tr = MockTransport::with_serial(BoardName::Cannoli, MockFault::None, "IDTEST01");
+    {
+        let mut st = tr.state.lock().unwrap();
+        st.userdata_files.insert("misc/echolocal/name".to_string(), b"Study Dot\n".to_vec());
+        st.userdata_files.insert("techo5-linux/hostname".to_string(), b"study-dot\n".to_vec());
+        st.userdata_files.insert(
+            "misc/echolocal/psk".to_string(),
+            format!("{existing_psk}\n").into_bytes(),
+        );
+    }
+
+    let mut probe_logs = Vec::new();
+    let mut conn = {
+        let mut log = |_l: LogLevel, _s: &str, m: &str| probe_logs.push(m.to_string());
+        boot_and_probe(
+            &mut tr,
+            BoardName::Cannoli,
+            BootEntryMode::AttachConsole,
+            WorkflowMode::Install,
+            None,
+            None,
+            None,
+            &cancel,
+            &mut log,
+            &mut prog,
+        )
+        .unwrap()
+        .1
+        .unwrap()
+    };
+    assert_eq!(conn.existing_creds.techo5_name.as_deref(), Some("Study Dot"));
+    assert_eq!(conn.existing_creds.hostname.as_deref(), Some("study-dot"));
+    assert!(conn.existing_creds.has_esphome_key);
+    // The existing ESPHome PSK must NEVER appear in probe logs!
+    assert!(!probe_logs.iter().any(|l| l.contains(&existing_psk)));
+
+    let mut log = |_l: LogLevel, _s: &str, _m: &str| {};
+    let bkp = run_backup(
+        &ws,
+        "IDTEST01",
+        BoardName::Cannoli,
+        WorkflowMode::Install,
+        &mut conn,
+        &["uboot_a".to_string()],
+        &cancel,
+        &mut log,
+        &mut prog,
+    )
+    .unwrap();
+
+    // When esphome_key is None, plan notes keeping existing key
+    let keep_inputs = FlashInputs {
+        board: BoardName::Cannoli,
+        device_name: "IDTEST01",
+        mode: WorkflowMode::Install,
+        boot_fit: &boot_fit,
+        boot_label: "boot.itb",
+        system_sqfs: &sqfs,
+        system_label: "sys.sqfs",
+        nand_uboot: &uboot,
+        uboot_label: "uboot_a.img",
+        tee_img: None,
+        allow_old_tee: false,
+        wifi: WifiSeedPlan::None,
+        ssh: SshSeedPlan::None,
+        techo5_name: None,
+        hostname: None,
+        esphome_key: None,
+        rollback_uboot_path: bkp.rollback_uboot_path.as_deref(),
+        rollback_uboot_sha256: bkp.rollback_uboot_sha256.as_deref(),
+    };
+    let keep_plan = build_install_plan(&conn, &keep_inputs).unwrap();
+    assert!(keep_plan.seed_names.iter().any(|s| s.contains("ESPHome key: keep existing")));
+
+    // Writing a new name, explicit hostname, and new ESPHome key
+    let write_inputs = FlashInputs {
+        techo5_name: Some("Lab Dot"),
+        hostname: Some("echo-lab"),
+        esphome_key: Some(&gen_key),
+        ..keep_inputs
+    };
+    let write_plan = build_install_plan(&conn, &write_inputs).unwrap();
+    assert!(write_plan.seed_names.iter().any(|s| s.contains("ESPHome key: write new")));
+    assert!(!write_plan.seed_names.iter().any(|s| s.contains(&gen_key)));
+
+    let mut flash_logs = Vec::new();
+    {
+        let mut flog = |_l: LogLevel, _s: &str, m: &str| flash_logs.push(m.to_string());
+        execute_install_plan(
+            &ws,
+            &mut conn,
+            &write_plan,
+            &write_inputs,
+            Duration::from_secs(10),
+            &cancel,
+            &mut flog,
+            &mut prog,
+        )
+        .unwrap();
+    }
+    assert!(!flash_logs.iter().any(|l| l.contains(&gen_key)));
+    let st = tr.state.lock().unwrap();
+    assert_eq!(String::from_utf8(st.userdata_files["misc/echolocal/name"].clone()).unwrap(), "Lab Dot\n");
+    assert_eq!(String::from_utf8(st.userdata_files["techo5-linux/hostname"].clone()).unwrap(), "echo-lab\n");
+    assert_eq!(
+        String::from_utf8(st.userdata_files["misc/echolocal/psk"].clone()).unwrap(),
+        format!("{gen_key}\n")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

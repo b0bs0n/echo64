@@ -27,8 +27,9 @@ use echo64_core::runner::{
     ConnectedDevice, FlashInputs, SshSeedPlan, WifiSeedPlan, WorkflowMode,
 };
 use echo64_core::seed::{
-    build_wpa_supplicant_conf, generate_ed25519_keypair, validate_authorized_keys, SecretRedactor,
-    SshSeedMode, WifiSeedMode,
+    build_wpa_supplicant_conf, generate_ed25519_keypair, generate_esphome_key, sanitize_hostname,
+    validate_authorized_keys, validate_esphome_key, validate_hostname, validate_techo5_name,
+    SecretRedactor, SshSeedMode, WifiSeedMode,
 };
 use echo64_core::time::{utc_now_hms, utc_now_rfc3339};
 use echo64_core::transport::mock::{MockFault, MockTransport};
@@ -81,6 +82,9 @@ impl Screen {
 pub enum InputField {
     None,
     DeviceLabel,
+    Techo5Name,
+    Hostname,
+    EsphomeKey,
     WifiSsid,
     WifiPsk,
     WifiCountry,
@@ -139,6 +143,15 @@ fn non_empty(s: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Validation error for an optional text field (blank is always valid).
+fn optional_field_error(value: &str, validate: fn(&str) -> Result<String, String>) -> Option<String> {
+    if value.trim().is_empty() {
+        None
+    } else {
+        validate(value).err()
+    }
+}
+
 fn send_log(tx: &Sender<WorkerEvent>, lvl: LogLevel, src: &str, msg: impl Into<String>) {
     let _ = tx.send(WorkerEvent::Log(lvl, src.to_string(), msg.into()));
 }
@@ -163,6 +176,8 @@ enum RowAction {
     CycleWifiMode,
     CycleSshMode,
     GenSshKey,
+    GenEsphomeKey,
+    CopyEsphomeKey,
     CycleEntryMode,
     StartConnect,
     StartBackup,
@@ -222,6 +237,9 @@ struct PreparedInstallAssets {
     wifi_country: Option<String>,
     ssh_mode: SshSeedMode,
     auth_keys: Option<String>,
+    techo5_name: Option<String>,
+    hostname: Option<String>,
+    esphome_key: Option<String>,
     rb_path: Option<PathBuf>,
     rb_sha: Option<String>,
 }
@@ -263,6 +281,9 @@ impl PreparedInstallAssets {
             allow_old_tee: false,
             wifi,
             ssh,
+            techo5_name: self.techo5_name.as_deref(),
+            hostname: self.hostname.as_deref(),
+            esphome_key: self.esphome_key.as_deref(),
             rollback_uboot_path: self.rb_path.as_deref(),
             rollback_uboot_sha256: self.rb_sha.as_deref(),
         }
@@ -307,6 +328,9 @@ pub struct App {
     pub wifi_ssid: String,
     pub wifi_psk: String,
     pub wifi_country: String,
+    pub techo5_name: String,
+    pub hostname: String,
+    pub esphome_key: String,
     pub ssh_pubkey_text: String,
     pub ssh_pubkey_label: String,
     pub generated_privkey_path: Option<PathBuf>,
@@ -387,6 +411,9 @@ impl App {
             wifi_ssid: String::new(),
             wifi_psk: String::new(),
             wifi_country: "US".to_string(),
+            techo5_name: String::new(),
+            hostname: String::new(),
+            esphome_key: String::new(),
             ssh_pubkey_text: String::new(),
             ssh_pubkey_label: String::new(),
             generated_privkey_path: None,
@@ -472,7 +499,14 @@ impl App {
                 if self.ssh_mode == SshSeedMode::ConfigureNew {
                     v.extend([RowAction::GenSshKey, RowAction::Edit(InputField::SshKeyPath)]);
                 }
-                v.extend([RowAction::GotoStep(2), RowAction::GotoStep(0)]);
+                v.extend([
+                    RowAction::Edit(InputField::Techo5Name),
+                    RowAction::Edit(InputField::Hostname),
+                    RowAction::GenEsphomeKey,
+                    RowAction::Edit(InputField::EsphomeKey),
+                    RowAction::GotoStep(2),
+                    RowAction::GotoStep(0),
+                ]);
                 v
             }
             Screen::Step3Connect => {
@@ -488,6 +522,9 @@ impl App {
             Screen::Step5Flash => vec![RowAction::OpenWriteGate, RowAction::GotoStep(3)],
             Screen::Step6Done => {
                 let mut v = Vec::new();
+                if self.shows_esphome_key() {
+                    v.push(RowAction::CopyEsphomeKey);
+                }
                 if self.connected.is_some() {
                     v.push(RowAction::OpenRescueShell);
                 }
@@ -595,8 +632,30 @@ impl App {
         self.selected_device_idx = None;
         self.active_serial = None;
         self.device_label.clear();
+        self.techo5_name.clear();
+        self.hostname.clear();
+        self.esphome_key.clear();
         self.available_backups.clear();
         self.selected_restore_idx = 0;
+    }
+
+    /// Hostname the unit will boot with, using the same precedence as the installer and
+    /// `echo64-init`: entered hostname, entered name, existing hostname, existing name, board.
+    pub fn effective_ssh_host(&self) -> String {
+        let derive = |nm: &str| Some(sanitize_hostname(nm)).filter(|h| !h.is_empty());
+        let existing = self.connected.as_ref().map(|c| &c.existing_creds);
+        validate_hostname(&self.hostname)
+            .ok()
+            .or_else(|| derive(&self.techo5_name))
+            .or_else(|| existing.and_then(|c| c.hostname.clone()))
+            .or_else(|| existing.and_then(|c| c.techo5_name.as_deref()).and_then(derive))
+            .unwrap_or_else(|| self.board.as_str().to_string())
+    }
+
+    /// Whether Step 6 shows (and offers to copy) the ESPHome key entered in this session.
+    pub fn shows_esphome_key(&self) -> bool {
+        matches!(self.workflow, WorkflowMode::Install | WorkflowMode::Repair)
+            && !self.esphome_key.trim().is_empty()
     }
 
     pub fn effective_serial(&self) -> Option<String> {
@@ -635,6 +694,8 @@ impl App {
             wifi_country: non_empty(&self.wifi_country).map(|c| c.to_ascii_uppercase()),
             ssh_pubkey_path: non_empty(&self.ssh_pubkey_label),
             label: label.clone(),
+            techo5_name: non_empty(&self.techo5_name),
+            hostname: non_empty(&self.hostname).map(|h| h.to_ascii_lowercase()),
         };
         let _ = ws.save_device_config(serial, &dcfg);
         if let Ok(mut proj) = ws.ensure_device(serial, self.board) {
@@ -677,6 +738,9 @@ impl App {
             }
             self.active_serial = Some(proj.serial.clone());
             self.device_label = proj.label.unwrap_or_default();
+            self.techo5_name.clear();
+            self.hostname.clear();
+            self.esphome_key.clear();
             self.available_backups = ws.list_backups(&proj.serial);
             self.selected_restore_idx = 0;
 
@@ -696,6 +760,12 @@ impl App {
                 }
                 if let Some(lbl) = dcfg.label {
                     self.device_label = lbl;
+                }
+                if let Some(nm) = dcfg.techo5_name {
+                    self.techo5_name = nm;
+                }
+                if let Some(hn) = dcfg.hostname {
+                    self.hostname = hn;
                 }
             }
             self.push_log(
@@ -955,6 +1025,15 @@ impl App {
                     }
                 }
             }
+            if optional_field_error(&self.techo5_name, validate_techo5_name).is_some() {
+                missing.push("valid TECHO5 device name (1–64 printable chars)".to_string());
+            }
+            if optional_field_error(&self.hostname, validate_hostname).is_some() {
+                missing.push("valid hostname ([a-z0-9-], max 63 chars)".to_string());
+            }
+            if optional_field_error(&self.esphome_key, validate_esphome_key).is_some() {
+                missing.push("valid ESPHome key (32-byte base64, or leave blank)".to_string());
+            }
         }
         missing
     }
@@ -983,6 +1062,9 @@ impl App {
             wifi_country: non_empty(&self.wifi_country).map(|c| c.to_ascii_uppercase()),
             ssh_mode: self.ssh_mode,
             auth_keys: non_empty(&self.ssh_pubkey_text).map(|s| format!("{s}\n")),
+            techo5_name: non_empty(&self.techo5_name),
+            hostname: non_empty(&self.hostname),
+            esphome_key: non_empty(&self.esphome_key),
             rb_path: self.latest_backup.as_ref().and_then(|b| b.rollback_uboot_path.clone()),
             rb_sha: self.latest_backup.as_ref().and_then(|b| b.rollback_uboot_sha256.clone()),
         })
@@ -1083,6 +1165,37 @@ impl App {
                 );
             }
             Err(e) => self.last_error = Some(e),
+        }
+    }
+
+    fn generate_esphome_key_action(&mut self) {
+        let key = generate_esphome_key();
+        self.redactor.register(&key);
+        self.esphome_key = key;
+        self.last_error = None;
+        self.push_log(
+            LogLevel::Info,
+            "esphome",
+            "Generated fresh 32-byte ESPHome encryption key (kept in RAM; full key shown on Step 6 Done).",
+        );
+    }
+
+    fn copy_esphome_key(&mut self) {
+        let key = self.esphome_key.trim().to_string();
+        if key.is_empty() {
+            self.push_log(LogLevel::Warn, "esphome", "No ESPHome encryption key set in this session.");
+            return;
+        }
+        match crate::shell::copy_to_clipboard(&key) {
+            Ok(method) => self.push_log(
+                LogLevel::Info,
+                "esphome",
+                &format!("Copied ESPHome encryption key to clipboard ({method})."),
+            ),
+            Err(e) => {
+                self.last_error = Some(e.clone());
+                self.push_log(LogLevel::Error, "esphome", &e);
+            }
         }
     }
 
@@ -1228,6 +1341,8 @@ impl App {
             RowAction::CycleWifiMode => self.toggle_wifi_mode(),
             RowAction::CycleSshMode => self.toggle_ssh_mode(),
             RowAction::GenSshKey => self.generate_ssh_key(),
+            RowAction::GenEsphomeKey => self.generate_esphome_key_action(),
+            RowAction::CopyEsphomeKey => self.copy_esphome_key(),
             RowAction::CycleEntryMode => self.cycle_entry_mode(true),
             RowAction::StartConnect => self.spawn_connect(),
             RowAction::StartBackup => self.spawn_backup(),
@@ -1323,6 +1438,22 @@ impl App {
         match self.active_input {
             InputField::WifiPsk => self.redactor.register(&self.wifi_psk),
             InputField::DeviceLabel => self.persist_active_device_config(),
+            InputField::Techo5Name => {
+                self.techo5_name = self.techo5_name.trim().to_string();
+                self.last_error = optional_field_error(&self.techo5_name, validate_techo5_name);
+                self.persist_active_device_config();
+            }
+            InputField::Hostname => {
+                self.hostname = self.hostname.trim().to_ascii_lowercase();
+                self.last_error = optional_field_error(&self.hostname, validate_hostname);
+                self.persist_active_device_config();
+            }
+            InputField::EsphomeKey => {
+                // Register even an invalid entry so a mistyped key never reaches the log
+                self.esphome_key = self.esphome_key.trim().to_string();
+                self.redactor.register(&self.esphome_key);
+                self.last_error = optional_field_error(&self.esphome_key, validate_esphome_key);
+            }
             InputField::WifiSsid | InputField::WifiCountry => {
                 self.persist_workspace_defaults();
                 self.persist_active_device_config();
@@ -1726,6 +1857,10 @@ impl App {
                 self.ssh_mode = SshSeedMode::ConfigureNew;
                 self.active_input = InputField::SshKeyPath;
             }
+            (Screen::Step2Software, KeyCode::Char('N')) => self.active_input = InputField::Techo5Name,
+            (Screen::Step2Software, KeyCode::Char('H')) => self.active_input = InputField::Hostname,
+            (Screen::Step2Software, KeyCode::Char('E')) => self.generate_esphome_key_action(),
+            (Screen::Step2Software, KeyCode::Char('K')) => self.active_input = InputField::EsphomeKey,
             (Screen::Step3Connect, KeyCode::Char('e')) => self.cycle_entry_mode(true),
             (Screen::Step5Flash, KeyCode::Char('t')) if self.workflow == WorkflowMode::Restore => {
                 self.allow_firmware_restore = !self.allow_firmware_restore;
@@ -1743,6 +1878,9 @@ impl App {
     fn active_input_mut(&mut self) -> &mut String {
         match self.active_input {
             InputField::DeviceLabel => &mut self.device_label,
+            InputField::Techo5Name => &mut self.techo5_name,
+            InputField::Hostname => &mut self.hostname,
+            InputField::EsphomeKey => &mut self.esphome_key,
             InputField::WifiSsid => &mut self.wifi_ssid,
             InputField::WifiPsk => &mut self.wifi_psk,
             InputField::WifiCountry => &mut self.wifi_country,
@@ -1953,7 +2091,7 @@ mod tests {
         let missing_after = app.software_ready_missing();
         assert!(!missing_after.iter().any(|m| m.contains("Wi-Fi") || m.contains("SSH")));
 
-        let mut terminal = Terminal::new(TestBackend::new(100, 44)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 56)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
         let focus_targets = app
             .hit_map
@@ -1962,6 +2100,33 @@ mod tests {
             .filter(|(_, t)| matches!(t, ClickTarget::FocusItem(_)))
             .count();
         assert_eq!(focus_targets, app.focus_item_count());
+
+        // Name -> derived hostname -> explicit hostname override, plus ESPHome keygen & redaction
+        assert_eq!(app.effective_ssh_host(), "cannoli");
+        app.techo5_name = "Kitchen Dot".to_string();
+        assert_eq!(app.effective_ssh_host(), "kitchen-dot");
+        app.hostname = "echo-kitchen".to_string();
+        assert_eq!(app.effective_ssh_host(), "echo-kitchen");
+
+        // An invalid non-ASCII key must render as INVALID without slicing inside a character
+        app.esphome_key = "€".repeat(11);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.software_ready_missing().iter().any(|m| m.contains("ESPHome")));
+
+        app.handle_key(key(KeyCode::Char('E')));
+        assert_eq!(app.esphome_key.len(), 44);
+        assert!(validate_esphome_key(&app.esphome_key).is_ok());
+        assert_eq!(app.redactor.redact(&format!("key={}", app.esphome_key)), "key=[REDACTED]");
+        app.set_screen(Screen::Step6Done);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let done_focus_targets = app
+            .hit_map
+            .targets
+            .iter()
+            .filter(|(_, t)| matches!(t, ClickTarget::FocusItem(_)))
+            .count();
+        assert_eq!(done_focus_targets, app.focus_item_count());
+        app.set_screen(Screen::Step2Software);
 
         // RescueShell needs only firmware + boot FIT (no SquashFS, Wi-Fi, or SSH)
         app.workflow = WorkflowMode::RescueShell;

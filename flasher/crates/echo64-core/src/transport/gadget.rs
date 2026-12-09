@@ -154,6 +154,9 @@ pub(crate) fn format_exec_line(begin: &str, cmd: &str, end_prefix: &str) -> Stri
 
 /// Build the detached `ubiupdatevol` launch command using `/bin/busybox setsid`
 /// (with `trap '' HUP` fallback), since stage-1 initramfs does not symlink `/bin/setsid`.
+/// Writes a small wrapper script so `setsid sh <script>` needs no `-c` flag (avoiding
+/// getopt `-c` / `--` differences across BusyBox and util-linux versions). Failing to write
+/// the script exits the framed subshell with rc 1 so the launch error surfaces immediately.
 pub(crate) fn format_detached_ubi_cmd(
     dev: &str,
     stage_path: &str,
@@ -161,18 +164,21 @@ pub(crate) fn format_detached_ubi_cmd(
     log_path: &str,
 ) -> String {
     let tmp_done = format!("{done_path}.tmp");
-    let inner = format!(
-        "ubiupdatevol {} {} >{} 2>&1; __u=$?; sync; echo $__u >{} && mv -f {} {}",
+    let script_path = format!("{stage_path}.sh");
+    let script_body = format!(
+        "ubiupdatevol {} {} >{} 2>&1\n__u=$?\nsync\necho \"$__u\" >{} && mv -f {} {}\nrm -f {}\n",
         sh_quote(dev),
         sh_quote(stage_path),
         sh_quote(log_path),
         sh_quote(&tmp_done),
         sh_quote(&tmp_done),
         sh_quote(done_path),
+        sh_quote(&script_path),
     );
-    let qinner = sh_quote(&inner);
+    let qscript = sh_quote(&script_path);
+    let qbody = sh_quote(&script_body);
     format!(
-        "rm -f {} {} && (trap '' HUP; if /bin/busybox setsid true 2>/dev/null; then exec /bin/busybox setsid -- sh -c {qinner} </dev/null >/dev/null 2>&1; else exec sh -c {qinner} </dev/null >/dev/null 2>&1; fi) &",
+        "rm -f {} {} {qscript} && printf '%s' {qbody} > {qscript} || exit 1\n(trap '' HUP; if /bin/busybox setsid true; then exec /bin/busybox setsid sh {qscript}; else exec sh {qscript}; fi) </dev/null >/dev/null 2>&1 &",
         sh_quote(done_path),
         sh_quote(log_path),
     )
@@ -528,12 +534,22 @@ mod tests {
         assert!(stdout.contains("__E64_B_test__\n"), "stdout: {stdout:?}");
         assert!(stdout.contains("__E64_E_test_0__\n"), "stdout: {stdout:?}");
 
-        for _ in 0..40 {
+        for _ in 0..60 {
             if done.is_file() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        assert!(
+            done.is_file(),
+            "detached write did not create {}; dir entries={entries:?}; log={:?}; stderr={:?}",
+            done.display(),
+            fs::read_to_string(&log).ok(),
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(fs::read_to_string(&done).unwrap().trim(), "0");
         assert!(fs::read_to_string(&log).unwrap().contains("wrote /dev/ubi0_7"));
 

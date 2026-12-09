@@ -180,6 +180,90 @@ pub struct ExistingCredentials {
     pub wifi: Option<DetectedWifi>,
     pub ssh: Option<DetectedSsh>,
     pub has_dropbear_host_key: bool,
+    pub techo5_name: Option<String>,
+    pub hostname: Option<String>,
+    pub has_esphome_key: bool,
+}
+
+/// Sanitize a human-friendly device name into an RFC-1123 lowercase hostname label (`1..=63` chars).
+pub fn sanitize_hostname(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_alphanumeric() {
+            out.push(low);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 63 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Validate a Linux hostname label (`1..=63` lowercase ASCII `[a-z0-9-]`, no leading/trailing `-`).
+pub fn validate_hostname(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 63 {
+        return Err("Hostname must be 1–63 characters".to_string());
+    }
+    if clean.starts_with('-')
+        || clean.ends_with('-')
+        || !clean.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("Hostname may only contain letters, digits, and interior hyphens (e.g. kitchen-dot)".to_string());
+    }
+    Ok(clean)
+}
+
+/// Validate a TECHO5 display name (written to `/data/misc/echolocal/name`).
+pub fn validate_techo5_name(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() || clean.len() > 64 {
+        return Err("TECHO5 device name must be 1–64 characters".to_string());
+    }
+    if clean.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("TECHO5 device name cannot contain control characters".to_string());
+    }
+    Ok(clean.to_string())
+}
+
+/// Generate a fresh 32-byte random ESPHome / Home Assistant Noise encryption key (44-char base64).
+pub fn generate_esphome_key() -> String {
+    use rand::RngCore;
+    let mut key = [0u8; 32];
+    loop {
+        OsRng.fill_bytes(&mut key);
+        if key.iter().any(|&b| b != 0) {
+            break;
+        }
+    }
+    base64::engine::general_purpose::STANDARD.encode(key)
+}
+
+/// Validate a 32-byte base64 ESPHome / Home Assistant Noise encryption key (non-zero).
+pub fn validate_esphome_key(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(clean)
+        .map_err(|_| "ESPHome encryption key must be valid base64 (32 bytes / 44 chars)".to_string())?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "ESPHome encryption key must decode to 32 bytes (got {} bytes)",
+            decoded.len()
+        ));
+    }
+    if decoded.iter().all(|&b| b == 0) {
+        return Err("ESPHome encryption key cannot be all zeros".to_string());
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(decoded))
 }
 
 const VALID_SSH_KEY_TYPES: &[&str] = &[
@@ -601,6 +685,14 @@ for _pair in \
 done
 if [ -s "$ROOT/techo5-linux/dropbear/dropbear_ed25519_host_key" ]; then
   echo "HOSTKEY=1"
+fi
+_nm="$(head -n 1 "$ROOT/misc/echolocal/name" 2>/dev/null | tr -d '\r\n')"
+[ -z "$_nm" ] || echo "TECHO5_NAME=$_nm"
+_hn="$(head -n 1 "$ROOT/techo5-linux/hostname" 2>/dev/null | tr -d '\r\n')"
+[ -z "$_hn" ] || echo "HOSTNAME=$_hn"
+# Report only whether a 32-byte base64 key exists; the key itself never leaves the device
+if head -n 1 "$ROOT/misc/echolocal/psk" 2>/dev/null | tr -d ' \t\r\n' | grep -Eq '^[A-Za-z0-9+/]{{43}}=?$'; then
+  echo "HAS_ESPHOME_KEY=1"
 fi"#
     )
 }
@@ -662,6 +754,16 @@ pub fn parse_probe_credentials_output(stdout: &str) -> ExistingCredentials {
             creds.userdata_mounted = false;
         } else if line == "HOSTKEY=1" {
             creds.has_dropbear_host_key = true;
+        } else if let Some(nm) = line.strip_prefix("TECHO5_NAME=") {
+            if let Ok(valid) = validate_techo5_name(nm) {
+                creds.techo5_name = Some(valid);
+            }
+        } else if let Some(hn) = line.strip_prefix("HOSTNAME=") {
+            if let Ok(valid) = validate_hostname(hn) {
+                creds.hostname = Some(valid);
+            }
+        } else if line == "HAS_ESPHOME_KEY=1" {
+            creds.has_esphome_key = true;
         } else if let Some(rest) = line.strip_prefix("WIFI_SRC=") {
             if let Some((tag, path)) = rest.split_once('|') {
                 if let Some(kind) = WifiSourceKind::from_tag(tag) {

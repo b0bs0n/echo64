@@ -23,7 +23,8 @@ use crate::ota::{
 use crate::release::build_http_client;
 use crate::seed::{
     build_probe_credentials_script, build_ssh_reuse_script, build_wifi_import_script,
-    parse_probe_credentials_output, ExistingCredentials, WifiSourceKind,
+    parse_probe_credentials_output, sanitize_hostname, validate_esphome_key, validate_hostname,
+    validate_techo5_name, ExistingCredentials, WifiSourceKind,
 };
 use crate::sha256_hex;
 use crate::time::{utc_now_compact, utc_now_rfc3339};
@@ -208,6 +209,24 @@ pub fn probe_existing_credentials(
             LogLevel::Info,
             "creds",
             "Existing Dropbear SSH host key on /data will be preserved automatically.",
+        );
+    }
+    if creds.techo5_name.is_some() || creds.hostname.is_some() {
+        on_log(
+            LogLevel::Info,
+            "creds",
+            &format!(
+                "Detected existing device identity: name={}, hostname={}",
+                creds.techo5_name.as_deref().unwrap_or("<none>"),
+                creds.hostname.as_deref().unwrap_or("<auto>")
+            ),
+        );
+    }
+    if creds.has_esphome_key {
+        on_log(
+            LogLevel::Info,
+            "creds",
+            "Existing ESPHome encryption key on /data will be preserved unless replaced.",
         );
     }
     creds
@@ -596,6 +615,13 @@ pub struct FlashInputs<'a> {
     pub allow_old_tee: bool,
     pub wifi: WifiSeedPlan<'a>,
     pub ssh: SshSeedPlan<'a>,
+    /// Optional TECHO5 display name to write to `/data/misc/echolocal/name`.
+    pub techo5_name: Option<&'a str>,
+    /// Optional Linux hostname to write to `/data/techo5-linux/hostname` (auto-derived from `techo5_name` when omitted).
+    pub hostname: Option<&'a str>,
+    /// Optional 32-byte base64 ESPHome / Home Assistant Noise encryption key (`/data/misc/echolocal/psk`, mode `0600`).
+    /// When `None`, any existing key on `/data` is preserved untouched (or `echod` generates one on first boot).
+    pub esphome_key: Option<&'a str>,
     pub rollback_uboot_path: Option<&'a Path>,
     pub rollback_uboot_sha256: Option<&'a str>,
 }
@@ -684,6 +710,18 @@ pub fn build_install_plan(
             seed_names.push(format!("SSH: reuse ({})", detected.summary()));
         }
     }
+    let identity = resolve_identity(inputs)?;
+    if let Some(nm) = &identity.name {
+        seed_names.push(format!("TECHO5 name: \"{nm}\" (/data/misc/echolocal/name)"));
+    }
+    if let Some(hn) = &identity.hostname {
+        seed_names.push(format!("Hostname: {hn} (/data/techo5-linux/hostname)"));
+    }
+    if identity.esphome_key.is_some() {
+        seed_names.push("ESPHome key: write new (/data/misc/echolocal/psk)".to_string());
+    } else if connected.existing_creds.has_esphome_key {
+        seed_names.push("ESPHome key: keep existing (/data/misc/echolocal/psk)".to_string());
+    }
 
     build_frozen_write_plan(
         spec,
@@ -740,17 +778,50 @@ fn finish_cp(ws: &Workspace, cp: &mut FlashCheckpoint, device_name: &str) -> Res
     Ok(())
 }
 
+/// Validated optional device identity from [`FlashInputs`] (blank fields mean "keep existing").
+struct ResolvedIdentity {
+    name: Option<String>,
+    /// Explicit hostname, or one derived from `name`.
+    hostname: Option<String>,
+    esphome_key: Option<String>,
+}
+
+impl ResolvedIdentity {
+    fn is_empty(&self) -> bool {
+        self.name.is_none() && self.hostname.is_none() && self.esphome_key.is_none()
+    }
+}
+
+fn resolve_identity(inputs: &FlashInputs<'_>) -> Result<ResolvedIdentity, String> {
+    fn given(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let name = given(inputs.techo5_name).map(validate_techo5_name).transpose()?;
+    let hostname = match given(inputs.hostname) {
+        Some(h) => Some(validate_hostname(h)?),
+        None => name.as_deref().map(sanitize_hostname).filter(|h| !h.is_empty()),
+    };
+    let esphome_key = given(inputs.esphome_key).map(validate_esphome_key).transpose()?;
+    Ok(ResolvedIdentity { name, hostname, esphome_key })
+}
+
+/// Push `content` to `path` on the device and set its octal `mode` (e.g. `"600"`).
 fn seed_file(
     session: &mut dyn GadgetSession,
     path: &str,
     content: &str,
+    mode: &str,
     cancel: &AtomicBool,
     on_progress: ProgressFn<'_>,
 ) -> Result<(), String> {
     let b = content.as_bytes();
     let sha = sha256_hex(b);
     session.push_bytes(path, b, &sha, cancel, on_progress)?;
-    session.checked(&format!("chmod 600 {}", sh_quote(path)), &format!("chmod {path}"), Duration::from_secs(10))?;
+    session.checked(
+        &format!("chmod {mode} {}", sh_quote(path)),
+        &format!("chmod {path}"),
+        Duration::from_secs(10),
+    )?;
     Ok(())
 }
 
@@ -847,6 +918,8 @@ pub fn execute_install_plan(
     on_log: LogFn<'_>,
     on_progress: ProgressFn<'_>,
 ) -> Result<(), String> {
+    // Validate identity inputs before touching NAND so a bad value cannot fail mid-run.
+    let identity = resolve_identity(inputs)?;
     let mut cp = new_cp(
         "run",
         inputs.device_name,
@@ -950,10 +1023,11 @@ pub fn execute_install_plan(
         }
     }
 
-    // Seed or import Wi-Fi & SSH credentials onto /data/techo5-linux/ (never baked into SquashFS!)
-    let need_seed = inputs.wifi != WifiSeedPlan::None || inputs.ssh != SshSeedPlan::None;
+    // Seed or import Wi-Fi, SSH, and optional device name/hostname onto /data (never baked into SquashFS!)
+    let need_seed =
+        inputs.wifi != WifiSeedPlan::None || inputs.ssh != SshSeedPlan::None || !identity.is_empty();
     if need_seed {
-        on_log(LogLevel::Info, "flash", "Mounting /data and configuring Wi-Fi & SSH credentials...");
+        on_log(LogLevel::Info, "flash", "Mounting /data and configuring credentials & device identity...");
         connected.session.checked(
             "mkdir -p /mnt/data && (grep -q ' /mnt/data ' /proc/mounts 2>/dev/null || mount -t ubifs -o rw,noatime ubi0:userdata /mnt/data)",
             "mount userdata",
@@ -974,6 +1048,7 @@ pub fn execute_install_plan(
                         connected.session.as_mut(),
                         "/mnt/data/techo5-linux/wpa_supplicant.conf",
                         wpa,
+                        "600",
                         cancel,
                         on_progress,
                     )?;
@@ -1003,6 +1078,7 @@ pub fn execute_install_plan(
                         connected.session.as_mut(),
                         "/mnt/data/techo5-linux/authorized_keys",
                         keys,
+                        "600",
                         cancel,
                         on_progress,
                     )?;
@@ -1029,6 +1105,54 @@ pub fn execute_install_plan(
                     );
                 }
             }
+
+            if identity.name.is_some() || identity.esphome_key.is_some() {
+                connected.session.checked(
+                    "mkdir -p /mnt/data/misc/echolocal && chmod 700 /mnt/data/misc/echolocal",
+                    "mkdir /mnt/data/misc/echolocal",
+                    Duration::from_secs(10),
+                )?;
+            }
+
+            if let Some(nm) = &identity.name {
+                seed_file(
+                    connected.session.as_mut(),
+                    "/mnt/data/misc/echolocal/name",
+                    &format!("{nm}\n"),
+                    "644",
+                    cancel,
+                    on_progress,
+                )?;
+                on_log(LogLevel::Info, "flash", &format!("Set TECHO5 device name: \"{nm}\"."));
+            }
+
+            if let Some(hn) = &identity.hostname {
+                seed_file(
+                    connected.session.as_mut(),
+                    "/mnt/data/techo5-linux/hostname",
+                    &format!("{hn}\n"),
+                    "644",
+                    cancel,
+                    on_progress,
+                )?;
+                on_log(LogLevel::Info, "flash", &format!("Set Linux hostname: {hn}."));
+            }
+
+            if let Some(psk) = &identity.esphome_key {
+                seed_file(
+                    connected.session.as_mut(),
+                    "/mnt/data/misc/echolocal/psk",
+                    &format!("{psk}\n"),
+                    "600",
+                    cancel,
+                    on_progress,
+                )?;
+                on_log(
+                    LogLevel::Info,
+                    "flash",
+                    "Configured ESPHome encryption key (/data/misc/echolocal/psk, mode 0600).",
+                );
+            }
             Ok(())
         })();
 
@@ -1039,7 +1163,7 @@ pub fn execute_install_plan(
         );
         seed_res?;
         umount_res?;
-        on_log(LogLevel::Info, "flash", "Wi-Fi & SSH credentials configured cleanly.");
+        on_log(LogLevel::Info, "flash", "Wi-Fi, SSH, and device identity configured cleanly.");
     }
 
     finish_cp(ws, &mut cp, inputs.device_name)?;

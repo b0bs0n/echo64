@@ -183,6 +183,24 @@ fn mock_probe_fallback(st: &MockDeviceState) -> String {
     if st.userdata_files.contains_key("techo5-linux/dropbear/dropbear_ed25519_host_key") {
         out.push_str("HOSTKEY=1\n");
     }
+    if let Some(bytes) = st.userdata_files.get("misc/echolocal/name") {
+        let s = String::from_utf8_lossy(bytes).trim().to_string();
+        if !s.is_empty() {
+            out.push_str(&format!("TECHO5_NAME={s}\n"));
+        }
+    }
+    if let Some(bytes) = st.userdata_files.get("techo5-linux/hostname") {
+        let s = String::from_utf8_lossy(bytes).trim().to_string();
+        if !s.is_empty() {
+            out.push_str(&format!("HOSTNAME={s}\n"));
+        }
+    }
+    if let Some(bytes) = st.userdata_files.get("misc/echolocal/psk") {
+        let s = String::from_utf8_lossy(bytes).trim().to_string();
+        if (43..=44).contains(&s.len()) {
+            out.push_str("HAS_ESPHOME_KEY=1\n");
+        }
+    }
     out
 }
 
@@ -259,7 +277,8 @@ impl GadgetSession for MockGadgetSession {
             && !cmd.contains("mount -t ubifs")
             && !cmd.contains("umount /mnt/data")
             && cmd != "mkdir -p -m 0700 /mnt/data/techo5-linux"
-            && !cmd.starts_with("chmod 600 ")
+            && !cmd.starts_with("mkdir -p /mnt/data/")
+            && !cmd.starts_with("chmod ")
         {
             #[cfg(unix)]
             {
@@ -354,7 +373,7 @@ impl GadgetSession for MockGadgetSession {
         if let Some(rel) = remote_path.strip_prefix("/mnt/data/") {
             st.userdata_files.insert(rel.to_string(), data.to_vec());
         }
-        let map = if remote_path.contains("wpa_supplicant") || remote_path.contains("authorized_keys") {
+        let map = if remote_path.starts_with("/mnt/data/") {
             &mut st.seed_files
         } else {
             &mut st.staged

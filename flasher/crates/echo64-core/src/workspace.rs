@@ -131,6 +131,10 @@ pub struct DeviceConfig {
     #[serde(default)]
     pub ssh_pubkey_path: Option<String>,
     #[serde(default)]
+    pub techo5_name: Option<String>,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
     pub label: Option<String>,
 }
 
@@ -145,6 +149,8 @@ impl DeviceConfig {
             wifi_ssid: ws_cfg.wifi_ssid.clone(),
             wifi_country: ws_cfg.wifi_country.clone(),
             ssh_pubkey_path: ws_cfg.ssh_pubkey_path.clone(),
+            techo5_name: None,
+            hostname: None,
             label: None,
         }
     }

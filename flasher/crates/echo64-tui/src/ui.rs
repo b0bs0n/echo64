@@ -11,7 +11,7 @@ use ratatui::Frame;
 use echo64_core::apk::OPTIONAL_PACKAGES;
 use echo64_core::boards::BoardName;
 use echo64_core::runner::{BootEntryMode, WorkflowMode};
-use echo64_core::seed::{SshSeedMode, WifiSeedMode};
+use echo64_core::seed::{validate_esphome_key, SshSeedMode, WifiSeedMode};
 use echo64_core::transport::LogLevel;
 use echo64_core::ubi::DEFAULT_RESTORE_VOLUMES;
 
@@ -406,6 +406,60 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
                     rb.text(Line::styled(txt, fg(color)));
                 }
             }
+            rb.blank();
+            let existing = app.connected.as_ref().map(|c| &c.existing_creds);
+
+            let name_display = if !app.techo5_name.is_empty() || app.active_input == InputField::Techo5Name {
+                format!("{}{}", app.techo5_name, cur(InputField::Techo5Name))
+            } else if let Some(nm) = existing.and_then(|c| c.techo5_name.as_deref()) {
+                format!("<keep existing: \"{nm}\">")
+            } else {
+                "<optional — keeps existing or default>".to_string()
+            };
+            rb.kv(idx, "TECHO5 name:  ", name_display);
+            idx += 1;
+
+            let host_display = if !app.hostname.is_empty() || app.active_input == InputField::Hostname {
+                format!("{}{}", app.hostname, cur(InputField::Hostname))
+            } else if app.techo5_name.trim().is_empty() && existing.is_some_and(|c| c.hostname.is_some()) {
+                format!("<keep existing: {}>", app.effective_ssh_host())
+            } else {
+                format!("<auto: {}>", app.effective_ssh_host())
+            };
+            rb.kv(idx, "Hostname:     ", host_display);
+            idx += 1;
+
+            rb.kv(idx, "ESPHome key:  ", "[ Generate new 32-byte ESPHome / HA encryption key ]");
+            idx += 1;
+
+            let psk_span = if app.active_input == InputField::EsphomeKey {
+                let masked = "*".repeat(app.esphome_key.len().min(32));
+                Span::styled(
+                    format!("{masked}▎ ({} chars, Enter to save, empty to keep existing)", app.esphome_key.len()),
+                    fg(Color::Cyan),
+                )
+            } else if !app.esphome_key.trim().is_empty() {
+                let k = app.esphome_key.trim();
+                if validate_esphome_key(k).is_ok() {
+                    // Valid base64 is pure ASCII, so byte slicing cannot split a character
+                    Span::styled(
+                        format!("SET {}…{} — will write /data/misc/echolocal/psk", &k[..4], &k[k.len() - 4..]),
+                        fg(Color::Green),
+                    )
+                } else {
+                    Span::styled(
+                        format!("INVALID ({} chars) — click/Enter to edit or clear", k.chars().count()),
+                        fg(Color::Red),
+                    )
+                }
+            } else if existing.is_some_and(|c| c.has_esphome_key) {
+                Span::styled("✓ Detected on Echo (will keep existing /data/misc/echolocal/psk)", fg(Color::Green))
+            } else {
+                Span::styled("<optional — keeps existing or echod auto-generates on boot>", fg(Color::DarkGray))
+            };
+            rb.item(idx, vec![Span::styled("ESPHome PSK:  ", fg(Color::Yellow)), psk_span]);
+            idx += 1;
+
             let missing = app.software_ready_missing();
             rb.blank();
             if missing.is_empty() {
@@ -465,6 +519,16 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
                         .unwrap_or_else(|| "none found".to_string());
                     rb.text(format!("    /data Wi-Fi: {wifi_desc}"));
                     rb.text(format!("    /data SSH:   {ssh_desc}"));
+                    if creds.techo5_name.is_some() || creds.hostname.is_some() {
+                        rb.text(format!(
+                            "    /data Name:  {} | Hostname: {}",
+                            creds.techo5_name.as_deref().unwrap_or("<none>"),
+                            creds.hostname.as_deref().unwrap_or("<auto>")
+                        ));
+                    }
+                    if creds.has_esphome_key {
+                        rb.text("    /data ESPHome: existing encryption key present (preserved unless replaced)");
+                    }
                 }
             }
             rb.blank();
@@ -565,10 +629,22 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     rb.text("  After reboot, connect via SSH:");
                 }
-                rb.text(Line::styled(format!("    ssh {key_hint}root@{}.local", app.board.as_str()), bold(Color::Cyan)));
+                rb.text(Line::styled(
+                    format!("    ssh {key_hint}root@{}.local", app.effective_ssh_host()),
+                    bold(Color::Cyan),
+                ));
+                if app.shows_esphome_key() {
+                    rb.blank();
+                    rb.text("  ESPHome / Home Assistant encryption key (/data/misc/echolocal/psk):");
+                    rb.text(Line::styled(format!("    {}", app.esphome_key.trim()), bold(Color::Yellow)));
+                }
             }
             rb.blank();
             let mut idx = 0usize;
+            if app.shows_esphome_key() {
+                rb.btn(idx, "[ Copy ESPHome Key to Clipboard ]", Color::Yellow);
+                idx += 1;
+            }
             if app.connected.is_some() {
                 rb.btn(idx, "[ Open Interactive Rescue Shell (USB, Ctrl-] to return) ]", Color::Cyan);
                 idx += 1;
