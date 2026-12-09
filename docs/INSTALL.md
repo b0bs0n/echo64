@@ -8,8 +8,6 @@ Choose the path that fits your setup:
 2. **[Wi-Fi SSH Migration from 32-bit TECHO5 (`cannoli` only)](#path-2-existing-32-bit-techo5-on-echo-dot-5-cannoli--over-wi-fi-ssh)** — 100% over Wi-Fi with no USB cable and no case opening.
 3. **[Manual Python USB Installer](#path-3-manual-python-usb-installer)** — scriptable fallback for `cannoli` and `churro`.
 
-> **Echo Pop (`churro`) thermal warning:** Accessing `churro`'s internal USB test pads requires opening the enclosure, disconnecting the speaker, and removing the factory heatsink. Attach a temporary aluminum heatsink to the MT8519 SoC before powering on.
-
 ---
 
 ## Path 1: Native `echo64` Flasher (Recommended — USB)
