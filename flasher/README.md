@@ -17,14 +17,13 @@ Single-binary cross-platform installer, backup tool, and RAM-boot utility for 64
 - **RAM-boot rescue shell:** Boot the bare Linux 6.12 initramfs in RAM (zero flash writes) and drop
   directly into an interactive USB shell (`Ctrl-]` returns to the TUI).
 - **Fast 8349 firmware prep:** Slices only ~1.1 MiB via HTTP `Range` from the official 8349
-  firmware archive (or reads a local `.bin` dropped in `firmware/stock/`), extracts verified
-  `tee1.img`, builds dual-slot unlocked `uboot_a.img` + `uboot-ram.img`, and verifies the BL2
-  RSA-PSS signature on both images.
+  firmware archive (or reads a local `.bin` dropped in `firmware/stock/`), extracts `tee1.img`,
+  and builds dual-slot unlocked `uboot_a.img` + `uboot-ram.img`.
 - **Native 5 ms BL2 catch:** Reliably catches the ~500 ms MT8519 BL2 (`0e8d:2000`) boot window
   on macOS, Linux, and Windows, then drives Fastboot (`1949:*`) via pure-Rust `nusb` and the
   Linux 6.12 USB gadget console (`/dev/ttyGS0`) automatically.
-- **In-process custom SquashFS builder:** Downloads RSA-4096 verified `SHA256SUMS` / `APKINDEX`
-  catalogs and builds custom ZSTD SquashFS v4 images natively (or uses signed prebuilt images).
+- **In-process custom SquashFS builder:** Downloads the `echo64` & Alpine v3.25 package catalogs
+  and builds custom ZSTD SquashFS v4 images natively (or downloads prebuilt images).
 - **Safe NAND flashing & disk backups:** Streams verified UBI backups to
   `devices/<serial>/backups/`, refuses cross-serial restores, uses atomic checkpoints, writes
   `uboot_a` last with automatic rollback on readback mismatch, supports reusing saved Wi-Fi and
@@ -61,10 +60,10 @@ Running `echo64` with no arguments launches the interactive TUI. Scriptable subc
 exact same verified core:
 
 ```sh
-echo64 prep --board all                  # Prepare verified 8349 firmware into firmware/built/
+echo64 prep --board all                  # Prepare 8349 firmware into firmware/built/
 echo64 rescue --board cannoli            # RAM-boot bare Linux 6.12 rescue shell over USB (zero flash writes)
-echo64 ramboot --board cannoli           # Zero-flash RAM-boot of signed Linux 6.12 FIT
-echo64 backup --board cannoli            # Verified backup into devices/<serial>/backups/
+echo64 ramboot --board cannoli           # Zero-flash RAM-boot of Linux 6.12 FIT
+echo64 backup --board cannoli            # UBI backup into devices/<serial>/backups/
 echo64 setup-linux                       # Print Linux udev / ModemManager rules
 ```
 

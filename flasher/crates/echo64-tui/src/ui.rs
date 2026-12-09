@@ -202,8 +202,8 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
 
         Screen::FirstStartPrep => {
             rb.title("First Start — Prepare Official 8349 Firmware", Color::Cyan);
-            rb.text("Slices ~1.1 MiB via HTTP Range (or uses any .bin in firmware/stock/), extracts verified TEE,");
-            rb.text("and builds + BL2 RSA-PSS verifies uboot_a.img & uboot-ram.img.");
+            rb.text("Slices ~1.1 MiB via HTTP Range (or uses any .bin in firmware/stock/), extracts TEE,");
+            rb.text("and builds uboot_a.img & uboot-ram.img.");
             rb.blank();
             rb.item(0, vec![Span::raw("1. Prepare Echo Dot 5th Gen (cannoli)")]);
             rb.item(1, vec![Span::raw("2. Prepare Echo Pop 1st Gen (churro)")]);
@@ -255,7 +255,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
             let fw = if app.board == BoardName::Cannoli { &app.cannoli_fw } else { &app.churro_fw };
             let fw_label = match fw {
                 Some(m) => format!(
-                    " READY (uboot={}… tee={}… RSA-PSS OK) — click/Enter to rebuild",
+                    " READY (uboot={}… tee={}…) — click/Enter to rebuild",
                     &m.uboot_nand_sha256[..10],
                     &m.tee_sha256[..10]
                 ),
@@ -286,10 +286,10 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
                     Span::styled("Kernel FIT:   ", fg(Color::Yellow)),
                     match &app.boot_fit {
                         Some((lbl, b)) => Span::styled(
-                            format!("{lbl} ({:.2} MiB) VERIFIED [refresh]", b.len() as f64 / 1_048_576.0),
+                            format!("{lbl} ({:.2} MiB) READY [refresh]", b.len() as f64 / 1_048_576.0),
                             fg(Color::Green),
                         ),
-                        None => Span::styled("Not loaded — click/Enter to fetch signed releases", fg(Color::Red)),
+                        None => Span::styled("Not loaded — click/Enter to fetch releases", fg(Color::Red)),
                     },
                 ],
             );
@@ -305,7 +305,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
                 );
             }
             let mut idx = 2 + OPTIONAL_PACKAGES.len();
-            rb.kv(idx, "Prebuilt img: ", "[ Download RSA-4096 signed prebuilt .sqfs ]");
+            rb.kv(idx, "Prebuilt img: ", "[ Download prebuilt .sqfs ]");
             idx += 1;
             rb.kv(idx, "Custom build: ", "[ Build custom ZSTD SquashFS natively from .apks ]");
             idx += 1;

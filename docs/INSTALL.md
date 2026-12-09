@@ -4,7 +4,7 @@ Install **64-bit Linux 6.12 + Alpine 3.25 (`echo64`)** onto **Echo Dot 5th Gen (
 
 Choose the path that fits your setup:
 
-1. **[Native `echo64` Flasher (Recommended)](#path-1-native-echo64-flasher-recommended--usb)** — single cross-platform binary for macOS, Linux, and Windows. Handles 8349 firmware prep, signed image downloads or custom SquashFS builds, credential reuse, verified disk backups, NAND flashing, restore, and a RAM-boot rescue shell.
+1. **[Native `echo64` Flasher (Recommended)](#path-1-native-echo64-flasher-recommended--usb)** — single cross-platform binary for macOS, Linux, and Windows. Handles 8349 firmware prep, prebuilt image downloads or custom SquashFS builds, credential reuse, disk backups, NAND flashing, restore, and a RAM-boot rescue shell.
 2. **[Wi-Fi SSH Migration from 32-bit TECHO5 (`cannoli` only)](#path-2-existing-32-bit-techo5-on-echo-dot-5-cannoli--over-wi-fi-ssh)** — 100% over Wi-Fi with no USB cable and no case opening.
 3. **[Manual Python USB Installer](#path-3-manual-python-usb-installer)** — scriptable fallback for `cannoli` and `churro`.
 
@@ -65,11 +65,11 @@ cargo build --release -p echo64-tui
 ./echo64
 ```
 
-On first launch, choose to initialize the current directory (or create `./echo64-workspace/`) and let the flasher prepare the verified 8349 bootloader + TEE (~1.1 MiB HTTP `Range` slice, BL2 RSA-PSS verified). Then follow the 6 guided steps:
+On first launch, choose to initialize the current directory (or create `./echo64-workspace/`) and let the flasher prepare the 8349 bootloader + TEE (~1.1 MiB HTTP `Range` slice). Then follow the 6 guided steps:
 
 1. **Device:** Pick your board (`cannoli` or `churro`) and action (`Install echo64`, `Backup Only`, `Restore Saved Backup`, `RAM-Boot Rescue Shell`, `RAM-Boot Test`, or `Repair Interrupted Install`). Each Echo's config and backups are stored separately under `devices/<serial>/`.
 2. **Software & Credentials:**
-   - **Packages:** Pick a preset (`TECHO5`, `Base`, or `Full`) or toggle optional packages (`techo5-librespot` Spotify Connect, `techo5-airplay2`, Bluetooth, `techo5-aec`, `techo5-tailscale`, `echo64-debug`). Download the RSA-4096 signed prebuilt `.sqfs` or build a custom ZSTD SquashFS directly in-process from signed `.apk`s.
+   - **Packages:** Pick a preset (`TECHO5`, `Base`, or `Full`) or toggle optional packages (`techo5-librespot` Spotify Connect, `techo5-airplay2`, Bluetooth, `techo5-aec`, `techo5-tailscale`, `echo64-debug`). Download the prebuilt `.sqfs` or build a custom ZSTD SquashFS directly in-process from `.apk`s.
    - **Wi-Fi & SSH:** Defaults to reusing saved Wi-Fi directly from `/data` on the Echo (previous TECHO5, `echo64`, or stock OS — passphrases never leave the device) or switch to **Configure new** to enter credentials (kept strictly in RAM, never written to disk or logs) and generate/import an Ed25519 SSH key.
    - **Identity & ESPHome key (optional):** Set a **TECHO5 display name** (`/data/misc/echolocal/name`), **Linux hostname** (`/data/techo5-linux/hostname`, auto-derived from the TECHO5 name when blank), and **ESPHome / Home Assistant encryption key** (`/data/misc/echolocal/psk`, mode `0600` — leave blank to keep an existing key or let `echod` generate one on first boot, or press `E` to generate a fresh key).
 3. **Connect & RAM-Boot:** Unplug the Echo's power cable for 5 seconds, connect USB, click **Start Connect & Boot**, and plug power back in. The flasher catches the 500 ms BL2 window, boots the Linux 6.12 installer FIT in RAM (**zero flash writes**), probes `ubi0`, and inspects existing `/data` credentials.
@@ -82,10 +82,10 @@ On first launch, choose to initialize the current directory (or create `./echo64
 ### Scriptable CLI Subcommands
 
 ```bash
-./echo64 prep --board all          # Prepare verified 8349 firmware into firmware/built/
+./echo64 prep --board all          # Prepare 8349 firmware into firmware/built/
 ./echo64 rescue --board cannoli    # RAM-boot bare Linux 6.12 rescue shell over USB (zero flash writes)
-./echo64 ramboot --board cannoli   # Zero-flash RAM-boot of signed Linux 6.12 FIT
-./echo64 backup --board cannoli    # Verified UBI backup into devices/<serial>/backups/
+./echo64 ramboot --board cannoli   # Zero-flash RAM-boot of Linux 6.12 FIT
+./echo64 backup --board cannoli    # UBI backup into devices/<serial>/backups/
 ./echo64 setup-linux               # Print Linux udev / ModemManager rules
 ```
 
@@ -97,7 +97,7 @@ No USB cable, no opening the case, and no stock OTA file needed.
 
 ### Download & Verify Prebuilt Images
 
-Prebuilt, signed images are published on [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) (or build locally per [README.md](../README.md#building-from-source)):
+Prebuilt images are published on [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) (or build locally per [README.md](../README.md#building-from-source)):
 
 - **Boot FIT:** `cannoli-612-boot-a.itb` or `churro-612-boot-a.itb` (~11 MiB)
 - **Rootfs SquashFS:**
@@ -203,4 +203,4 @@ echo64-ota add techo5-librespot --reboot
 echo64-ota add echo64-debug --reboot
 ```
 
-`echo64-ota` builds the next A/B SquashFS in RAM, synchronizes `boot_<target>` if a newer signed `echo64-boot-<board>` FIT is available, verifies full SHA-256 readback, and switches the default slot atomically via `echo64-slot-ctl` (`UBI_IOCEBCH` on LEB 3). Holding **Vol+** at power-on always boots the untouched previous slot.
+`echo64-ota` builds the next A/B SquashFS in RAM, synchronizes `boot_<target>` if a newer `echo64-boot-<board>` FIT is available, verifies SHA-256 readback, and switches the default slot atomically via `echo64-slot-ctl` (`UBI_IOCEBCH` on LEB 3). Holding **Vol+** at power-on always boots the untouched previous slot.

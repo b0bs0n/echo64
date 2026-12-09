@@ -125,7 +125,7 @@ pub fn prepare_firmware_8349(
 
     on_log(
         LogLevel::Info,
-        "Building dual-slot unlocked bootloader & verifying BL2 RSA-PSS signatures...",
+        "Building dual-slot unlocked bootloader...",
     );
     let prepared = prepare_uboot_from_ota(&extracted)?;
     let meta = ws.save_built_firmware(
@@ -138,7 +138,7 @@ pub fn prepare_firmware_8349(
     on_log(
         LogLevel::Info,
         &format!(
-            "Prepared {} firmware: uboot_a={} ram={} tee={} (BL2 RSA-PSS OK)",
+            "Prepared {} firmware: uboot_a={} ram={} tee={}",
             board.as_str(),
             &meta.uboot_nand_sha256[..12],
             &meta.uboot_ram_sha256[..12],

@@ -1539,14 +1539,14 @@ impl App {
     fn spawn_fetch_catalog(&mut self) {
         let Some(ws) = self.ws.clone() else { return };
         let board = self.board;
-        self.spawn_worker("Fetching signed releases & APK catalog...", "internal panic fetching catalog", move |tx| {
+        self.spawn_worker("Fetching releases & package catalog...", "internal panic fetching catalog", move |tx| {
             let client = build_http_client();
-            send_log(tx, LogLevel::Info, "release", "Verifying signed SHA256SUMS.sig (RSA-4096)...");
+            send_log(tx, LogLevel::Info, "release", "Fetching release manifest...");
             let sums = fetch_verified_release_sums(&client, &ws.releases_dir())?;
-            send_log(tx, LogLevel::Info, "apk", "Verifying signed echo64 & Alpine v3.25 APKINDEX catalogs...");
+            send_log(tx, LogLevel::Info, "apk", "Fetching echo64 & Alpine v3.25 package catalogs...");
             let catalog = load_online_apk_catalog(&client, &ws.apk_cache_dir())?;
             let boot_label = board.expected_boot_filename();
-            send_log(tx, LogLevel::Info, "release", format!("Fetching & verifying {boot_label}..."));
+            send_log(tx, LogLevel::Info, "release", format!("Fetching {boot_label}..."));
             let (_, boot_fit, _) = fetch_verified_boot_fit(&client, &ws.releases_dir(), &sums, board)?;
             validate_nand_boot_fit(&boot_fit, board.spec())?;
             send_log(
@@ -1554,7 +1554,7 @@ impl App {
                 LogLevel::Info,
                 "release",
                 format!(
-                    "Verified catalog ({} echo64 / {} total pkgs) & {boot_label} OK.",
+                    "Loaded catalog ({} echo64 / {} total pkgs) & {boot_label}.",
                     catalog.echo64_count,
                     catalog.all_entries.len()
                 ),
@@ -1585,12 +1585,12 @@ impl App {
                 tx,
                 LogLevel::Info,
                 "release",
-                format!("Verified prebuilt {filename} ({:.2} MiB, sha256={}...).", bytes.len() as f64 / 1_048_576.0, &sha[..12]),
+                format!("Downloaded prebuilt {filename} ({:.2} MiB, sha256={}...).", bytes.len() as f64 / 1_048_576.0, &sha[..12]),
             );
             let _ = tx.send(WorkerEvent::SystemImageReady {
                 bytes,
                 label: filename,
-                source: "RSA-4096 signed prebuilt".to_string(),
+                source: "prebuilt release".to_string(),
             });
             Ok(())
         });

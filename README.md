@@ -1,6 +1,6 @@
 # echo64
 
-Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, **unified resident mic capture + in-process NEON FlushLock v2 DSP**, signed Alpine `apk` repository, native cross-platform USB flasher, and on-device A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, built for [TECHO5](https://github.com/HuskerMinion/techo5).
+Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, **unified resident mic capture + in-process NEON FlushLock v2 DSP**, Alpine `apk` repository, native cross-platform USB flasher, and on-device A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, built for [TECHO5](https://github.com/HuskerMinion/techo5).
 
 > **Quick Start — Installation:** See the **[Installation Guide (docs/INSTALL.md)](docs/INSTALL.md)** to flash with the single-binary native installer ([`flasher-v0.1.0`](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.1.0) for macOS, Linux, and Windows) or migrate over Wi-Fi from 32-bit TECHO5.
 
@@ -33,7 +33,7 @@ Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** 
 | **Thermal** | `mt8519-thermal` (`cpu-thermal`) with OP-TEE eFuse calibration | Verified |
 | **USB Console** | Mainline `mtu3` + `phy-mtk-tphy` CDC-ACM `/dev/ttyGS0` (unauthenticated root recovery shell) | Verified |
 | **Streaming & Voice** | AirPlay 2 + classic fallback (`techo5-shairport-sync` + `techo5-nqptp` + `shairport-sync` + `avahi`), Spotify Connect (`techo5-librespot`), pinned wake word models (`techo5-models`), 64-bit `echod`, optional `techo5-aec` & `techo5-tailscale` | Verified |
-| **Packaging & OTA** | Signed Alpine 3.25 `apk` repo (`aports/`), on-device RAM A/B SquashFS rebuild (`echo64-ota`), atomic `UBI_IOCEBCH` LEB-3 slot switcher (`echo64-slot-ctl`) | Verified on `churro` |
+| **Packaging & OTA** | Alpine 3.25 `apk` repo (`aports/`), on-device RAM A/B SquashFS rebuild (`echo64-ota`), atomic `UBI_IOCEBCH` LEB-3 slot switcher (`echo64-slot-ctl`) | Verified on `churro` |
 
 ### Playback DSP Architecture (`dsp/`)
 
@@ -59,12 +59,12 @@ The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously insid
 
 ---
 
-## Prebuilt Images & Signed `apk` Repository
+## Prebuilt Images & `apk` Repository
 
-Every push to `main` builds, verifies, signs (in an isolated `apk-signing` environment), and publishes:
+Every push to `main` builds and publishes:
 
-- **Signed Alpine 3.25 (`aarch64`) `apk` repository:** `https://b0bs0n.github.io/echo64/apk/v3.25` (includes all `echo64-*`, `echo64-boot-*`, `techo5-models`, `techo5-airplay2`, `techo5-librespot`, `techo5-aec`, `techo5-tailscale`, and `techo5-echod-*` packages, signed with [keys/echo64-2026.rsa.pub](keys/echo64-2026.rsa.pub)).
-- **Rolling prebuilt flash images:** [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) — `system-{cannoli,churro}-{base,techo5}.sqfs` (~13 MiB `base`, ~38.5 MiB `techo5`), `{cannoli,churro}-612-boot-a.itb` (~11 MiB), `SHA256SUMS`, and `SHA256SUMS.sig`.
+- **Alpine 3.25 (`aarch64`) `apk` repository:** `https://b0bs0n.github.io/echo64/apk/v3.25` (includes all `echo64-*`, `echo64-boot-*`, `techo5-models`, `techo5-airplay2`, `techo5-librespot`, `techo5-aec`, `techo5-tailscale`, and `techo5-echod-*` packages).
+- **Rolling prebuilt flash images:** [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) — `system-{cannoli,churro}-{base,techo5}.sqfs` (~13 MiB `base`, ~38.5 MiB `techo5`), `{cannoli,churro}-612-boot-a.itb` (~11 MiB), and `SHA256SUMS`.
 
 Verify downloaded release images against the public key committed in git before flashing:
 
