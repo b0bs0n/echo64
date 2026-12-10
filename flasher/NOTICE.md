@@ -1,11 +1,6 @@
 # Third-Party Notices
 
-The `echo64` native TUI flasher (`flasher/crates/echo64-core` and `flasher/crates/echo64-tui`)
-is licensed under the **GNU General Public License v2.0 only (`GPL-2.0-only`)**.
-
-It includes Rust ports and derivative works of components from `cannoli-os-builder` /
-`churro-os-builder` (FIT structure manipulation, RSA-PSS verification, and the ARM64 Vol+
-boot-slot selector hook `scripts/uboot-buttons.S`), licensed under the BSD-2-Clause License:
+`flasher/echo64.c` and `flasher/test_echo64.c` are licensed under **GPL-2.0-only** (zero third-party libraries). C11 ports of FIT shadowing and the ARM64 Vol+ slot-selector hook (`scripts/uboot-buttons.S`) derive from `cannoli-os-builder` / `churro-os-builder` under BSD-2-Clause:
 
 ```
 Copyright (c) 2026, Bryce Boe
@@ -31,7 +26,3 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
-
-The SquashFS builder statically links `libzstd` (BSD-3-Clause / GPL-2.0) and open-source Rust
-crates (`ratatui`, `crossterm`, `nusb`, `serialport`, `ureq`, `rustls`, `rsa`, `ssh-key`,
-`flate2`, `lzma-rs`, `sha1`, `sha2`) under MIT / Apache-2.0 / BSD licenses.

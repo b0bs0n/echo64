@@ -31,6 +31,8 @@ mic/test_echo_mic_*
 mic/*.so
 *.dSYM/
 
-# Rust flasher sources and build output
-!flasher/crates/*/src/
-flasher/target/
+# C11 flasher build outputs
+flasher/echo64
+flasher/test_echo64
+flasher/*.exe
+flasher/*.obj

@@ -6,6 +6,8 @@ on:
     tags: ["flasher-v*"]
     paths:
       - "flasher/**"
+      - "scripts/uboot-buttons.S"
+      - "scripts/uboot-el3-handoff.S"
       - "scripts/echo64lib.py"
       - "scripts/echo64-migrate-ssh.py"
       - "scripts/echo64-install.py"
@@ -15,8 +17,13 @@ on:
   pull_request:
     paths:
       - "flasher/**"
+      - "scripts/uboot-buttons.S"
+      - "scripts/uboot-el3-handoff.S"
       - "scripts/echo64lib.py"
+      - "scripts/echo64-migrate-ssh.py"
+      - "scripts/echo64-install.py"
       - "scripts/export-flasher-boards.py"
+      - "keys/echo64-2026.rsa.pub"
       - ".github/workflows/flasher.yml"
   workflow_dispatch:
 
@@ -33,25 +40,26 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: flasher -> target
-      - name: Verify board constants & golden vectors match echo64lib.py
+      - name: Verify board constants, key & golden vectors match echo64lib.py
         run: python3 scripts/export-flasher-boards.py --check
-      - name: Verify reproducible Vol+ hook assembly (Linux)
+      - name: Verify reproducible Vol+ & EL3 hook assembly (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
-          python3 flasher/scripts/build-uboot-hooks.py --check
-      - name: Run cargo test
-        working-directory: flasher
-        run: cargo test --workspace
-      - name: Run cargo clippy
-        working-directory: flasher
-        run: cargo clippy --workspace --all-targets
+          python3 scripts/export-flasher-boards.py --check --check-hooks
+      - name: Build & run C11 unit + mock target-agent tests (Unix)
+        if: runner.os != 'Windows'
+        run: make -C flasher test
+      - name: Build & run C11 unit tests with MSVC (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${Env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /std:c11 /O1 /W4 /wd4505 flasher\test_echo64.c /Fe:flasher\test_echo64.exe && cl /nologo /std:c11 /O1 /W4 flasher\echo64.c /Fe:flasher\echo64.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\flasher\test_echo64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\flasher\echo64.exe --version
 
   release:
     name: Build Release (${{ matrix.target }})
@@ -64,47 +72,43 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
-            ext: tar.gz
+            arch_flags: "-arch arm64"
             bin: echo64
           - os: macos-15
             target: x86_64-apple-darwin
-            ext: tar.gz
+            arch_flags: "-arch x86_64"
             bin: echo64
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            ext: tar.gz
+            arch_flags: ""
             bin: echo64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            ext: tar.gz
+            arch_flags: ""
             bin: echo64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            ext: zip
+            arch_flags: ""
             bin: echo64.exe
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: flasher -> target
-      - name: Build release binary
-        working-directory: flasher
-        run: cargo build --release --target ${{ matrix.target }} -p echo64-tui
-      - name: Package archive (Unix)
+      - name: Build & package release archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
+          make -C flasher clean
+          make -C flasher ARCH_FLAGS="${{ matrix.arch_flags }}"
           mkdir -p dist
-          tar -C "flasher/target/${{ matrix.target }}/release" -czf "dist/echo64-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
-      - name: Package archive (Windows)
+          tar -C flasher -czf "dist/echo64-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
+      - name: Build & package release archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $vs = & "${Env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /std:c11 /O1 /W4 flasher\echo64.c /Fe:flasher\echo64.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "flasher/target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath "dist/echo64-${{ matrix.target }}.zip"
+          Compress-Archive -Path "flasher/${{ matrix.bin }}" -DestinationPath "dist/echo64-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: flasher-${{ matrix.target }}

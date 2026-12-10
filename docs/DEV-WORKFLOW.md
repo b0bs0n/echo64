@@ -105,7 +105,16 @@ Run the native `aarch64` pipeline in [README.md](../README.md#building-from-sour
 
 ### 5.1 Zero-Flash USB RAM Boot (Best for Risky Kernel Experiments)
 
-Boots a test FIT image directly into DRAM via MediaTek BL2 USB (`0e8d:2000`) without modifying flash. Requires `pyusb` on the host (`pip install pyusb`) and a RAM-bootable fastboot U-Boot generated once from your `uboot_a` backup:
+Boots a test FIT image directly into DRAM via MediaTek BL2 USB (`0e8d:2000`) without modifying flash or depending on the device's NAND bootloader:
+
+```bash
+make -C flasher
+./flasher/echo64 ramboot --board cannoli out/cannoli-612-boot-a.itb
+# Or drop straight into the stage-1 RAM rescue shell over /dev/ttyGS0:
+./flasher/echo64 rescue --board cannoli out/cannoli-612-boot-a.itb
+```
+
+Legacy Python alternative (requires `pyusb`, `pyserial`, a `firebreak` checkout, and an unlocked NAND `uboot_a` or EL3-shimmed RAM U-Boot):
 
 ```bash
 python3 scripts/patch-uboot-unlocked.py \

@@ -4,7 +4,7 @@ Install **64-bit Linux 6.12 + Alpine 3.25 (`echo64`)** onto **Echo Dot 5th Gen (
 
 Choose the path that fits your setup:
 
-1. **[Native `echo64` Flasher (Recommended)](#path-1-native-echo64-flasher-recommended--usb)** — single cross-platform binary for macOS, Linux, and Windows. Handles 8349 firmware prep, prebuilt image downloads or custom SquashFS builds, credential reuse, disk backups, NAND flashing, restore, and a RAM-boot rescue shell.
+1. **[Native `echo64` Flasher (Recommended)](#path-1-native-echo64-flasher-recommended--usb)** — zero-dependency single-file C11 binary (~83–133 KiB) for macOS, Linux, and Windows. Boots straight over BL2 USB on fully stock unpatched units or units with corrupted UBI volumes, and handles 8349 firmware prep, verified prebuilt image downloads or custom first-boot package selection, credential reuse, disk backups, NAND flashing, restore, and a RAM-boot rescue shell.
 2. **[Wi-Fi SSH Migration from 32-bit TECHO5 (`cannoli` only)](#path-2-existing-32-bit-techo5-on-echo-dot-5-cannoli--over-wi-fi-ssh)** — 100% over Wi-Fi with no USB cable and no case opening.
 3. **[Manual Python USB Installer](#path-3-manual-python-usb-installer)** — scriptable fallback for `cannoli` and `churro`.
 
@@ -14,7 +14,7 @@ Choose the path that fits your setup:
 
 ### 1. Download & Verify the Flasher
 
-Download the binary for your OS plus `SHA256SUMS` from [GitHub Releases (`flasher-v0.1.0`)](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.1.0):
+Download the binary for your OS plus `SHA256SUMS` from [GitHub Releases (`flasher-v0.2.0`)](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.2.0):
 
 | Platform | Archive |
 |---|---|
@@ -30,19 +30,18 @@ Create a dedicated workspace folder (the flasher keeps all firmware, caches, key
 mkdir -p echo64-flasher && cd echo64-flasher
 
 # Example for macOS Apple Silicon (swap filename for your platform):
-gh release download flasher-v0.1.0 --repo b0bs0n/echo64 \
+gh release download flasher-v0.2.0 --repo b0bs0n/echo64 \
   -p "echo64-aarch64-apple-darwin.tar.gz" -p "SHA256SUMS"
 
 shasum -a 256 -c --ignore-missing SHA256SUMS   # Linux: sha256sum -c --ignore-missing SHA256SUMS
 tar -xzf echo64-aarch64-apple-darwin.tar.gz
 ```
 
-Or build from source with Rust (`cargo`):
+Or build the zero-dependency C11 unity binary from source in under a second:
 
 ```bash
-cd flasher
-cargo build --release -p echo64-tui
-./target/release/echo64
+make -C flasher          # macOS & Linux (Windows MSVC: cl /std:c11 /O1 flasher\echo64.c)
+./flasher/echo64
 ```
 
 ### 2. One-Time OS USB Setup
@@ -59,34 +58,34 @@ cargo build --release -p echo64-tui
   ```
 - **Windows:** USB serial (`0e8d:2000` BL2 and `0525:a4a7` Linux gadget console) works out of the box on Windows 10/11. If Fastboot (`1949:0660` for `cannoli`, `1949:0690` / `1949:0819` for `churro`) is not recognized, bind **WinUSB** to it once using [Zadig](https://zadig.akeo.ie/).
 
-### 3. Run the Interactive TUI
+### 3. Run the Guided Interactive Flasher
 
 ```bash
 ./echo64
 ```
 
-On first launch, choose to initialize the current directory (or create `./echo64-workspace/`) and let the flasher prepare the 8349 bootloader + TEE (~1.1 MiB HTTP `Range` slice). Then follow the 6 guided steps:
+Running `./echo64` with no arguments launches the guided interactive wizard (firmware, verified release images, SSH keys, and per-serial backups under `devices/<serial>/backups/<timestamp>/` stay self-contained inside `--dir`, default `.`):
 
-1. **Device:** Pick your board (`cannoli` or `churro`) and action (`Install echo64`, `Backup Only`, `Restore Saved Backup`, `RAM-Boot Rescue Shell`, `RAM-Boot Test`, or `Repair Interrupted Install`). Each Echo's config and backups are stored separately under `devices/<serial>/`.
-2. **Software & Credentials:**
-   - **Packages:** Pick a preset (`TECHO5`, `Base`, or `Full`) or toggle optional packages (`techo5-librespot` Spotify Connect, `techo5-airplay2`, Bluetooth, `techo5-aec`, `techo5-tailscale`, `echo64-debug`). Download the prebuilt `.sqfs` or build a custom ZSTD SquashFS directly in-process from `.apk`s.
-   - **Wi-Fi & SSH:** Defaults to reusing saved Wi-Fi directly from `/data` on the Echo (previous TECHO5, `echo64`, or stock OS — passphrases never leave the device) or switch to **Configure new** to enter credentials (kept strictly in RAM, never written to disk or logs) and generate/import an Ed25519 SSH key.
-   - **Identity & ESPHome key (optional):** Set a **TECHO5 display name** (`/data/misc/echolocal/name`), **Linux hostname** (`/data/techo5-linux/hostname`, auto-derived from the TECHO5 name when blank), and **ESPHome / Home Assistant encryption key** (`/data/misc/echolocal/psk`, mode `0600` — leave blank to keep an existing key or let `echod` generate one on first boot, or press `E` to generate a fresh key).
-3. **Connect & RAM-Boot:** Unplug the Echo's power cable for 5 seconds, connect USB, click **Start Connect & Boot**, and plug power back in. The flasher catches the 500 ms BL2 window, boots the Linux 6.12 installer FIT in RAM (**zero flash writes**), probes `ubi0`, and inspects existing `/data` credentials.
-4. **Verified Backup:** Streams `uboot_a`, `boot_a`, `tee1`, `tee2`, `mcupm_a`, and `scp_a` to `devices/<serial>/backups/<timestamp>/` with full SHA-256 readback verification.
-5. **Review & Flash:** Inspect the frozen write plan, type `WRITE` to unlock NAND flashing. Volumes write via detached `setsid ubiupdatevol` with SHA-256 readback and atomic checkpoints; `uboot_a` is always written **last** with automatic rollback on mismatch.
-6. **Done:** Shows your `ssh root@<hostname>.local` command, lets you copy any newly configured ESPHome key to the clipboard, open an interactive USB rescue shell, or reboot straight into `echo64`.
-
-> **Tip:** Press `v` anytime to toggle **Text Select Mode** (disables mouse capture so you can drag-select text in your terminal), `y` to copy the entire console log to the clipboard, or `c` to expand/shrink the console pane.
+1. **Board & Action:** Pick your board (`cannoli` or `churro`) and action (`Install`, `Backup`, `Restore`, `Rescue Shell`, or `RAM-Boot`).
+2. **Profile & Credentials:**
+   - **Packages:** Pick a preset (`techo5`, `base`, or `full`) or select a custom package list (seeds `/data/techo5-linux/firstboot-world` so `echo64-ota` converges the custom package set on first boot).
+   - **Wi-Fi & SSH:** Defaults to reusing saved Wi-Fi directly from `/data` on the Echo (previous TECHO5, `echo64`, or stock OS — passphrases never leave the device) or configure new Wi-Fi credentials (kept strictly in RAM, wiped after push) and generate/import an Ed25519 SSH key.
+   - **Identity & ESPHome key (optional):** Set a **TECHO5 display name** (`/data/misc/echolocal/name`), **Linux hostname** (`/data/techo5-linux/hostname`, auto-derived from the TECHO5 name when blank), and **ESPHome / Home Assistant encryption key** (`/data/misc/echolocal/psk`, mode `0600` — leave blank to keep an existing key or enter `gen` to generate a fresh 32-byte key).
+3. **Connect & RAM-Boot:** Unplug the Echo's power cable for 5 seconds, connect USB, and plug power back in. The flasher prepares the 8349 bootloader + TEE (~925 KiB HTTPS `Range` slice) automatically if needed, catches the 500 ms BL2 window (`0e8d:2000`) with an in-memory EL3 GICv3 + SMC handoff (bypassing whatever bootloader or corrupted `ubi0` state is on NAND), boots the Linux 6.12 installer FIT in RAM (**zero flash writes**), probes `ubi0`, and inspects existing `/data` credentials.
+4. **Verified Backup:** Streams `uboot_a`, `boot_a`, `tee1`, `tee2`, `mcupm_a`, and `scp_a` to `devices/<serial>/backups/<timestamp>/` with double SHA-256 verification (device-side + host-side).
+5. **Frozen Write Plan & Flash:** Inspect the frozen write plan and type `WRITE` to unlock NAND flashing. Volumes write via detached `setsid ubiupdatevol` with SHA-256 readback; `uboot_a` is always written **last** with autonomous target-side RAM rollback (`/tmp/e64/uboot_a.orig`) on mismatch.
+6. **Done:** Prints your `ssh root@<hostname>.local` command (and any newly generated ESPHome key), then lets you reboot straight into `echo64` or drop into an interactive USB rescue shell (`Ctrl-]` exits).
 
 ### Scriptable CLI Subcommands
 
 ```bash
-./echo64 prep --board all          # Prepare 8349 firmware into firmware/built/
-./echo64 rescue --board cannoli    # RAM-boot bare Linux 6.12 rescue shell over USB (zero flash writes)
-./echo64 ramboot --board cannoli   # Zero-flash RAM-boot of Linux 6.12 FIT
-./echo64 backup --board cannoli    # UBI backup into devices/<serial>/backups/
-./echo64 setup-linux               # Print Linux udev / ModemManager rules
+./echo64 prep --board all                    # Prepare 8349 firmware into firmware/built/
+./echo64 install --board cannoli --wifi-reuse --ssh-gen --reboot
+./echo64 backup --board cannoli              # Verified UBI backup into devices/<serial>/backups/
+./echo64 restore --board cannoli --backup <dir>
+./echo64 rescue --board cannoli              # RAM-boot bare Linux 6.12 rescue shell over USB
+./echo64 ramboot --board cannoli [boot.itb]  # Zero-flash RAM-boot of Linux 6.12 FIT
+./echo64 setup-linux                         # Print Linux udev / ModemManager rules
 ```
 
 ---
@@ -150,7 +149,7 @@ After rebooting into 64-bit `echo64` on slot A, your existing `/data/misc/echolo
 
 ## Path 3: Manual Python USB Installer
 
-If you prefer the standalone Python scripts (`scripts/echo64-install.py` + `scripts/patch-uboot-unlocked.py`) over the native Rust flasher:
+If you prefer the standalone Python scripts (`scripts/echo64-install.py` + `scripts/patch-uboot-unlocked.py`) over the native C11 flasher:
 
 ### Prerequisites
 - Verified `echo64` images: `out/<board>-612-boot-a.itb` and `out/system-<board>-techo5.sqfs` (or `system-<board>-base.sqfs`).

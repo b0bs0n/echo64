@@ -2,7 +2,7 @@
 
 Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, **unified resident mic capture + in-process NEON FlushLock v2 DSP**, Alpine `apk` repository, native cross-platform USB flasher, and on-device A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, built for [TECHO5](https://github.com/HuskerMinion/techo5).
 
-> **Quick Start — Installation:** See the **[Installation Guide (docs/INSTALL.md)](docs/INSTALL.md)** to flash with the single-binary native installer ([`flasher-v0.1.0`](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.1.0) for macOS, Linux, and Windows) or migrate over Wi-Fi from 32-bit TECHO5.
+> **Quick Start — Installation:** See the **[Installation Guide (docs/INSTALL.md)](docs/INSTALL.md)** to flash with the zero-dependency native C11 installer ([`flasher-v0.2.0`](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.2.0) for macOS, Linux, and Windows) or migrate over Wi-Fi from 32-bit TECHO5.
 
 > **Legal & flash safety:** No proprietary blobs (stock bootloaders, vendor audio tuning tables) are shipped here; MT7663 Wi-Fi/BT firmware (`mt7663pr2h.bin`, `mt7663_n9_v3.bin`) is fetched at build time from upstream `linux-firmware` (tag-pinned & SHA-256 verified), and the `dsp/` playback plugins use clean-room parametric RBJ filters only. In DTS, `mtd0..mtd6` are `read-only;` and `ubi0` (`mtd7`) stops at `0x1fe00000` before the factory SPI-NAND BBT.
 
@@ -74,7 +74,7 @@ openssl dgst -sha256 -verify keys/echo64-2026.rsa.pub \
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-See **[docs/INSTALL.md](docs/INSTALL.md)** for the native `echo64` TUI/CLI flasher ([`flasher-v0.1.0`](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.1.0)), Wi-Fi SSH migration (`scripts/echo64-migrate-ssh.py`), and manual USB RAM-boot scripts (`scripts/echo64-install.py`).
+See **[docs/INSTALL.md](docs/INSTALL.md)** for the zero-dependency native C11 `echo64` flasher ([`flasher/`](flasher/)), Wi-Fi SSH migration (`scripts/echo64-migrate-ssh.py`), and manual USB RAM-boot scripts (`scripts/echo64-install.py`).
 
 ---
 
