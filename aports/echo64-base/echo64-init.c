@@ -483,6 +483,17 @@ static ssize_t read_small_file(const char *path, char *buf, size_t cap)
 	return n;
 }
 
+#ifdef __linux__
+static void write_sysctl(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	(void)write(fd, val, strlen(val));
+	close(fd);
+}
+#endif
+
 static int write_small_file(const char *path, const char *data, mode_t mode, bool do_sync)
 {
 	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
@@ -1222,6 +1233,8 @@ int main(int argc, char **argv)
 	ensure_mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, NULL);
 	ensure_mount("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
 	ensure_mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
+	/* Let schedutil size RT tasks (mt76-sdio, nqptp) by PELT util instead of slamming max OPP. */
+	write_sysctl("/proc/sys/kernel/sched_util_clamp_min_rt_default", "0\n");
 #endif
 
 	ensure_busybox_applets();
