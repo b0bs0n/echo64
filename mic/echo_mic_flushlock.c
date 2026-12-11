@@ -967,6 +967,7 @@ typedef struct {
     double in_buf[FL_WIN][MAX_MICS];
     double echo_buf[FL_WIN][MAX_MICS];
     int echo_active_hops;
+    int ec_old_tail_hops;
     real_t scan_ola[FL_BEAMS][FL_WIN];
     real_t out_ola[FL_WIN];
 
@@ -1693,10 +1694,16 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         p_bg /= (double)n_sb;
         ec_old /= (double)n_sb;
         bool ec_active = ec_old > 1e-7;
+        if (ec_active)
+            e->ec_old_tail_hops = 300;
+        else if (e->ec_old_tail_hops > 0)
+            e->ec_old_tail_hops--;
+        bool post_ec = !ec_active && (e->ec_old_tail_hops > 0);
         double ratio = p_cur / (p_bg + 1e-15);
 
         bool skip_bg = (e->bg_updates > 30) && !ec_active &&
-                       ((e->freeze_hops > 360) || (e->freeze_hops > 0 && ratio > 1.25));
+                       ((e->freeze_hops > 360 && !(post_ec && ratio < 0.25)) ||
+                        (e->freeze_hops > 0 && ratio > 1.25));
 
         if (!skip_bg) {
             e->bg_updates++;
@@ -1705,6 +1712,11 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                 if (e->wake_hold > 0.45 && e->freeze_hops > 0 && !ec_active && ratio > 1.35) {
                     amp = sqrt(1.35 / ratio);
                     alpha = 0.997;
+                } else if (ec_active) {
+                    /* Keep Huber clamping active during echo so intermittent loud chimes cannot
+                     * trip bg_elev_hops and inflate R_bg1/R_cov above subsequent quiet speech. */
+                    amp = ratio > 2.2 ? sqrt(2.2 / ratio) : 1.0;
+                    alpha = 0.993;
                 } else if (ratio > 2.2) {
                     e->bg_elev_hops++;
                     if (e->bg_elev_hops >= 75) {
@@ -1714,7 +1726,10 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                         alpha = 0.993;
                     }
                 } else {
-                    e->bg_elev_hops = e->bg_elev_hops > 1 ? (e->bg_elev_hops - 1) : 0;
+                    if (post_ec && ratio < 0.25)
+                        e->bg_elev_hops = 0;
+                    else
+                        e->bg_elev_hops = e->bg_elev_hops > 1 ? (e->bg_elev_hops - 1) : 0;
                     alpha = (ratio < 0.25) ? 0.96 : 0.991;
                 }
             } else {

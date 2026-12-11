@@ -742,11 +742,91 @@ static void test_playback_and_focus_decay(void) {
     echo_mic_fl_deinit();
 }
 
+static double mean_rbg1_trace(const FLEngine *e) {
+    double tr = 0.0;
+    for (int f = e->doa_f0; f < e->doa_f1; f++) {
+        int df = f - FL_DOA_LO;
+        tr += e->R_bg1[df][0].r + e->R_bg1[df][4].r + e->R_bg1[df][8].r;
+    }
+    return tr / (double)((e->doa_f1 - e->doa_f0) * MAX_MICS);
+}
+
+static void test_echo_bg_huber_clamp(void) {
+    CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "fl_init for echo bg clamp test failed");
+    static double mics[ECHO_MIC_CLEAN_BLOCK * MAX_MICS];
+    static double ref[ECHO_MIC_CLEAN_BLOCK];
+    int16_t out[ECHO_MIC_CLEAN_BLOCK];
+    echo_mic_fl_out_t meta;
+    echo_mic_fl_ctrl_t ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.aec_adapt = 1;
+    ctrl.leveling = 1;
+    ctrl.mic_gain_db = 20;
+
+    /* 1. Converge quiet-room background floor (~2 s). */
+    for (int b = 0; b < 100; b++) {
+        for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+            ref[i] = 0.0;
+            for (int m = 0; m < MAX_MICS; m++)
+                mics[i * MAX_MICS + (uint32_t)m] = 0.0003 * rng_unit();
+        }
+        echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+    }
+    double quiet_bg = mean_rbg1_trace(&g_fl);
+
+    /* 2. Loud 3 s playback burst with strong unmodeled nonlinear residual:
+     *    bg_elev_hops must not trip and R_bg1 must stay bounded (not +25..35 dB). */
+    uint64_t t = 0;
+    for (int b = 0; b < 150; b++) {
+        for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++, t++) {
+            double ph = (double)t / 16000.0;
+            double r = 0.35 * sin(2.0 * M_PI * 880.0 * ph) + 0.15 * sin(2.0 * M_PI * 1320.0 * ph);
+            ref[i] = r;
+            double nl = 0.05 * r * r * r;
+            for (int m = 0; m < MAX_MICS; m++)
+                mics[i * MAX_MICS + (uint32_t)m] = 0.40 * r + nl + 0.0003 * rng_unit();
+        }
+        echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+    }
+    double echo_bg = mean_rbg1_trace(&g_fl);
+    double rise_db = 10.0 * log10((echo_bg + 1e-18) / (quiet_bg + 1e-18));
+    CHECK(g_fl.bg_elev_hops < 10, "ec_active ramped bg_elev_hops to %lld",
+          (long long)g_fl.bg_elev_hops);
+    CHECK(rise_db < 12.0, "loud echo inflated R_bg1 by %.1f dB (expected < 12 dB)", rise_db);
+
+    /* 3. Playback stops and wake sets freeze_hops = 520: downward recovery (ratio < 0.25)
+     *    must still decay R_bg1 during the post-echo tail instead of freezing it. */
+    g_fl.freeze_hops = 520;
+    for (int f = g_fl.doa_f0; f < g_fl.doa_f1; f++) {
+        int df = f - FL_DOA_LO;
+        for (int i = 0; i < 9; i++)
+            g_fl.R_bg1[df][i] = c64_scale(g_fl.R_bg1[df][i], 100.0);
+    }
+    double before_decay = mean_rbg1_trace(&g_fl);
+    for (int b = 0; b < 75; b++) { /* 1.5 s (inside freeze_hops > 360 window after 0.8 s delay) */
+        for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+            ref[i] = 0.0;
+            for (int m = 0; m < MAX_MICS; m++)
+                mics[i * MAX_MICS + (uint32_t)m] = 0.0003 * rng_unit();
+        }
+        echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+    }
+    double after_decay = mean_rbg1_trace(&g_fl);
+    CHECK(after_decay < 0.5 * before_decay,
+          "post-echo R_bg1 stayed frozen during freeze_hops (before=%.3e after=%.3e)",
+          before_decay, after_decay);
+
+    printf("echo bg Huber clamp & post-echo decay: OK (rise=%.1f dB, decay=%.2fx)\n", rise_db,
+           before_decay / (after_decay + 1e-18));
+    echo_mic_fl_deinit();
+}
+
 int main(void) {
     printf("sizeof: FLEngine=%zu MWWModel=%zu\n", sizeof(FLEngine), sizeof(MWWModel));
     CHECK(sizeof(MWWModel) < 256u * 1024u, "MWWModel is %zu bytes (>= 256 KB)", sizeof(MWWModel));
     test_counter_wrap();
     test_playback_and_focus_decay();
+    test_echo_bg_huber_clamp();
     test_tflite();
     if (g_fail) {
         printf("test_w1_safety: FAILED\n");
