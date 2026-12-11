@@ -7,7 +7,7 @@
  * steps with zero worker threads, mutexes, FIFO remainder queues, or discrete lock state machines:
  *   - Multi-channel Kalman PBFDAF + volume-invariant physical Hammerstein NL-AEC (N=512, B=160)
  *   - 4x COLA zero-padded STFT (W=640, N=1024, H=160; 30 ms algorithmic latency)
- *   - Trace-bounded causal 4-tap RLS-WPE dereverberation + 4-tap WPD MVDR scan/target beamformers
+ *   - Shared WNG-bounded 6x6 2-tap (40 ms lag) WPD MVDR scan/target beamformers
  *   - Closed-form 3x3 Cholesky Whitened Capon DOA + continuous exponential directional focus
  *   - Always-on 9-beam NEON INT8 microWakeWord v2 + non-destructive FlushLock probe & hot-swap
  */
@@ -41,7 +41,7 @@ typedef struct {
 int echo_mic_fl_init(uint32_t board_id);
 void echo_mic_fl_deinit(void);
 
-/* Reset transient hop/OLA/HPF buffers (e.g. after capture discontinuity) without wiping R_bg. */
+/* Reset transient hop/OLA/HPF buffers (e.g. after capture discontinuity) without wiping R_cov. */
 void echo_mic_fl_reset_queues(void);
 
 /*

@@ -11,7 +11,7 @@
  *      15.625 Hz bin spacing, and 24 ms linear-convolution guard band.
  *   3. Volume-invariant physical Hammerstein + Kalman PBFDAF NL-AEC (N=512, B=160, 250 ms tail):
  *      - Physical r^2 and |r|r excursion basis stays invariant across playback ducking.
- *   4. Trace-bounded causal 4-tap RLS-WPE + WNG-bounded 4-tap WPD MVDR scan/target beamformers.
+ *   4. Shared WNG-bounded 6x6 2-tap (40 ms lag) WPD MVDR scan/target beamformers.
  *   5. Closed-form 3x3 Cholesky Whitened Capon DOA + continuous exponential directional focus.
  */
 #ifdef __APPLE__
@@ -46,13 +46,9 @@
 
 #define FL_BEAMS      8              /* 8 fixed scan azimuths (45 deg spacing) */
 #define FL_WW_BEAMS   (FL_BEAMS + 1) /* 8 scan + 1 steered target beam */
-#define FL_WPD_TAPS   4
-#define FL_WPD_DIM    (MAX_MICS * FL_WPD_TAPS) /* 12 (exact 3 x 4-lane NEON) */
-
-#define FL_WPE_TAPS   4
-#define FL_WPE_DELAY  4                        /* 40 ms (= FL_WIN, strictly past direct path) */
-#define FL_WPE_DIM    (MAX_MICS * FL_WPE_TAPS) /* 12 (exact 3 x 4-lane NEON) */
-#define FL_WPE_RING   16
+#define FL_WPD_TAPS   2
+#define FL_WPD_LAG    4                        /* 40 ms (= FL_WIN, strictly past direct path) */
+#define FL_WPD_DIM    (MAX_MICS * FL_WPD_TAPS) /* 6 (3 mics x 2 taps, 4+2 NEON) */
 
 #define FL_AEC_N      512
 #define FL_AEC_K      (FL_AEC_N / 2 + 1) /* 257 */
@@ -148,7 +144,7 @@ static void fl_diffuse_coherence(const FLGeometry *g, const double *freqs, int n
     }
 }
 
-/* ---- Compact NEON Hermitian Cholesky & 12-tap SIMD kernels (zero Jacobi eigh) ---- */
+/* ---- Compact NEON Hermitian Cholesky & 6-dim SIMD kernels (zero Jacobi eigh) ---- */
 static int fl_cholesky_invd(int n, const c64 *A, c64 *L, real_t *inv_diag) {
     real_t id_local[FL_WPD_DIM];
     real_t *id = inv_diag ? inv_diag : id_local;
@@ -248,20 +244,17 @@ static inline double fl_quad_herm_lower(int K, const c64 *R, const c64 *w) {
     return (double)acc;
 }
 
-static inline c64 fl_dot12_conj_a(const c64 w[FL_WPD_DIM], const c64 x[FL_WPD_DIM]) {
-#if FL_NEON_F32
+static inline c64 fl_dot6_conj_a(const c64 w[FL_WPD_DIM], const c64 x[FL_WPD_DIM]) {
+#if FL_NEON_F32 && (FL_WPD_DIM == 6)
     const float *wf = &w[0].r, *xf = &x[0].r;
     float32x4x2_t w0 = vld2q_f32(wf), x0 = vld2q_f32(xf);
-    float32x4x2_t w1 = vld2q_f32(wf + 8), x1 = vld2q_f32(xf + 8);
-    float32x4x2_t w2 = vld2q_f32(wf + 16), x2 = vld2q_f32(xf + 16);
+    float32x2x2_t w1 = vld2_f32(wf + 8), x1 = vld2_f32(xf + 8);
     float32x4_t ar = vmlaq_f32(vmulq_f32(w0.val[0], x0.val[0]), w0.val[1], x0.val[1]);
     float32x4_t ai = vmlsq_f32(vmulq_f32(w0.val[0], x0.val[1]), w0.val[1], x0.val[0]);
-    ar = vmlaq_f32(vmlaq_f32(ar, w1.val[0], x1.val[0]), w1.val[1], x1.val[1]);
-    ai = vmlsq_f32(vmlaq_f32(ai, w1.val[0], x1.val[1]), w1.val[1], x1.val[0]);
-    ar = vmlaq_f32(vmlaq_f32(ar, w2.val[0], x2.val[0]), w2.val[1], x2.val[1]);
-    ai = vmlsq_f32(vmlaq_f32(ai, w2.val[0], x2.val[1]), w2.val[1], x2.val[0]);
     float32x2_t r2 = vadd_f32(vget_low_f32(ar), vget_high_f32(ar));
     float32x2_t i2 = vadd_f32(vget_low_f32(ai), vget_high_f32(ai));
+    r2 = vmla_f32(vmla_f32(r2, w1.val[0], x1.val[0]), w1.val[1], x1.val[1]);
+    i2 = vmls_f32(vmla_f32(i2, w1.val[0], x1.val[1]), w1.val[1], x1.val[0]);
     c64 z = {vget_lane_f32(r2, 0) + vget_lane_f32(r2, 1),
              vget_lane_f32(i2, 0) + vget_lane_f32(i2, 1)};
     return z;
@@ -273,38 +266,7 @@ static inline c64 fl_dot12_conj_a(const c64 w[FL_WPD_DIM], const c64 x[FL_WPD_DI
 #endif
 }
 
-static inline void fl_rank1_lower12(c64 *R, const c64 y[FL_WPD_DIM], real_t aw, real_t step) {
-#if FL_NEON_F32
-    float32x4_t vaw = vdupq_n_f32(aw);
-    const float *yf = &y[0].r;
-    float32x4x2_t y0 = vld2q_f32(yf), y1 = vld2q_f32(yf + 8), y2 = vld2q_f32(yf + 16);
-    for (int i = 0; i < 12; i++) {
-        float *rf = &(R + i * 12)[0].r;
-        float32x4_t vir = vdupq_n_f32(y[i].r * step), vii = vdupq_n_f32(y[i].i * step);
-        float32x4x2_t rv0 = vld2q_f32(rf);
-        rv0.val[0] =
-            vmlaq_f32(vmlaq_f32(vmulq_f32(vir, y0.val[0]), vii, y0.val[1]), rv0.val[0], vaw);
-        rv0.val[1] =
-            vmlaq_f32(vmlsq_f32(vmulq_f32(vii, y0.val[0]), vir, y0.val[1]), rv0.val[1], vaw);
-        vst2q_f32(rf, rv0);
-        if (i >= 4) {
-            float32x4x2_t rv1 = vld2q_f32(rf + 8);
-            rv1.val[0] =
-                vmlaq_f32(vmlaq_f32(vmulq_f32(vir, y1.val[0]), vii, y1.val[1]), rv1.val[0], vaw);
-            rv1.val[1] =
-                vmlaq_f32(vmlsq_f32(vmulq_f32(vii, y1.val[0]), vir, y1.val[1]), rv1.val[1], vaw);
-            vst2q_f32(rf + 8, rv1);
-        }
-        if (i >= 8) {
-            float32x4x2_t rv2 = vld2q_f32(rf + 16);
-            rv2.val[0] =
-                vmlaq_f32(vmlaq_f32(vmulq_f32(vir, y2.val[0]), vii, y2.val[1]), rv2.val[0], vaw);
-            rv2.val[1] =
-                vmlaq_f32(vmlsq_f32(vmulq_f32(vii, y2.val[0]), vir, y2.val[1]), rv2.val[1], vaw);
-            vst2q_f32(rf + 16, rv2);
-        }
-    }
-#else
+static inline void fl_rank1_lower6(c64 *R, const c64 y[FL_WPD_DIM], real_t aw, real_t step) {
     for (int i = 0; i < FL_WPD_DIM; i++) {
         c64 *row = R + i * FL_WPD_DIM;
         real_t yir = y[i].r * step, yii = y[i].i * step;
@@ -313,7 +275,6 @@ static inline void fl_rank1_lower12(c64 *R, const c64 y[FL_WPD_DIM], real_t aw, 
             row[j].i = row[j].i * aw + (yii * y[j].r - yir * y[j].i);
         }
     }
-#endif
 }
 
 /* ---- 2nd-order Butterworth HPF & Smooth Speech Leveler ---- */
@@ -762,184 +723,7 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
     }
 }
 
-/* ---- Stage 2a: Trace-Bounded 12-dim Causal Multi-Channel RLS-WPE ---- */
-typedef struct {
-    int ptr;
-    int64_t count;
-    c64 ring[FL_WPE_RING][FL_BINS][MAX_MICS];
-    c64 P[FL_BINS][FL_WPE_DIM][FL_WPE_DIM];
-    c64 G[FL_BINS][MAX_MICS][FL_WPE_DIM];
-    double pwr_ema[FL_BINS];
-} FLWPE;
-
-static void fl_wpe_reset(FLWPE *w) {
-    memset(w, 0, sizeof(*w));
-    for (int f = 0; f < FL_BINS; f++) {
-        w->pwr_ema[f] = 1e-8;
-        for (int k = 0; k < FL_WPE_DIM; k++)
-            w->P[f][k][k] = c64_make(0.5, 0.0);
-    }
-}
-
-static void fl_wpe_step(FLWPE *w, const c64 Y[FL_BINS][MAX_MICS], c64 Z[FL_BINS][MAX_MICS],
-                        bool adapt) {
-    int cur = w->ptr;
-    for (int f = 0; f < FL_BINS; f++)
-        for (int m = 0; m < MAX_MICS; m++)
-            w->ring[cur][f][m] = Y[f][m];
-    w->ptr = (cur + 1) & (FL_WPE_RING - 1);
-    w->count++;
-
-    if (w->count <= FL_WPE_DELAY + FL_WPE_TAPS) {
-        memcpy(Z, Y, sizeof(c64) * FL_BINS * MAX_MICS);
-        return;
-    }
-
-    int tidx[FL_WPE_TAPS];
-    for (int t = 0; t < FL_WPE_TAPS; t++)
-        tidx[t] = (cur - FL_WPE_DELAY - t) & (FL_WPE_RING - 1);
-
-    const double alpha = 0.995;
-    const real_t inv_a = (real_t)(1.0 / alpha);
-    bool do_sym = ((w->count & 31) == 0);
-
-    for (int f = 0; f < FL_BINS; f++) {
-        c64 yt[FL_WPE_DIM];
-        for (int t = 0; t < FL_WPE_TAPS; t++)
-            for (int m = 0; m < MAX_MICS; m++)
-                yt[t * MAX_MICS + m] = w->ring[tidx[t]][f][m];
-
-        real_t inst_pf = 0.0f;
-        for (int m = 0; m < MAX_MICS; m++) {
-            c64 pred = fl_dot12_conj_a(w->G[f][m], yt);
-            c64 z = c64_sub(Y[f][m], pred);
-            Z[f][m] = z;
-            inst_pf += c64_abs2(z);
-        }
-        double inst_p = (double)inst_pf / (double)MAX_MICS;
-        if (!adapt)
-            continue;
-
-        w->pwr_ema[f] = 0.96 * w->pwr_ema[f] + 0.04 * inst_p;
-        if (inst_p <= 1e-11)
-            continue;
-        double lam_fl = 0.01 * w->pwr_ema[f] + 1e-11;
-        double lam = inst_p > lam_fl ? inst_p : lam_fl;
-
-        c64 Py[FL_WPE_DIM];
-        real_t yPy = 0.0f;
-#if FL_NEON_F32
-        const float *ytf = &yt[0].r;
-        float32x4x2_t yt0 = vld2q_f32(ytf), yt1 = vld2q_f32(ytf + 8), yt2 = vld2q_f32(ytf + 16);
-        for (int k = 0; k < FL_WPE_DIM; k++) {
-            const float *pk = &w->P[f][k][0].r;
-            float32x4x2_t p0 = vld2q_f32(pk), p1 = vld2q_f32(pk + 8), p2 = vld2q_f32(pk + 16);
-            float32x4_t ar = vmlsq_f32(vmulq_f32(p0.val[0], yt0.val[0]), p0.val[1], yt0.val[1]);
-            float32x4_t ai = vmlaq_f32(vmulq_f32(p0.val[0], yt0.val[1]), p0.val[1], yt0.val[0]);
-            ar = vmlsq_f32(vmlaq_f32(ar, p1.val[0], yt1.val[0]), p1.val[1], yt1.val[1]);
-            ai = vmlaq_f32(vmlaq_f32(ai, p1.val[0], yt1.val[1]), p1.val[1], yt1.val[0]);
-            ar = vmlsq_f32(vmlaq_f32(ar, p2.val[0], yt2.val[0]), p2.val[1], yt2.val[1]);
-            ai = vmlaq_f32(vmlaq_f32(ai, p2.val[0], yt2.val[1]), p2.val[1], yt2.val[0]);
-            float32x2_t sr2 = vadd_f32(vget_low_f32(ar), vget_high_f32(ar));
-            float32x2_t si2 = vadd_f32(vget_low_f32(ai), vget_high_f32(ai));
-            Py[k].r = vget_lane_f32(sr2, 0) + vget_lane_f32(sr2, 1);
-            Py[k].i = vget_lane_f32(si2, 0) + vget_lane_f32(si2, 1);
-            yPy += yt[k].r * Py[k].r + yt[k].i * Py[k].i;
-        }
-#else
-        for (int k = 0; k < FL_WPE_DIM; k++) {
-            real_t sr = 0.0f, si = 0.0f;
-            const c64 *Pk = w->P[f][k];
-            for (int l = 0; l < FL_WPE_DIM; l++) {
-                sr += Pk[l].r * yt[l].r - Pk[l].i * yt[l].i;
-                si += Pk[l].r * yt[l].i + Pk[l].i * yt[l].r;
-            }
-            Py[k].r = sr;
-            Py[k].i = si;
-            yPy += yt[k].r * sr + yt[k].i * si;
-        }
-#endif
-        real_t inv_den = 1.0f / ((real_t)(alpha * lam) + yPy + 1e-15f);
-        c64 kg[FL_WPE_DIM];
-        for (int k = 0; k < FL_WPE_DIM; k++) {
-            kg[k].r = Py[k].r * inv_den;
-            kg[k].i = Py[k].i * inv_den;
-        }
-        for (int m = 0; m < MAX_MICS; m++) {
-            real_t zr = Z[f][m].r, zi = Z[f][m].i;
-            for (int k = 0; k < FL_WPE_DIM; k++) {
-                w->G[f][m][k].r += kg[k].r * zr + kg[k].i * zi;
-                w->G[f][m][k].i += kg[k].i * zr - kg[k].r * zi;
-            }
-        }
-#if FL_NEON_F32
-        float32x4_t via = vdupq_n_f32(inv_a);
-        const float *pyf = &Py[0].r;
-        float32x4x2_t py0 = vld2q_f32(pyf), py1 = vld2q_f32(pyf + 8), py2 = vld2q_f32(pyf + 16);
-        for (int k = 0; k < FL_WPE_DIM; k++) {
-            float32x4_t vkr = vdupq_n_f32(kg[k].r), vki = vdupq_n_f32(kg[k].i);
-            float *pk = &w->P[f][k][0].r;
-            float32x4x2_t p0 = vld2q_f32(pk), p1 = vld2q_f32(pk + 8), p2 = vld2q_f32(pk + 16);
-            p0.val[0] = vmulq_f32(
-                vsubq_f32(p0.val[0], vmlaq_f32(vmulq_f32(vkr, py0.val[0]), vki, py0.val[1])), via);
-            p0.val[1] = vmulq_f32(
-                vsubq_f32(p0.val[1], vmlsq_f32(vmulq_f32(vki, py0.val[0]), vkr, py0.val[1])), via);
-            p1.val[0] = vmulq_f32(
-                vsubq_f32(p1.val[0], vmlaq_f32(vmulq_f32(vkr, py1.val[0]), vki, py1.val[1])), via);
-            p1.val[1] = vmulq_f32(
-                vsubq_f32(p1.val[1], vmlsq_f32(vmulq_f32(vki, py1.val[0]), vkr, py1.val[1])), via);
-            p2.val[0] = vmulq_f32(
-                vsubq_f32(p2.val[0], vmlaq_f32(vmulq_f32(vkr, py2.val[0]), vki, py2.val[1])), via);
-            p2.val[1] = vmulq_f32(
-                vsubq_f32(p2.val[1], vmlsq_f32(vmulq_f32(vki, py2.val[0]), vkr, py2.val[1])), via);
-            vst2q_f32(pk, p0);
-            vst2q_f32(pk + 8, p1);
-            vst2q_f32(pk + 16, p2);
-        }
-#else
-        for (int k = 0; k < FL_WPE_DIM; k++) {
-            real_t kr = kg[k].r, ki = kg[k].i;
-            c64 *Pk = w->P[f][k];
-            for (int l = 0; l < FL_WPE_DIM; l++) {
-                Pk[l].r = (Pk[l].r - (kr * Py[l].r + ki * Py[l].i)) * inv_a;
-                Pk[l].i = (Pk[l].i - (ki * Py[l].r - kr * Py[l].i)) * inv_a;
-            }
-        }
-#endif
-        if (do_sym) {
-            double tr_p = 0.0;
-            for (int k = 0; k < FL_WPE_DIM; k++) {
-                w->P[f][k][k].i = 0.0f;
-                tr_p += w->P[f][k][k].r;
-                for (int l = k + 1; l < FL_WPE_DIM; l++) {
-                    c64 avg = c64_scale(c64_add(w->P[f][k][l], c64_conj(w->P[f][l][k])), 0.5);
-                    w->P[f][k][l] = avg;
-                    w->P[f][l][k] = c64_conj(avg);
-                }
-            }
-            if (tr_p > (double)FL_WPE_DIM * 1.5) {
-                real_t psc = (real_t)(((double)FL_WPE_DIM * 1.5) / tr_p);
-                for (int k = 0; k < FL_WPE_DIM; k++)
-                    for (int l = 0; l < FL_WPE_DIM; l++) {
-                        w->P[f][k][l].r *= psc;
-                        w->P[f][k][l].i *= psc;
-                    }
-            }
-            for (int m = 0; m < MAX_MICS; m++) {
-                double n2 = 0.0;
-                for (int k = 0; k < FL_WPE_DIM; k++)
-                    n2 += c64_abs2(w->G[f][m][k]);
-                if (n2 > 2.0) {
-                    double sc = sqrt(2.0 / (n2 + 1e-12));
-                    for (int k = 0; k < FL_WPE_DIM; k++)
-                        w->G[f][m][k] = c64_scale(w->G[f][m][k], sc);
-                }
-            }
-        }
-    }
-}
-
-/* ---- Stage 3: Streamlined Multi-Beam microWakeWord + FlushLock ---- */
+/* ---- Stage 2: Streamlined Multi-Beam microWakeWord + FlushLock ---- */
 typedef struct {
     int n_beams;
     FLAGC agcs[FL_WW_BEAMS];
@@ -1172,14 +956,12 @@ typedef struct {
     int sb_f0, sb_f1;
     int doa_f0, doa_f1;
     int omni_ref_mic;
-    int scan_lags[FL_WPD_TAPS];
-    int tar_lags[FL_WPD_TAPS];
+    int wpd_lags[FL_WPD_TAPS];
 
     FLHPF2 hp_mics;
     FLHPF2 hp_ref;
     FLHPF2 hp_out;
     FLAEC aec;
-    FLWPE wpe;
     FLAGC out_agc;
 
     double in_buf[FL_WIN][MAX_MICS];
@@ -1188,14 +970,12 @@ typedef struct {
     real_t scan_ola[FL_BEAMS][FL_WIN];
     real_t out_ola[FL_WIN];
 
-    c64 Z_ring[FL_RING][FL_BINS][MAX_MICS];
     c64 Y_ring[FL_RING][FL_BINS][MAX_MICS];
     float echo_pwr_ring[FL_RING][FL_BINS];
     int ring_ptr;
     int64_t hop_count;
 
-    c64 R_bg[FL_BINS][FL_WPD_DIM * FL_WPD_DIM];
-    c64 R_scan[FL_BINS][FL_WPD_DIM * FL_WPD_DIM];
+    c64 R_cov[FL_BINS][FL_WPD_DIM * FL_WPD_DIM];
     c64 W_tar[FL_BINS][FL_WPD_DIM];
     c64 W_scan[FL_BINS][FL_BEAMS][FL_WPD_DIM];
     int64_t bg_updates;
@@ -1294,7 +1074,7 @@ static double fl_whitened_capon_doa(const FLEngine *e, bool use_ring_win, int wi
             double bg_bp[FL_BINS];
             for (int f = e->sb_f0; f < e->sb_f1; f++)
                 bg_bp[f] =
-                    fl_quad_herm_lower(FL_WPD_DIM, e->R_scan[f], e->W_scan[f][win_beam]) + 1e-15;
+                    fl_quad_herm_lower(FL_WPD_DIM, e->R_cov[f], e->W_scan[f][win_beam]) + 1e-15;
             int pos_cnt = 0;
             double w_sum = 0.0;
             int n_sb = e->sb_f1 - e->sb_f0;
@@ -1303,11 +1083,11 @@ static double fl_whitened_capon_doa(const FLEngine *e, bool use_ring_win, int wi
                 for (int f = e->sb_f0; f < e->sb_f1; f++) {
                     c64 st[FL_WPD_DIM];
                     for (int t = 0; t < FL_WPD_TAPS; t++) {
-                        const c64 *src = e->Y_ring[fl_ring_idx(idxs[ti] - e->scan_lags[t])][f];
+                        const c64 *src = e->Y_ring[fl_ring_idx(idxs[ti] - e->wpd_lags[t])][f];
                         for (int m = 0; m < MAX_MICS; m++)
                             st[t * MAX_MICS + m] = src[m];
                     }
-                    c64 zb = fl_dot12_conj_a(e->W_scan[f][win_beam], st);
+                    c64 zb = fl_dot6_conj_a(e->W_scan[f][win_beam], st);
                     snr_s += (double)c64_abs2(zb) / bg_bp[f];
                 }
                 double fsnr = snr_s / (double)n_sb;
@@ -1568,14 +1348,14 @@ static void fl_update_tar_weights(FLEngine *e) {
             c64 do_ = (m == e->omni_ref_mic) ? c64_make(1.0, 0.0) : c64_make(0.0, 0.0);
             d_eff[m] = c64_add(c64_scale(e->d_focus[f][m], rho), c64_scale(do_, 1.0 - rho));
         }
-        fl_solve_beams_bin(e->R_bg[f], 1, (const c64(*)[MAX_MICS]) & d_eff, e->gamma_diff[f],
+        fl_solve_beams_bin(e->R_cov[f], 1, (const c64(*)[MAX_MICS]) & d_eff, e->gamma_diff[f],
                            e->diag_reg[f], e->max_norm2[f], (c64(*)[FL_WPD_DIM]) & e->W_tar[f]);
     }
 }
 
 static void fl_update_all_weights(FLEngine *e) {
     for (int f = 0; f < FL_BINS; f++) {
-        fl_solve_beams_bin(e->R_scan[f], FL_BEAMS, e->D_scan[f], e->gamma_diff[f], e->diag_reg[f],
+        fl_solve_beams_bin(e->R_cov[f], FL_BEAMS, e->D_scan[f], e->gamma_diff[f], e->diag_reg[f],
                            e->max_norm2_scan[f], e->W_scan[f]);
     }
     fl_update_tar_weights(e);
@@ -1618,12 +1398,8 @@ int echo_mic_fl_init(uint32_t board_id) {
         g_fl.win_f[n] = (real_t)g_fl.win[n];
     }
 
-    static const int s_lags[4] = {0, 3, 6, 9};
-    static const int t_lags[4] = {0, 3, 5, 7};
-    for (int t = 0; t < FL_WPD_TAPS; t++) {
-        g_fl.scan_lags[t] = s_lags[t];
-        g_fl.tar_lags[t] = t_lags[t];
-    }
+    g_fl.wpd_lags[0] = 0;
+    g_fl.wpd_lags[1] = FL_WPD_LAG;
 
     double best_r2 = 1e30;
     for (int m = 0; m < MAX_MICS; m++) {
@@ -1685,10 +1461,8 @@ int echo_mic_fl_init(uint32_t board_id) {
     for (int f = 0; f < FL_BINS; f++) {
         memcpy(g_fl.gamma_diff[f], &tmp_gd[f * MAX_MICS * MAX_MICS],
                sizeof(c64) * MAX_MICS * MAX_MICS);
-        for (int k = 0; k < FL_WPD_DIM; k++) {
-            g_fl.R_bg[f][k * FL_WPD_DIM + k] = c64_make(1e-8, 0.0);
-            g_fl.R_scan[f][k * FL_WPD_DIM + k] = c64_make(1e-8, 0.0);
-        }
+        for (int k = 0; k < FL_WPD_DIM; k++)
+            g_fl.R_cov[f][k * FL_WPD_DIM + k] = c64_make(1e-8, 0.0);
         if (f >= FL_DOA_LO && f <= FL_DOA_HI) {
             for (int i = 0; i < MAX_MICS * MAX_MICS; i++) {
                 g_fl.R_bg1[f - FL_DOA_LO][i] = c64_scale(g_fl.gamma_diff[f][i], 1e-8);
@@ -1705,7 +1479,6 @@ int echo_mic_fl_init(uint32_t board_id) {
     fl_hpf_init(&g_fl.hp_ref, 80.0, 1);
     fl_hpf_init(&g_fl.hp_out, 115.0, 1);
     fl_aec_init(&g_fl.aec);
-    fl_wpe_reset(&g_fl.wpe);
     fl_agc_init(&g_fl.out_agc, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
     fl_ww_init(&g_fl.ww, FL_WW_BEAMS);
     fl_ww_init(&g_fl.ref_ww, 1);
@@ -1883,18 +1656,12 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         }
     }
 
-    /* 4. Trace-bounded causal 4-tap RLS-WPE dereverberation */
+    /* 4. Push post-AEC STFT frame into the ring */
     bool speech_active = (sp_tr > 1.75 * (bg_tr + 1e-12) && sp_tr > 1e-8);
-    c64 Z[FL_BINS][MAX_MICS];
-    fl_wpe_step(&e->wpe, Y, Z,
-                e->echo_active_hops == 0 && (speech_active || ((e->hop_count & 3) == 0)));
-
     int cur = e->ring_ptr;
     for (int f = 0; f < FL_BINS; f++) {
-        for (int m = 0; m < MAX_MICS; m++) {
-            e->Z_ring[cur][f][m] = Z[f][m];
+        for (int m = 0; m < MAX_MICS; m++)
             e->Y_ring[cur][f][m] = Y[f][m];
-        }
         e->echo_pwr_ring[cur][f] = echo_pwr[f];
     }
     e->ring_ptr = (cur + 1) % FL_RING;
@@ -1905,7 +1672,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     if (e->freeze_hops > 0)
         e->freeze_hops--;
     const int delay_hops = 80;
-    const int max_lag = 9;
+    const int max_lag = FL_WPD_LAG;
     if (e->hop_count > delay_hops + max_lag) {
         int old = fl_ring_idx(cur - delay_hops);
         double p_cur = 0.0, p_bg = 0.0, ec_old = 0.0;
@@ -1985,23 +1752,18 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                 real_t r_step = (real_t)((1.0 - aw) * sc2);
                 double a_sc = 0.97;
                 for (int f = 0; f < FL_BINS; f++) {
-                    c64 z_st[FL_WPD_DIM], y_st[FL_WPD_DIM];
+                    c64 y_st[FL_WPD_DIM];
                     for (int t = 0; t < FL_WPD_TAPS; t++) {
-                        const c64 *zs = e->Z_ring[fl_ring_idx(old - e->tar_lags[t])][f];
-                        const c64 *ys = e->Y_ring[fl_ring_idx(old - e->scan_lags[t])][f];
-                        for (int m = 0; m < MAX_MICS; m++) {
-                            z_st[t * MAX_MICS + m] = zs[m];
+                        const c64 *ys = e->Y_ring[fl_ring_idx(old - e->wpd_lags[t])][f];
+                        for (int m = 0; m < MAX_MICS; m++)
                             y_st[t * MAX_MICS + m] = ys[m];
-                        }
                     }
-                    if (do_cov) {
-                        fl_rank1_lower12(e->R_bg[f], z_st, r_aw, r_step);
-                        fl_rank1_lower12(e->R_scan[f], y_st, r_aw, r_step);
-                    }
+                    if (do_cov)
+                        fl_rank1_lower6(e->R_cov[f], y_st, r_aw, r_step);
                     if (ec_active) {
                         double ef = (double)e->echo_pwr_ring[old][f] + 1e-12;
                         for (int b = 0; b < FL_BEAMS; b++) {
-                            c64 zb = fl_dot12_conj_a(e->W_scan[f][b], y_st);
+                            c64 zb = fl_dot6_conj_a(e->W_scan[f][b], y_st);
                             double ic = clamp_d((double)c64_abs2(zb) * sc2 / ef, 0.0, 0.5);
                             e->scan_res[f][b] = a_sc * e->scan_res[f][b] + (1.0 - a_sc) * ic;
                         }
@@ -2064,29 +1826,24 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     /* 7. Evaluate 8 scan beams + synthesize continuous WNG-bounded target ASR stream */
     c64 Z_scan[FL_BEAMS][FL_BINS + 8];
     c64 S_hat[FL_BINS];
-    int s_idx[FL_WPD_TAPS], t_idx[FL_WPD_TAPS];
-    for (int t = 0; t < FL_WPD_TAPS; t++) {
-        s_idx[t] = fl_ring_idx(cur - e->scan_lags[t]);
-        t_idx[t] = fl_ring_idx(cur - e->tar_lags[t]);
-    }
+    int tap_idx[FL_WPD_TAPS];
+    for (int t = 0; t < FL_WPD_TAPS; t++)
+        tap_idx[t] = fl_ring_idx(cur - e->wpd_lags[t]);
 
     bool echo_res_on = (e->echo_updates > 5 && max_ec > 1e-8);
     double G_res_raw[FL_BINS];
 
     for (int f = 0; f < FL_BINS; f++) {
-        c64 zc[FL_WPD_DIM], yc[FL_WPD_DIM];
+        c64 yc[FL_WPD_DIM];
         for (int t = 0; t < FL_WPD_TAPS; t++) {
-            const c64 *zs = e->Z_ring[t_idx[t]][f];
-            const c64 *ys = e->Y_ring[s_idx[t]][f];
-            for (int m = 0; m < MAX_MICS; m++) {
-                zc[t * MAX_MICS + m] = zs[m];
+            const c64 *ys = e->Y_ring[tap_idx[t]][f];
+            for (int m = 0; m < MAX_MICS; m++)
                 yc[t * MAX_MICS + m] = ys[m];
-            }
         }
         for (int b = 0; b < FL_BEAMS; b++)
-            Z_scan[b][f] = fl_dot12_conj_a(e->W_scan[f][b], yc);
+            Z_scan[b][f] = fl_dot6_conj_a(e->W_scan[f][b], yc);
 
-        c64 z_bf = fl_dot12_conj_a(e->W_tar[f], zc);
+        c64 z_bf = fl_dot6_conj_a(e->W_tar[f], yc);
         S_hat[f] = z_bf;
 
         if (echo_res_on) {

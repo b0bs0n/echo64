@@ -5,7 +5,7 @@
  * Three-thread zero-stall architecture:
  *   Thread 0 (Capture RT): owns hw:0,9 (UL9), canonicalizes 5-ch S32_LE -> raw.ring.
  *   Thread 2 (Processor):  reads raw.ring, decimates 96/48->16 kHz (240/120-tap Kaiser FIR),
- *                          runs in-process FlushLock v2 (NEON Kalman AEC + WPE + WPD +
+ *                          runs in-process FlushLock (NEON Kalman NL-AEC + 6x6 WPD +
  *                          quiet-idle 1-MWW / noisy 8-9-MWW wake) -> clean.ring + state.
  *   Thread 1 (Control):    single owner of ctl.sock, per-client wakeups (eventfd/pipe),
  *                          evdev SW_MUTE_DEVICE, and model uploads.

@@ -80,7 +80,6 @@ static void test_counter_wrap(void) {
     g_fl.bg_updates = start;
     g_fl.echo_updates = start;
     g_fl.bg_elev_hops = start;
-    g_fl.wpe.count = start;
     g_fl.aec.blk_cnt = start;
     for (int b = 0; b < FL_WW_BEAMS; b++)
         g_fl.ww.step_idx[b] = start;
@@ -105,16 +104,14 @@ static void test_counter_wrap(void) {
           (long long)g_fl.hop_count);
     CHECK(g_fl.bg_updates > INT32_MAX, "bg_updates did not pass INT32_MAX (%lld)",
           (long long)g_fl.bg_updates);
-    CHECK(g_fl.wpe.count > INT32_MAX, "wpe.count did not pass INT32_MAX (%lld)",
-          (long long)g_fl.wpe.count);
     CHECK(g_fl.aec.blk_cnt > INT32_MAX, "aec.blk_cnt did not pass INT32_MAX (%lld)",
           (long long)g_fl.aec.blk_cnt);
     CHECK(echo0 > 0 && g_fl.echo_updates > INT32_MAX,
           "echo_updates did not pass INT32_MAX (warmup %lld, now %lld)", (long long)echo0,
           (long long)g_fl.echo_updates);
-    printf("counter wrap: hop=%lld bg=%lld echo=%lld wpe=%lld aec=%lld peak=%d\n",
+    printf("counter wrap: hop=%lld bg=%lld echo=%lld aec=%lld peak=%d\n",
            (long long)g_fl.hop_count, (long long)g_fl.bg_updates, (long long)g_fl.echo_updates,
-           (long long)g_fl.wpe.count, (long long)g_fl.aec.blk_cnt, peak);
+           (long long)g_fl.aec.blk_cnt, peak);
     echo_mic_fl_deinit();
 }
 

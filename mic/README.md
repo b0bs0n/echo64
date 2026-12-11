@@ -5,7 +5,7 @@ Resident capture daemon (`echo-micd`), ALSA `ioplug` capture plugin (`libasound_
 Just as `dsp/` provides a single shared playback sink for every Linux audio client, `mic/` provides a single shared capture source that owns `hw:0,9` (`UL9`) continuously and fans out:
 
 1. **Raw stream (`pcm.echo_mic_raw` / `/run/echo-mic/raw.ring`)**: native sample rate (`96 kHz` on `cannoli`, `48 kHz` on `churro`), 5 canonical `S32_LE` channels (`ch0..ch2` live microphones + `ch3..ch4` sample-locked hardware `DL2` AEC reference).
-2. **Clean stream (`pcm.echo_mic_clean`, default capture via `asym` / `/run/echo-mic/clean.ring`)**: `16 kHz` mono `S16_LE` voice stream processed in-process by the synchronous single-threaded NEON **FlushLock** engine (10 ms / 160-sample step, input PGA normalization, volume-invariant Kalman PBFDAF + Hammerstein nonlinear AEC, trace-bounded causal RLS-WPE dereverberation, WNG-bounded 4-tap convolutional WPD beamformer with continuous directional focus, noise-gated output AGC, and 9-beam `microWakeWord` v2 `.tflite` hot-swap).
+2. **Clean stream (`pcm.echo_mic_clean`, default capture via `asym` / `/run/echo-mic/clean.ring`)**: `16 kHz` mono `S16_LE` voice stream processed in-process by the synchronous single-threaded NEON **FlushLock** engine (10 ms / 160-sample step, input PGA normalization, volume-invariant Kalman PBFDAF + Hammerstein nonlinear AEC, shared WNG-bounded 6×6 2-tap / 40 ms convolutional WPD beamformer with continuous directional focus, noise-gated output AGC, and 9-beam `microWakeWord` v2 `.tflite` hot-swap).
 3. **Wake, heading (DOA), and control sideband**: lock-free 128-byte seqlock state snapshot (`/run/echo-mic/state`), per-block wake/DOA metadata in `clean.ring`, and `AF_UNIX` binary RPC socket (`/run/echo-mic/ctl.sock`).
 
 ---
@@ -27,7 +27,7 @@ Just as `dsp/` provides a single shared playback sink for every Linux audio clie
   │                                                                     │
   │  Thread 1 (Processing Worker)                                       │
   │   ├─ NEON 240/120-tap Kaiser FIR decimator (96/48 -> 16 kHz)        │
-  │   └─ synchronous NEON FlushLock (AEC + WPE + WPD + leveler + 9×MWW) │
+  │   └─ synchronous NEON FlushLock (NL-AEC + 6×6 WPD + leveler + 9×MWW)│
   │       -> /run/echo-mic/clean.ring + /run/echo-mic/state             │
   │                                                                     │
   │  Thread 2 (Control & Privacy, main thread)                          │
