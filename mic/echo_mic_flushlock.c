@@ -459,7 +459,9 @@ static void fl_aec_reset(FLAEC *a) {
 
     for (int m = 0; m < MAX_MICS; m++) {
         for (int p = 0; p < FL_AEC_PLIN; p++) {
-            real_t v = (real_t)(0.5 * pow(0.84, (double)p));
+            /* A ~390 ms RT60 prior favors the direct path during startup.
+             * All 250 ms of the linear filter remain adaptive. */
+            real_t v = (real_t)(0.5 * pow(0.70, (double)p));
             for (int k = 0; k < FL_AEC_K; k++)
                 a->P_cov[m][p][k] = v;
         }
@@ -1845,6 +1847,9 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     for (int t = 0; t < FL_WPD_TAPS; t++)
         tap_idx[t] = fl_ring_idx(cur - e->wpd_lags[t]);
 
+    /* Keep the delayed noise estimates warm even when only clean PCM is requested. */
+    bool run_wake = wake_en && e->model && e->model->valid && !e->model_err;
+    int scan_count = run_wake ? FL_BEAMS : 0;
     bool echo_res_on = (e->echo_updates > 5 && max_ec > 1e-8);
     double G_res_raw[FL_BINS];
 
@@ -1855,7 +1860,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             for (int m = 0; m < MAX_MICS; m++)
                 yc[t * MAX_MICS + m] = ys[m];
         }
-        for (int b = 0; b < FL_BEAMS; b++)
+        for (int b = 0; b < scan_count; b++)
             Z_scan[b][f] = fl_dot6_conj_a(e->W_scan[f][b], yc);
 
         c64 z_bf = fl_dot6_conj_a(e->W_tar[f], yc);
@@ -1876,13 +1881,14 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     }
 
     if (echo_res_on) {
-        for (int b = 0; b < FL_BEAMS; b++) {
+        for (int b = 0; b < scan_count; b++) {
             double gr[FL_BINS];
             for (int f = 0; f < FL_BINS; f++) {
                 double phi_r = 1.25 * e->scan_res[f][b] * e->echo_ema[f];
                 double zp = (double)c64_abs2(Z_scan[b][f]) + 1e-15;
                 double fl = e->freqs[f] < 250.0 ? 0.04 : 0.16;
-                gr[f] = zp > phi_r ? clamp_d((zp - phi_r) / zp, fl, 1.0) : fl;
+                /* Preserve weak speech when the residual estimate approaches beam power. */
+                gr[f] = fl + (1.0 - fl) * zp / (zp + phi_r);
             }
             for (int f = 0; f < FL_BINS; f++) {
                 double gs = (f > 0 && f < FL_BINS - 1)
@@ -1922,7 +1928,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     *trig_score_out = 0.0f;
     *live_score_out = 0.0f;
 
-    if (wake_en && e->model && e->model->valid && !e->model_err) {
+    if (run_wake) {
         double scan_td[FL_BEAMS][FL_HOP];
         for (int b = 0; b < FL_BEAMS; b += 4) {
             real_t t0[FL_FFT], t1[FL_FFT], t2[FL_FFT], t3[FL_FFT];

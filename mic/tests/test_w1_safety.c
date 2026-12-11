@@ -42,6 +42,27 @@ static double rng_unit(void) {
     return (double)rng_u32() / 4294967296.0 * 2.0 - 1.0;
 }
 
+static void test_dot4(void) {
+    /* Exercise full tiles, eight-byte tails and scalar remainders. The fast
+     * convolution path excludes -128 weights but accepts -128 activations. */
+    int8_t x[161], w[4][161];
+    for (int i = 0; i < 161; i++) {
+        x[i] = i < 32 ? -128 : (int8_t)((i * 43) % 256 - 128);
+        for (int j = 0; j < 4; j++)
+            w[j][i] = j == 0 ? 127 : (int8_t)((i * 71 + j * 53) % 255 - 127);
+    }
+    int32_t expected[4] = {0};
+    for (int n = 1; n <= 161; n++) {
+        int32_t got[4];
+        tfl_dot4_s8_raw(x, w[0], w[1], w[2], w[3], n, got);
+        for (int j = 0; j < 4; j++) {
+            expected[j] += (int32_t)x[n - 1] * w[j][n - 1];
+            CHECK(got[j] == expected[j], "dot4 len=%d ch=%d got=%d want=%d",
+                  n, j, got[j], expected[j]);
+        }
+    }
+}
+
 /* ==================== Test 1: counter wrap ==================== */
 
 static void fill_block(double *mics, double *ref, uint64_t *t) {
@@ -824,6 +845,7 @@ static void test_echo_bg_huber_clamp(void) {
 int main(void) {
     printf("sizeof: FLEngine=%zu MWWModel=%zu\n", sizeof(FLEngine), sizeof(MWWModel));
     CHECK(sizeof(MWWModel) < 256u * 1024u, "MWWModel is %zu bytes (>= 256 KB)", sizeof(MWWModel));
+    test_dot4();
     test_counter_wrap();
     test_playback_and_focus_decay();
     test_echo_bg_huber_clamp();

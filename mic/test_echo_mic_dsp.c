@@ -79,7 +79,7 @@ static void test_decimator(void)
 	assert(g48_18k < -120.0);
 }
 
-static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name)
+static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name, int reflections)
 {
 	assert(echo_mic_fl_init(board_id) == 0);
 
@@ -87,7 +87,9 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 		0.0, 0.0, 0.0, 0.0, 0.0,
 		0.45, -0.22, 0.14, -0.08, 0.05, -0.03, 0.02
 	};
-	double ref_hist[32] = { 0 };
+	enum { HISTORY = 4096 };
+	double ref_hist[HISTORY] = { 0 };
+	unsigned pos = 0;
 	uint32_t rng = 0x12345678u;
 
 	double mics[ECHO_MIC_CLEAN_BLOCK * 3];
@@ -102,11 +104,17 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
 			rng = rng * 1664525u + 1013904223u;
 			double x = 0.25 * (((double)(int32_t)rng) / 2147483648.0);
-			memmove(ref_hist + 1, ref_hist, 31 * sizeof(double));
-			ref_hist[0] = x;
+			pos = (pos - 1) & (HISTORY - 1);
+			ref_hist[pos] = x;
 			double echo = 0.0;
 			for (int k = 0; k < 12; k++)
-				echo += rir[k] * ref_hist[k];
+				echo += rir[k] * ref_hist[(pos + k) & (HISTORY - 1)];
+			if (reflections) {
+				/* Exercise late partitions beyond the startup prior's strongest taps. */
+				echo += 0.08 * ref_hist[(pos + 832) & (HISTORY - 1)]
+				      - 0.025 * ref_hist[(pos + 1963) & (HISTORY - 1)]
+				      + 0.0075 * ref_hist[(pos + 3317) & (HISTORY - 1)];
+			}
 			mics[i * 3 + 0] = echo;
 			mics[i * 3 + 1] = echo;
 			mics[i * 3 + 2] = echo;
@@ -141,8 +149,9 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 	double erle_frz = 10.0 * log10((mic_frz + 1e-12) / (res_frz + 1e-12));
 	printf("FlushLock v2 (%s): active ERLE=%.2f dB, frozen ERLE=%.2f dB\n",
 	       name, erle_db, erle_frz);
-	assert(erle_db > 25.0);
-	assert(erle_frz > 25.0);
+	double minimum = reflections ? 40.0 : 25.0;
+	assert(erle_db > minimum);
+	assert(erle_frz > minimum);
 
 	/* Invalid .tflite must cleanly set ECHO_MIC_CLN_MODEL_ERR and track generation across reloads. */
 	static const uint8_t bad_model[] = "NOT_A_TFLITE_BIN";
@@ -178,8 +187,10 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 int main(void)
 {
 	test_decimator();
-	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CANNOLI, "cannoli");
-	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CHURRO, "churro");
+	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CANNOLI, "cannoli", 0);
+	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CHURRO, "churro", 0);
+	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CANNOLI, "cannoli with reflections", 1);
+	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CHURRO, "churro with reflections", 1);
 	printf("test_echo_mic_dsp: ALL PASSED\n");
 	return 0;
 }

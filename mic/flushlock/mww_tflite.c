@@ -85,21 +85,38 @@ static inline void tfl_dot4_s8_raw(
     int32x4_t acc3 = vdupq_n_s32(0);
     for (; i + 16 <= len; i += 16) {
         int8x16_t va = vld1q_s8(a + i);
-        int8x8_t va_lo = vget_low_s8(va), va_hi = vget_high_s8(va);
         int8x16_t vb0 = vld1q_s8(b0 + i);
         int8x16_t vb1 = vld1q_s8(b1 + i);
         int8x16_t vb2 = vld1q_s8(b2 + i);
         int8x16_t vb3 = vld1q_s8(b3 + i);
+#if defined(__ARM_FEATURE_DOTPROD)
+        acc0 = vdotq_s32(acc0, va, vb0);
+        acc1 = vdotq_s32(acc1, va, vb1);
+        acc2 = vdotq_s32(acc2, va, vb2);
+        acc3 = vdotq_s32(acc3, va, vb3);
+#else
+        int8x8_t va_lo = vget_low_s8(va), va_hi = vget_high_s8(va);
         /* Fuse low+high halves in int16x8_t (max 2*128*127 = 32512 <= 32767 -> zero overflow!) */
         acc0 = vpadalq_s16(acc0, vmlal_s8(vmull_s8(va_lo, vget_low_s8(vb0)), va_hi, vget_high_s8(vb0)));
         acc1 = vpadalq_s16(acc1, vmlal_s8(vmull_s8(va_lo, vget_low_s8(vb1)), va_hi, vget_high_s8(vb1)));
         acc2 = vpadalq_s16(acc2, vmlal_s8(vmull_s8(va_lo, vget_low_s8(vb2)), va_hi, vget_high_s8(vb2)));
         acc3 = vpadalq_s16(acc3, vmlal_s8(vmull_s8(va_lo, vget_low_s8(vb3)), va_hi, vget_high_s8(vb3)));
+#endif
     }
     int32x2_t s0 = vadd_s32(vget_low_s32(acc0), vget_high_s32(acc0));
     int32x2_t s1 = vadd_s32(vget_low_s32(acc1), vget_high_s32(acc1));
     int32x2_t s2 = vadd_s32(vget_low_s32(acc2), vget_high_s32(acc2));
     int32x2_t s3 = vadd_s32(vget_low_s32(acc3), vget_high_s32(acc3));
+#if defined(__ARM_FEATURE_DOTPROD)
+    if (i + 8 <= len) {
+        int8x8_t va = vld1_s8(a + i);
+        s0 = vdot_s32(s0, va, vld1_s8(b0 + i));
+        s1 = vdot_s32(s1, va, vld1_s8(b1 + i));
+        s2 = vdot_s32(s2, va, vld1_s8(b2 + i));
+        s3 = vdot_s32(s3, va, vld1_s8(b3 + i));
+        i += 8;
+    }
+#endif
     int32_t r0 = vget_lane_s32(s0, 0) + vget_lane_s32(s0, 1);
     int32_t r1 = vget_lane_s32(s1, 0) + vget_lane_s32(s1, 1);
     int32_t r2 = vget_lane_s32(s2, 0) + vget_lane_s32(s2, 1);
