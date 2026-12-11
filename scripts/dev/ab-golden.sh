@@ -35,8 +35,8 @@ run_dsp() {
 
 run_mic() {
   echo "[ab-golden] MIC: base ($BASE) vs working tree"
-  if [ ! -f "$TMP_WT/mic/tools/fl_replay.c" ] || ! grep -q 'FL_LOCKSTEP' "$TMP_WT/mic/flushlock/async_pipeline.c"; then
-    echo "[ab-golden] mic A/B requires a W0+ base with FL_LOCKSTEP (skipping for base $BASE)" >&2
+  if [ ! -f "$TMP_WT/mic/tools/fl_replay.c" ]; then
+    echo "[ab-golden] mic A/B requires mic/tools/fl_replay.c (skipping for base $BASE)" >&2
     if [ "$MODE" = "mic" ]; then
       exit 1
     fi

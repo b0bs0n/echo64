@@ -7,10 +7,8 @@ SAN ?= -fsanitize=address,undefined
 override BASE_CFLAGS := -std=c11 -Wall -Wextra -Werror
 
 FL_DEPS = echo_mic_flushlock.c echo_mic_flushlock.h \
-          flushlock/common.h flushlock/fft.c flushlock/linalg.c flushlock/geometry.c \
-          flushlock/filters.c flushlock/aec.c flushlock/wpe.c flushlock/beamformer.c \
-          flushlock/mww_frontend.c flushlock/mww_tflite.c flushlock/wakeword.c \
-          flushlock/pipeline.c flushlock/async_pipeline.c
+          flushlock/common.h flushlock/fft.c \
+          flushlock/mww_frontend.c flushlock/mww_tflite.c
 
 # Golden/oracle test binaries live in build/ (gitignored).
 TB := build
@@ -78,12 +76,12 @@ $(TB)/host_shim/linux/input.h:
 	mkdir -p $(@D)
 	printf '/* Host placeholder for test_mixer_plan; see tests/alsa_shim. */\n' > $@
 
-# Single-threaded FL_LOCKSTEP oracle over the shipped unity TU.
+# Deterministic golden oracle over the shipped single-threaded FlushLock TU.
 $(TB)/fl_replay: $(FL_REPLAY_SRC) echo_mic_dsp.h $(FL_DEPS) echo_mic_abi.h | $(TB)
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DFL_LOCKSTEP -DMAX_MICS=3 $(FL_REPLAY_SRC) -lm -lpthread -o $@
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=3 $(FL_REPLAY_SRC) -lm -lpthread -o $@
 
 $(TB)/fl_replay_fast: $(FL_REPLAY_SRC) echo_mic_dsp.h $(FL_DEPS) echo_mic_abi.h | $(TB)
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DFL_LOCKSTEP -DMAX_MICS=3 \
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=3 \
 		$(FL_REPLAY_SRC) -lm -lpthread -o $@
 
 $(TB)/test_echo_mic_dsp_fast: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h $(FL_DEPS) echo_mic_abi.h | $(TB)
@@ -92,7 +90,7 @@ $(TB)/test_echo_mic_dsp_fast: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h 
 
 # Counter-wrap + .tflite fuzz safety test; any sanitizer report aborts.
 $(TB)/test_w1_safety: tests/test_w1_safety.c $(FL_DEPS) echo_mic_abi.h | $(TB)
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -fno-sanitize-recover=all -DFL_LOCKSTEP -DMAX_MICS=3 \
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -fno-sanitize-recover=all -DMAX_MICS=3 \
 		tests/test_w1_safety.c -lm -lpthread -o $@
 
 $(TB)/test_mixer_plan: tests/test_mixer_plan.c echo_mic_hw.c echo_mic_hw.h echo_mic_abi.h $(MIXER_SHIM_DEPS) | $(TB)

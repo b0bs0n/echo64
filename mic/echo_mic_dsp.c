@@ -6,6 +6,9 @@
 
 #include <math.h>
 #include <string.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -104,17 +107,52 @@ void echo_mic_decim_process(echo_mic_decim_t *dec, const int32_t *raw_5ch, uint3
 	/* taps is a multiple of ratio, so pos + k never wraps inside one output step. */
 	uint32_t pos = dec->pos;
 	for (uint32_t i = 0; i < limit; i++) {
+		for (uint32_t k = 0; k < ratio; k++) {
+			const int32_t *f = raw_5ch + (size_t)(i * ratio + k) * ECHO_MIC_RAW_CHANNELS;
+			float v0 = (float)((double)f[0] * inv_s32);
+			float v1 = (float)((double)f[1] * inv_s32);
+			float v2 = (float)((double)f[2] * inv_s32);
+			float v3 = (float)(0.5 * ((double)f[3] + (double)f[4]) * inv_s32);
+			dec->hist[0][pos + k] = dec->hist[0][pos + k + taps] = v0;
+			dec->hist[1][pos + k] = dec->hist[1][pos + k + taps] = v1;
+			dec->hist[2][pos + k] = dec->hist[2][pos + k + taps] = v2;
+			dec->hist[3][pos + k] = dec->hist[3][pos + k + taps] = v3;
+		}
+#if defined(__aarch64__) && defined(__ARM_NEON)
+		const float *w0 = dec->hist[0] + pos + ratio;
+		const float *w1 = dec->hist[1] + pos + ratio;
+		const float *w2 = dec->hist[2] + pos + ratio;
+		const float *w3 = dec->hist[3] + pos + ratio;
+		const float *cf = dec->coeff;
+		float32x4_t a0 = vdupq_n_f32(0.0f);
+		float32x4_t a1 = vdupq_n_f32(0.0f);
+		float32x4_t a2 = vdupq_n_f32(0.0f);
+		float32x4_t a3 = vdupq_n_f32(0.0f);
+		uint32_t t = 0;
+		for (; t + 4u <= taps; t += 4u) {
+			float32x4_t cv = vld1q_f32(cf + t);
+			a0 = vfmaq_f32(a0, vld1q_f32(w0 + t), cv);
+			a1 = vfmaq_f32(a1, vld1q_f32(w1 + t), cv);
+			a2 = vfmaq_f32(a2, vld1q_f32(w2 + t), cv);
+			a3 = vfmaq_f32(a3, vld1q_f32(w3 + t), cv);
+		}
+		float s0 = vaddvq_f32(a0);
+		float s1 = vaddvq_f32(a1);
+		float s2 = vaddvq_f32(a2);
+		float s3 = vaddvq_f32(a3);
+		for (; t < taps; t++) {
+			s0 += w0[t] * cf[t];
+			s1 += w1[t] * cf[t];
+			s2 += w2[t] * cf[t];
+			s3 += w3[t] * cf[t];
+		}
+		mics_320[i * 3u + 0] = (double)s0;
+		mics_320[i * 3u + 1] = (double)s1;
+		mics_320[i * 3u + 2] = (double)s2;
+		ref_320[i] = (double)s3;
+#else
 		for (uint32_t c = 0; c < ECHO_MIC_DECIM_CH; c++) {
-			float *h = dec->hist[c];
-			/* The ratio oldest samples (logical pos .. pos + ratio - 1) become the newest. */
-			for (uint32_t k = 0; k < ratio; k++) {
-				const int32_t *f = raw_5ch + (size_t)(i * ratio + k) * ECHO_MIC_RAW_CHANNELS;
-				float v = (c < 3u) ? (float)((double)f[c] * inv_s32)
-						   : (float)(0.5 * ((double)f[3] + (double)f[4]) * inv_s32);
-				h[pos + k] = v;
-				h[pos + k + taps] = v;
-			}
-			const float *w = h + pos + ratio;
+			const float *w = dec->hist[c] + pos + ratio;
 			const float *cf = dec->coeff;
 			float acc = 0.0f;
 			for (uint32_t t = 0; t < taps; t++)
@@ -124,6 +162,7 @@ void echo_mic_decim_process(echo_mic_decim_t *dec, const int32_t *raw_5ch, uint3
 			else
 				ref_320[i] = (double)acc;
 		}
+#endif
 		pos += ratio;
 		if (pos == taps)
 			pos = 0;
