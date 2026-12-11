@@ -60,9 +60,6 @@ open-source (GPL/LGPL) licenses.
      against Alpine's official signing keys during image assembly.
    - Companion voice-satellite daemon `echod` is part of TECHO5
      (https://github.com/HuskerMinion/techo5, MIT License; see LICENSES/MIT).
-   - BL2 USB upload support in `scripts/patch-uboot-unlocked.py` and
-     `scripts/echo64-install.py` optionally invokes an external checkout of
-     `firebreak` supplied by the user via `--firebreak`.
 
 4. Trademarks
    - Amazon and Echo are trademarks of Amazon.com, Inc. or its affiliates.

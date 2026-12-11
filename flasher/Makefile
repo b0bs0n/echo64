@@ -10,11 +10,11 @@ else
   STRIP_CMD ?= strip
 endif
 all: echo64
-echo64: echo64.c
+echo64: echo64.c echo64_boards.h
 	$(CC) $(OPT_FLAGS) $(ARCH_FLAGS) $(CFLAGS) echo64.c $(LDFLAGS_OS) $(LDFLAGS) -o $@ && $(STRIP_CMD) $@
 test: test_echo64 echo64
 	./test_echo64
-test_echo64: test_echo64.c echo64.c
+test_echo64: test_echo64.c echo64.c echo64_boards.h
 	$(CC) $(OPT_FLAGS) -Wno-unused-function $(ARCH_FLAGS) $(CFLAGS) test_echo64.c $(LDFLAGS_OS) $(LDFLAGS) -o $@
 clean:
 	rm -f echo64 test_echo64

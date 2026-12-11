@@ -4,9 +4,8 @@ Install **64-bit Linux 6.12 + Alpine 3.25 (`echo64`)** onto **Echo Dot 5th Gen (
 
 Choose the path that fits your setup:
 
-1. **[Native `echo64` Flasher (Recommended)](#path-1-native-echo64-flasher-recommended--usb)** — zero-dependency single-file C11 binary (~83–133 KiB) for macOS, Linux, and Windows. Boots straight over BL2 USB on fully stock unpatched units or units with corrupted UBI volumes, and handles 8349 firmware prep, verified prebuilt image downloads or custom first-boot package selection, credential reuse, disk backups, NAND flashing, restore, and a RAM-boot rescue shell.
-2. **[Wi-Fi SSH Migration from 32-bit TECHO5 (`cannoli` only)](#path-2-existing-32-bit-techo5-on-echo-dot-5-cannoli--over-wi-fi-ssh)** — 100% over Wi-Fi with no USB cable and no case opening.
-3. **[Manual Python USB Installer](#path-3-manual-python-usb-installer)** — scriptable fallback for `cannoli` and `churro`.
+1. **[USB Flasher (`cannoli` & `churro`)](#path-1-native-echo64-flasher-recommended--usb)** — zero-dependency single-file C11 binary (~102 KiB) for macOS, Linux, and Windows. Boots straight over BL2 USB on fully stock unpatched units or units with corrupted UBI volumes, and handles 8349 firmware prep, RSA-4096-verified prebuilt image downloads or custom first-boot package selection, credential reuse, disk backups, NAND flashing, restore, and a RAM-boot rescue shell.
+2. **[Wi-Fi SSH Migration from 32-bit TECHO5 (`cannoli` only)](#path-2-existing-32-bit-techo5-on-echo-dot-5-cannoli--over-wi-fi-ssh)** — 100% over Wi-Fi (`./echo64 migrate root@<ECHO_IP> --reboot`) using the exact same `echo64` binary, with no USB cable and no case opening.
 
 ---
 
@@ -66,7 +65,7 @@ make -C flasher          # macOS & Linux (Windows MSVC: cl /std:c11 /O1 flasher\
 
 Running `./echo64` with no arguments launches the guided interactive wizard (firmware, verified release images, SSH keys, and per-serial backups under `devices/<serial>/backups/<timestamp>/` stay self-contained inside `--dir`, default `.`):
 
-1. **Board & Action:** Pick your board (`cannoli` or `churro`) and action (`Install`, `Backup`, `Restore`, `Rescue Shell`, or `RAM-Boot`).
+1. **Board & Action:** Pick your board (`cannoli` or `churro`) and action (`Install USB`, `Backup`, `Restore`, `Rescue Shell`, `RAM-Boot`, or `Migrate 32-bit TECHO5 over SSH`).
 2. **Profile & Credentials:**
    - **Packages:** Pick a preset (`techo5`, `base`, or `full`) or select a custom package list (seeds `/data/techo5-linux/firstboot-world` so `echo64-ota` converges the custom package set on first boot).
    - **Wi-Fi & SSH:** Defaults to reusing saved Wi-Fi directly from `/data` on the Echo (previous TECHO5, `echo64`, or stock OS — passphrases never leave the device) or configure new Wi-Fi credentials (kept strictly in RAM, wiped after push) and generate/import an Ed25519 SSH key.
@@ -81,6 +80,7 @@ Running `./echo64` with no arguments launches the guided interactive wizard (fir
 ```bash
 ./echo64 prep --board all                    # Prepare 8349 firmware into firmware/built/
 ./echo64 install --board cannoli --wifi-reuse --ssh-gen --reboot
+./echo64 migrate root@<ECHO_IP> --reboot     # Cable-free SSH migration from 32-bit TECHO5 (cannoli)
 ./echo64 backup --board cannoli              # Verified UBI backup into devices/<serial>/backups/
 ./echo64 restore --board cannoli --backup <dir>
 ./echo64 rescue --board cannoli              # RAM-boot bare Linux 6.12 rescue shell over USB
@@ -92,101 +92,26 @@ Running `./echo64` with no arguments launches the guided interactive wizard (fir
 
 ## Path 2: Existing 32-bit TECHO5 on Echo Dot 5 (`cannoli`) — Over Wi-Fi (SSH)
 
-No USB cable, no opening the case, and no stock OTA file needed.
+No USB cable, no opening the case, and no stock OTA file needed — `./echo64 migrate` downloads and RSA-4096-verifies the `cannoli` release images automatically (or accepts local `--boot` / `--system` paths).
 
-### Download & Verify Prebuilt Images
+Because 32-bit TECHO5 runs from **slot B (`boot_b`)**, **slot A (`boot_a` / `system_a`)** is inactive and unmounted, and `uboot_a` is already a shadowed 8349 FIT image. `./echo64 migrate`:
 
-Prebuilt images are published on [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) (or build locally per [README.md](../README.md#building-from-source)):
-
-- **Boot FIT:** `cannoli-612-boot-a.itb` or `churro-612-boot-a.itb` (~11 MiB)
-- **Rootfs SquashFS:**
-  - `system-<board>-techo5.sqfs` (~38.5 MiB): full `echo64` + Bluetooth + AirPlay 2 + wake word models + 64-bit `echod`
-  - `system-<board>-base.sqfs` (~13 MiB): minimal Alpine + DSP + `echo-micd` + `echo64-ota` (no TECHO5; add packages later with `echo64-ota add`)
-
-Verify checksums against [keys/echo64-2026.rsa.pub](../keys/echo64-2026.rsa.pub) committed in git:
+1. Runs pre-flight checks (root SSH, `amazon,cannoli`, active slot `_b`, `ubi0` RW, `tee1`/`tee2` 8349 BL31 match, tmpfs + `MemAvailable` headroom, and `ubiupdatevol` or `ubiblock update`).
+2. Pulls and backs up `uboot_a` into `devices/<serial>/backups/<timestamp>/` (with SHA-256 verification), reverts any TECHO5 `techo5`/`techo5-only` slot-B default override back to **slot A default (Vol+ = slot B)**, and applies the 8-byte unlock patch.
+3. Detaches any stale kernel `ubiblock` on `system_a`, then flashes **inactive `boot_a`** and **inactive `system_a`** in detached `setsid` sessions (survives Wi-Fi drops) with full SHA-256 readback.
+4. Saves `/data/uboot_a.bak` and writes **`uboot_a` last** (with autonomous target-side RAM rollback on readback mismatch).
 
 ```bash
-mkdir -p out && cd out
-gh release download rolling --repo b0bs0n/echo64 \
-  -p "cannoli-612-boot-a.itb" \
-  -p "system-cannoli-techo5.sqfs" \
-  -p "SHA256SUMS" -p "SHA256SUMS.sig"
-
-openssl dgst -sha256 -verify ../keys/echo64-2026.rsa.pub \
-  -signature SHA256SUMS.sig SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS
-cd ..
-```
-
-### Run the SSH Migration
-
-Because 32-bit TECHO5 runs from **slot B (`boot_b`)**, **slot A (`boot_a` / `system_a`)** is inactive and unmounted, and `uboot_a` is already a shadowed 8349 FIT image. `scripts/echo64-migrate-ssh.py`:
-
-1. Runs pre-flight checks (root SSH, `amazon,cannoli`, active slot `!= _a`, `ubi0` RW, `tee1`/`tee2` 8349 BL31 match, tmpfs staging space, and `ubiupdatevol` or `ubiblock update`).
-2. Pulls and backs up `uboot_a`, reverts any TECHO5 `techo5`/`techo5-only` slot-B default override back to **slot A default (Vol+ = slot B)**, and applies the 8-byte unlock patch.
-3. Flashes **inactive `boot_a`**, then **inactive `system_a`** in detached `setsid` sessions (survives Wi-Fi drops) with full SHA-256 readback.
-4. Backs up `uboot_a` to `/data/uboot_a.bak` and writes **`uboot_a` last** (with automatic rollback on readback mismatch).
-
-```bash
-# Dry-run first (backs up uboot_a and verifies all checks without touching flash):
-python3 scripts/echo64-migrate-ssh.py root@<ECHO_IP> \
-  --boot out/cannoli-612-boot-a.itb \
-  --system out/system-cannoli-techo5.sqfs \
-  --backup ./backup-cannoli \
-  --dry-run
+# Dry-run first (downloads & RSA-verifies release images, backs up uboot_a, zero flash writes):
+./echo64 migrate root@<ECHO_IP> --dry-run
 
 # Live migration (keeps 32-bit TECHO5 intact on slot B via Vol+ at power-on):
-python3 scripts/echo64-migrate-ssh.py root@<ECHO_IP> \
-  --boot out/cannoli-612-boot-a.itb \
-  --system out/system-cannoli-techo5.sqfs \
-  --backup ./backup-cannoli \
-  --reboot
+./echo64 migrate root@<ECHO_IP> --reboot
 ```
 
-After rebooting into 64-bit `echo64` on slot A, your existing `/data/misc/echolocal/` settings (name, ESPHome key, state) remain intact, and holding **Vol+** at power-on boots back into your previous 32-bit TECHO5 slot B until your first `echo64-ota upgrade` / `add` / `del` populates slot B.
+Optional flags: `-i <ssh_privkey>`, `-p <ssh_port>`, `--profile base|techo5|full`, `--packages pkg1,pkg2`, `--boot <boot.itb>`, `--system <sys.sqfs>`, `--ubiblock <armv7-ubiblock>`.
 
----
-
-## Path 3: Manual Python USB Installer
-
-If you prefer the standalone Python scripts (`scripts/echo64-install.py` + `scripts/patch-uboot-unlocked.py`) over the native C11 flasher:
-
-### Prerequisites
-- Verified `echo64` images: `out/<board>-612-boot-a.itb` and `out/system-<board>-techo5.sqfs` (or `system-<board>-base.sqfs`).
-- Two unlocked shadowed `uboot_a` images produced by `scripts/patch-uboot-unlocked.py` from your shadowed `root-a` `uboot_a.img` (`1,032,192` B):
-  ```bash
-  # Permanent on-flash uboot_a (unlocked + Vol+ alternate-slot hook):
-  python3 scripts/patch-uboot-unlocked.py --device <cannoli|churro> \
-    --in /path/to/root-a/uboot_a.img --out out/uboot_a-<board>-unlocked.img
-
-  # Temporary RAM-only fastboot U-Boot:
-  python3 scripts/patch-uboot-unlocked.py --device <cannoli|churro> --fastboot \
-    --in /path/to/root-a/uboot_a.img --out out/uboot-<board>-ram-fastboot.img
-  ```
-- Host Python packages: `pyusb` (macOS/Linux; Linux also supports zero-dep `usbfs`) and `pyserial`, plus a local `firebreak` checkout (`--firebreak`) for BL2 RAM upload (or `--skip-bl2` if already in unlocked fastboot).
-
-### Run the Script
-
-```bash
-python3 scripts/echo64-install.py \
-  --device churro \
-  --boot out/churro-612-boot-a.itb \
-  --system out/system-churro-techo5.sqfs \
-  --uboot-a out/uboot_a-churro-unlocked.img \
-  --uboot-ram out/uboot-churro-ram-fastboot.img \
-  --firebreak /path/to/firebreak \
-  --backup ./backup-churro \
-  --wifi ./wpa_supplicant.conf \
-  --ssh-key ~/.ssh/id_ed25519.pub \
-  --reboot
-```
-
-What `echo64-install.py` does:
-1. Flips `/chosen/echo64,install-mode = <1>` inside an in-memory copy of `<board>-612-boot-a.itb`'s DTB (untouched by U-Boot `fdt_chosen` and `CONFIG_CMDLINE_FORCE`) and updates `fdt-1/hash-1`.
-2. Uploads `--uboot-ram` via BL2 (`0e8d:2000`) and RAM-boots the installer FIT via `fastboot-boot-fit.py` (**zero flash written**).
-3. Connects to the Linux USB CDC-ACM gadget console (`/dev/ttyGS0`, VID `0x0525`), verifies `/proc/device-tree/compatible`, `ubi0` RW state, and `tee1`/`tee2` 8349 hashes (pass `--tee <8349-tee.img>` to upgrade an older unit's `tee1`/`tee2`; note that upgrading `tee1`/`tee2` to 8349 is a **one-way** MT8519 anti-rollback eFuse update on first boot).
-4. Streams pre-flash UBI backups (`uboot_a`, `boot_a`, `tee1`, `tee2`, `mcupm_a`, `scp_a`, plus optional `--backup-system` for `system_a`) with SHA-256 verification.
-5. Flashes `boot_a` → `system_a` (bypasses fastboot's 30 MiB download cap) → optional `tee1`/`tee2` → optional Wi-Fi/SSH seed on `userdata` → **`uboot_a` last** (with full SHA-256 readback and automatic rollback on mismatch).
+After rebooting into 64-bit `echo64` on slot A, your existing `/data/misc/echolocal/` settings (name, ESPHome key, state), Wi-Fi, and SSH keys remain intact, and holding **Vol+** at power-on boots back into your previous 32-bit TECHO5 slot B until your first `echo64-ota upgrade` / `add` / `del` populates slot B.
 
 ---
 

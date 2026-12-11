@@ -8,10 +8,7 @@ on:
       - "flasher/**"
       - "scripts/uboot-buttons.S"
       - "scripts/uboot-el3-handoff.S"
-      - "scripts/echo64lib.py"
-      - "scripts/echo64-migrate-ssh.py"
-      - "scripts/echo64-install.py"
-      - "scripts/export-flasher-boards.py"
+      - "scripts/check-uboot-hooks.sh"
       - "keys/echo64-2026.rsa.pub"
       - ".github/workflows/flasher.yml"
   pull_request:
@@ -19,10 +16,7 @@ on:
       - "flasher/**"
       - "scripts/uboot-buttons.S"
       - "scripts/uboot-el3-handoff.S"
-      - "scripts/echo64lib.py"
-      - "scripts/echo64-migrate-ssh.py"
-      - "scripts/echo64-install.py"
-      - "scripts/export-flasher-boards.py"
+      - "scripts/check-uboot-hooks.sh"
       - "keys/echo64-2026.rsa.pub"
       - ".github/workflows/flasher.yml"
   workflow_dispatch:
@@ -40,13 +34,11 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v6
-      - name: Verify board constants, key & golden vectors match echo64lib.py
-        run: python3 scripts/export-flasher-boards.py --check
       - name: Verify reproducible Vol+ & EL3 hook assembly (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
-          python3 scripts/export-flasher-boards.py --check --check-hooks
+          ./scripts/check-uboot-hooks.sh
       - name: Build & run C11 unit + mock target-agent tests (Unix)
         if: runner.os != 'Windows'
         run: make -C flasher test
