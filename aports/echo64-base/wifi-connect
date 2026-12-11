@@ -9,7 +9,10 @@ SSID="$1"
 PSK="$2"
 killall wpa_supplicant udhcpc 2>/dev/null || true
 umask 077
-wpa_passphrase "$SSID" "$PSK" > /etc/wpa_supplicant/wpa_supplicant.conf
+{
+	printf 'ctrl_interface=/run/wpa\nupdate_config=0\n'
+	wpa_passphrase "$SSID" "$PSK"
+} > /etc/wpa_supplicant/wpa_supplicant.conf
 ip link set wlan0 up
 wpa_supplicant -B -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf
 udhcpc -i wlan0 -s /usr/share/echo64/udhcpc.script -n -q -t 10

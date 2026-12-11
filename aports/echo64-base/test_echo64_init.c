@@ -173,12 +173,66 @@ static void test_service_conf_and_logs(void)
 	(void)system(rm_cmd);
 }
 
+static void test_wpa_paths(void)
+{
+	char tmpl[] = "/tmp/e64-wpa-test-XXXXXX";
+	char *dir = mkdtemp(tmpl);
+	assert(dir != NULL);
+
+	char run_dir[PATH_MAX], wpa_dir[PATH_MAX], alias[PATH_MAX];
+	char etc_dir[PATH_MAX], etc_conf[PATH_MAX], data_conf[PATH_MAX], link_buf[PATH_MAX];
+	snprintf(run_dir, sizeof(run_dir), "%s/run", dir);
+	snprintf(wpa_dir, sizeof(wpa_dir), "%s/wpa", run_dir);
+	snprintf(alias, sizeof(alias), "%s/wpa_supplicant", run_dir);
+	snprintf(etc_dir, sizeof(etc_dir), "%s/etc", dir);
+	snprintf(etc_conf, sizeof(etc_conf), "%s/wpa_supplicant.conf", etc_dir);
+	snprintf(data_conf, sizeof(data_conf), "%s/data_wpa.conf", dir);
+
+	assert(e64_mkdir_p(alias, 0755) == 0);
+	assert(e64_mkdir_p(etc_dir, 0755) == 0);
+
+	/* Without data_conf, RAM etc_conf stays intact while /run/wpa_supplicant -> /run/wpa. */
+	FILE *fp = fopen(etc_conf, "w");
+	assert(fp != NULL);
+	fputs("ctrl_interface=/run/wpa\n", fp);
+	fclose(fp);
+
+	e64_setup_wpa_paths(run_dir, etc_conf, data_conf);
+
+	struct stat st;
+	assert(stat(wpa_dir, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+	assert(lstat(alias, &st) == 0 && S_ISLNK(st.st_mode));
+	ssize_t n = readlink(alias, link_buf, sizeof(link_buf) - 1);
+	assert(n > 0);
+	link_buf[n] = '\0';
+	assert(strcmp(link_buf, wpa_dir) == 0);
+	assert(lstat(etc_conf, &st) == 0 && S_ISREG(st.st_mode));
+
+	/* With data_conf present, etc_conf becomes a symlink to data_conf. */
+	fp = fopen(data_conf, "w");
+	assert(fp != NULL);
+	fputs("ctrl_interface=/run/wpa\n", fp);
+	fclose(fp);
+
+	e64_setup_wpa_paths(run_dir, etc_conf, data_conf);
+	assert(lstat(etc_conf, &st) == 0 && S_ISLNK(st.st_mode));
+	n = readlink(etc_conf, link_buf, sizeof(link_buf) - 1);
+	assert(n > 0);
+	link_buf[n] = '\0';
+	assert(strcmp(link_buf, data_conf) == 0);
+
+	char rm_cmd[PATH_MAX + 32];
+	snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", dir);
+	(void)system(rm_cmd);
+}
+
 int main(void)
 {
 	test_sanitize_hostname();
 	test_parse_idme_mac();
 	test_route_parser();
 	test_service_conf_and_logs();
+	test_wpa_paths();
 	puts("test_echo64_init: ALL TESTS PASSED");
 	return 0;
 }

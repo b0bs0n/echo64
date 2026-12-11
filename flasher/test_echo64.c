@@ -284,7 +284,8 @@ int main(void) {
     ASSERT_TRUE(system(cmd) == 0);
     snprintf(p, sizeof(p), "%s/mnt/data/techo5-linux/wpa_supplicant.conf", mdir);
     rb = e64_read_file(p, &rl);
-    ASSERT_TRUE(rb && strstr((char *)rb, "ssid=486f6d65486578") &&
+    ASSERT_TRUE(rb && strstr((char *)rb, "ctrl_interface=/run/wpa") &&
+                strstr((char *)rb, "ssid=486f6d65486578") &&
                 !strstr((char *)rb, "max_oper_chwidth"));
     free(rb);
 

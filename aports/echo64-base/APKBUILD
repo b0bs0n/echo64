@@ -1,7 +1,7 @@
 # Maintainer: Louis <louis@dnge.de>
 pkgname=echo64-base
 pkgver=0.2.0
-pkgrel=0
+pkgrel=1
 pkgdesc="Core init, unified C11 A/B OTA manager, and hardware utilities for echo64 Alpine Linux"
 url="https://github.com/b0bs0n/echo64"
 arch="aarch64"

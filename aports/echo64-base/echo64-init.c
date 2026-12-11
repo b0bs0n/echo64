@@ -436,6 +436,27 @@ static void e64_lockdown_tree_perms(const char *path)
 	closedir(dp);
 }
 
+static void e64_setup_wpa_paths(const char *run_dir, const char *etc_conf, const char *data_conf)
+{
+	char wpa_dir[PATH_MAX], wpa_alias[PATH_MAX];
+	if (run_dir && run_dir[0] &&
+	    snprintf(wpa_dir, sizeof(wpa_dir), "%s/wpa", run_dir) < (int)sizeof(wpa_dir) &&
+	    snprintf(wpa_alias, sizeof(wpa_alias), "%s/wpa_supplicant", run_dir) < (int)sizeof(wpa_alias)) {
+		(void)e64_mkdir_p(wpa_dir, 0700);
+		(void)chmod(wpa_dir, 0700);
+		(void)rmdir(wpa_alias);
+		(void)unlink(wpa_alias);
+		(void)symlink(wpa_dir, wpa_alias);
+	}
+
+	/* Point /etc/wpa_supplicant/wpa_supplicant.conf at persistent userdata so
+	 * echod's wifi.Join/Forget + `wpa_cli reconfigure` reload and persist live. */
+	if (etc_conf && etc_conf[0] && data_conf && data_conf[0] && access(data_conf, R_OK) == 0) {
+		(void)unlink(etc_conf);
+		(void)symlink(data_conf, etc_conf);
+	}
+}
+
 #ifndef ECHO64_INIT_TEST
 
 static volatile sig_atomic_t g_shutdown_sig = 0;
@@ -1225,7 +1246,8 @@ int main(int argc, char **argv)
 	(void)e64_mkdir_p("/run/dbus", 0755);
 	(void)e64_mkdir_p("/run/techo5", 0755);
 	(void)e64_mkdir_p("/run/echo-mic", 0755);
-	(void)e64_mkdir_p("/run/wpa", 0700);
+	e64_setup_wpa_paths("/run", "/etc/wpa_supplicant/wpa_supplicant.conf",
+			    "/data/techo5-linux/wpa_supplicant.conf");
 	if (access("/var/run", F_OK) != 0)
 		(void)symlink("/run", "/var/run");
 
