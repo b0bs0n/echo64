@@ -9,6 +9,7 @@ license="GPL-2.0-only"
 depends="alsa-plugins"
 makedepends="gcc musl-dev alsa-lib-dev binutils make"
 subpackages="$pkgname-cannoli $pkgname-churro"
+options="!fhs"
 
 _src_root() {
 	printf '%s\n' "${ECHO64_SRC:-$startdir/../..}"
@@ -17,6 +18,7 @@ _src_root() {
 prepare() {
 	mkdir -p "$builddir"
 	cp -a "$(_src_root)/dsp"/. "$builddir/"
+	make -C "$builddir" clean
 }
 
 build() {
@@ -43,6 +45,9 @@ package() {
 	cd "$builddir"
 	install -Dm755 echo-dsp-ctl "$pkgdir/usr/bin/echo-dsp-ctl"
 	install -Dm755 echo-dsp-play "$pkgdir/usr/bin/echo-dsp-play"
+	install -dm755 "$pkgdir/usr/local/bin"
+	ln -s /usr/bin/echo-dsp-ctl "$pkgdir/usr/local/bin/echo-dsp-ctl"
+	ln -s /usr/bin/echo-dsp-play "$pkgdir/usr/local/bin/echo-dsp-play"
 }
 
 cannoli() {

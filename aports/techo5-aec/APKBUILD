@@ -13,7 +13,7 @@ makedepends="
 	python3
 	webrtc-audio-processing-1-dev
 "
-source="05-techo5-aec.sh"
+options="!fhs"
 
 build() {
 	if [ -z "${TECHO5_SRC:-}" ] || [ ! -f "${TECHO5_SRC}/tools/aec/techo5-aec.cpp" ]; then
@@ -48,6 +48,6 @@ PY
 
 package() {
 	install -Dm755 "$builddir/techo5-aec" "$pkgdir/usr/bin/techo5-aec"
-	install -Dm755 "$srcdir/05-techo5-aec.sh" \
-		"$pkgdir/etc/echo64/services.d/05-techo5-aec.sh"
+	install -dm755 "$pkgdir/usr/local/bin"
+	ln -s /usr/bin/techo5-aec "$pkgdir/usr/local/bin/techo5-aec"
 }

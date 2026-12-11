@@ -1,8 +1,8 @@
 # Maintainer: Louis <louis@dnge.de>
 pkgname=echo64-base
-pkgver=0.1.0
-pkgrel=1
-pkgdesc="Core init, wireless A/B OTA, and hardware utilities for echo64 Alpine Linux"
+pkgver=0.2.0
+pkgrel=0
+pkgdesc="Core init, unified C11 A/B OTA manager, and hardware utilities for echo64 Alpine Linux"
 url="https://github.com/b0bs0n/echo64"
 arch="aarch64"
 license="GPL-2.0-only"
@@ -32,18 +32,17 @@ depends="
 	wireless-regdb
 	wpa_supplicant
 "
-makedepends="gcc linux-headers musl-dev python3"
+makedepends="gcc linux-headers musl-dev"
 install="$pkgname.post-install"
 source="
-	echo64-init
-	echo64-ota
-	echo64-slot-ctl.c
+	echo64-init.c
+	test_echo64_init.c
+	echo64-ota.c
+	test_echo64_ota.c
 	echo64-leds
-	lsubi
 	wifi-connect
 	udhcpc.script
 	profile
-	90-firstboot-ota.sh
 "
 
 _src_root() {
@@ -56,37 +55,47 @@ build() {
 		-o "$builddir/reboot-bootloader" \
 		"$(_src_root)/scripts/reboot-bootloader-arm64.S"
 
-	cc -std=c11 -Wall -Wextra -Werror -O2 -static -s \
-		-o "$builddir/echo64-slot-ctl" \
-		"$srcdir/echo64-slot-ctl.c"
+	cc -std=c11 -Wall -Wextra -Werror -Os -static -s \
+		-o "$builddir/echo64-init" \
+		"$srcdir/echo64-init.c"
+
+	cc -std=c11 -Wall -Wextra -Werror -O2 \
+		-o "$builddir/test_echo64_init" \
+		"$srcdir/test_echo64_init.c"
+
+	cc -std=c11 -Wall -Wextra -Werror -Os -static -s \
+		-I"$(_src_root)/flasher" \
+		-o "$builddir/echo64-ota" \
+		"$srcdir/echo64-ota.c"
+
+	cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -O2 \
+		-I"$(_src_root)/flasher" \
+		-o "$builddir/test_echo64_ota" \
+		"$srcdir/test_echo64_ota.c"
 }
 
 check() {
-	# Slot switching on synthetic images plus C <-> scripts/echo64lib.py board table parity
-	ECHO64_SLOT_CTL_BIN="$builddir/echo64-slot-ctl" \
-		python3 "$(_src_root)/scripts/tests/test_slot_ctl.py" \
-		TestSlotCtlBehavior TestBoardTableParity
+	ECHO64_OTA_BIN="$builddir/echo64-ota" "$builddir/test_echo64_ota"
+	"$builddir/test_echo64_init"
 }
 
 package() {
-	install -Dm755 "$srcdir/echo64-init" "$pkgdir/sbin/echo64-init"
+	install -Dm755 "$builddir/echo64-init" "$pkgdir/sbin/echo64-init"
 	install -Dm755 "$builddir/reboot-bootloader" "$pkgdir/sbin/reboot-bootloader"
 
-	install -Dm755 "$builddir/echo64-slot-ctl" "$pkgdir/usr/bin/echo64-slot-ctl"
-	install -Dm755 "$srcdir/echo64-ota" "$pkgdir/usr/bin/echo64-ota"
+	install -Dm755 "$builddir/echo64-ota" "$pkgdir/usr/bin/echo64-ota"
+	ln -s echo64-ota "$pkgdir/usr/bin/echo64-slot-ctl"
+	ln -s echo64-ota "$pkgdir/usr/bin/lsubi"
+
 	install -Dm755 "$srcdir/echo64-leds" "$pkgdir/usr/bin/echo64-leds"
-	install -Dm755 "$srcdir/lsubi" "$pkgdir/usr/bin/lsubi"
 	install -Dm755 "$srcdir/wifi-connect" "$pkgdir/usr/bin/wifi-connect"
 	install -Dm755 "$srcdir/udhcpc.script" "$pkgdir/usr/share/echo64/udhcpc.script"
 
 	install -dm700 "$pkgdir/root/.ssh"
 	install -dm755 "$pkgdir/var/empty" "$pkgdir/var/log" \
-		"$pkgdir/etc/dropbear" "$pkgdir/etc/wpa_supplicant"
+		"$pkgdir/etc/dropbear" "$pkgdir/etc/wpa_supplicant" \
+		"$pkgdir/etc/echo64/services.d" "$pkgdir/etc/echo64/shutdown.d"
 
 	install -Dm644 "$srcdir/profile" "$pkgdir/etc/profile.d/echo64.sh"
 	install -Dm644 "$srcdir/profile" "$pkgdir/root/.bashrc"
-
-	install -dm755 "$pkgdir/etc/echo64/services.d" "$pkgdir/etc/echo64/shutdown.d"
-	install -Dm755 "$srcdir/90-firstboot-ota.sh" \
-		"$pkgdir/etc/echo64/services.d/90-firstboot-ota.sh"
 }

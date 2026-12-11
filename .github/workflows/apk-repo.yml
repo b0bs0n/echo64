@@ -13,15 +13,14 @@ on:
       - "patches/airplay2/**"
       - "patches/librespot/**"
       - "patches/mt8519-612/**"
+      - "flasher/echo64_boards.h"
       - "scripts/build-aports.sh"
       - "scripts/build-boot-fit.sh"
       - "scripts/build-image-from-apk.sh"
       - "scripts/ci-build-images.sh"
-      - "scripts/echo64lib.py"
       - "scripts/reboot-bootloader-arm64.S"
       - "scripts/sign-apk-repo.py"
       - "scripts/stage1-init.sh"
-      - "scripts/tests/test_slot_ctl.py"
       - ".github/workflows/apk-repo.yml"
   pull_request:
     paths:
@@ -34,15 +33,14 @@ on:
       - "patches/airplay2/**"
       - "patches/librespot/**"
       - "patches/mt8519-612/**"
+      - "flasher/echo64_boards.h"
       - "scripts/build-aports.sh"
       - "scripts/build-boot-fit.sh"
       - "scripts/build-image-from-apk.sh"
       - "scripts/ci-build-images.sh"
-      - "scripts/echo64lib.py"
       - "scripts/reboot-bootloader-arm64.S"
       - "scripts/sign-apk-repo.py"
       - "scripts/stage1-init.sh"
-      - "scripts/tests/test_slot_ctl.py"
       - ".github/workflows/apk-repo.yml"
   workflow_dispatch:
     inputs:

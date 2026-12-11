@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * test_echo64_init.c — Hermetic unit tests for echo64-init C11 PID 1 helpers.
+ */
+#define ECHO64_INIT_TEST
+#include "echo64-init.c"
+
+#include <assert.h>
+
+static void test_sanitize_hostname(void)
+{
+	char out[64];
+
+	e64_sanitize_hostname("Echo64--Test_Unit 01!\n", out, sizeof(out));
+	assert(strcmp(out, "echo64-test-unit-01") == 0);
+
+	e64_sanitize_hostname("  ---***---  ", out, sizeof(out));
+	assert(strcmp(out, "") == 0);
+
+	/* 63-char cap + trailing dash strip if char 63 was a separator */
+	const char *long_in =
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_bbbbbb";
+	e64_sanitize_hostname(long_in, out, sizeof(out));
+	assert(strlen(out) == 62);
+	assert(out[61] == 'a');
+}
+
+static void test_parse_idme_mac(void)
+{
+	char mac[18];
+
+	/* Synthetic locally-administered test MAC (02:00:5e:10:00:01) */
+	const char raw_nul[] = { '0', '2', '0', '0', '5', 'E', '1', '0', '0', '0', '0', '1', '\0', '\n' };
+	assert(e64_parse_idme_mac(raw_nul, sizeof(raw_nul), mac));
+	assert(strcmp(mac, "02:00:5e:10:00:01") == 0);
+
+	const char *colon = "02:00:5E:10:00:02\n";
+	assert(e64_parse_idme_mac(colon, strlen(colon), mac));
+	assert(strcmp(mac, "02:00:5e:10:00:02") == 0);
+
+	assert(!e64_parse_idme_mac("000000000000", 12, mac));
+	assert(!e64_parse_idme_mac("FFFFFFFFFFFF", 12, mac));
+	assert(!e64_parse_idme_mac("02005e10000g", 12, mac));
+	assert(!e64_parse_idme_mac("02005e", 6, mac));
+}
+
+static void test_route_parser(void)
+{
+	const char *no_def =
+		"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+		"wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+	assert(!e64_route_buf_has_default(no_def));
+
+	const char *down_def =
+		"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+		"wlan0\t00000000\t0101A8C0\t0000\t0\t0\t0\t00000000\t0\t0\t0\n";
+	assert(!e64_route_buf_has_default(down_def));
+
+	const char *up_def =
+		"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+		"wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+		"wlan0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+	assert(e64_route_buf_has_default(up_def));
+
+	char rpath[] = "/tmp/e64-route-XXXXXX";
+	int fd = mkstemp(rpath);
+	assert(fd >= 0);
+	assert(write(fd, up_def, strlen(up_def)) == (ssize_t)strlen(up_def));
+	close(fd);
+	assert(e64_has_default_route(rpath));
+	unlink(rpath);
+	assert(!e64_has_default_route("/tmp/e64-nonexistent-route-file"));
+}
+
+static void test_service_conf_and_logs(void)
+{
+	char tmpl[] = "/tmp/e64-init-test-XXXXXX";
+	char *dir = mkdtemp(tmpl);
+	assert(dir != NULL);
+
+	char conf[PATH_MAX];
+	snprintf(conf, sizeof(conf), "%s/30-echod.conf", dir);
+	FILE *fp = fopen(conf, "w");
+	assert(fp != NULL);
+	fputs("# Supervised echod\n"
+	      "cmd=/usr/local/bin/echod run\n"
+	      "hold=/run/techo5/hold\n"
+	      "wait_sock=/run/echo-mic/ctl.sock\n"
+	      "wait_net=wlan0\n"
+	      "wait_proc=/usr/bin/bluealsad:bluealsad\n"
+	      "data_log=/data/techo5-linux/echod.log\n"
+	      "log=/var/log/echod.log\n"
+	      "respawn_sec=3\n", fp);
+	fclose(fp);
+
+	e64_daemon_t d;
+	assert(e64_parse_service_conf(conf, &d) == 0);
+	assert(strcmp(d.name, "30-echod") == 0);
+	assert(d.argc == 2);
+	assert(strcmp(d.argv[0], "/usr/local/bin/echod") == 0);
+	assert(strcmp(d.argv[1], "run") == 0);
+	assert(strcmp(d.hold_path, "/run/techo5/hold") == 0);
+	assert(strcmp(d.wait_sock, "/run/echo-mic/ctl.sock") == 0);
+	assert(strcmp(d.wait_net, "wlan0") == 0);
+	assert(strcmp(d.wait_proc_bin, "/usr/bin/bluealsad") == 0);
+	assert(strcmp(d.wait_proc_comm, "bluealsad") == 0);
+	assert(d.respawn_sec == 3);
+
+	/* Bad key must fail closed */
+	char bad_conf[PATH_MAX];
+	snprintf(bad_conf, sizeof(bad_conf), "%s/bad.conf", dir);
+	fp = fopen(bad_conf, "w");
+	assert(fp != NULL);
+	fputs("cmd=/bin/true\nunknown_key=1\n", fp);
+	fclose(fp);
+	assert(e64_parse_service_conf(bad_conf, &d) != 0);
+
+	/* Test 5 MB log rotation + 0600 permissions + banner */
+	char data_root[PATH_MAX], dlog[PATH_MAX], flog[PATH_MAX], chosen[PATH_MAX];
+	snprintf(data_root, sizeof(data_root), "%s/data", dir);
+	assert(e64_mkdir_p(data_root, 0755) == 0);
+	snprintf(dlog, sizeof(dlog), "%s/techo5-linux/echod.log", data_root);
+	snprintf(flog, sizeof(flog), "%s/fallback.log", dir);
+
+	int fd = e64_prepare_log_file(data_root, dlog, flog, "echod", true, chosen);
+	assert(fd >= 0);
+	assert(strcmp(chosen, dlog) == 0);
+	assert(ftruncate(fd, E64_LOG_MAX_BYTES + 128) == 0);
+	close(fd);
+
+	fd = e64_prepare_log_file(data_root, dlog, flog, "echod", true, chosen);
+	assert(fd >= 0);
+	close(fd);
+
+	char rot[PATH_MAX];
+	snprintf(rot, sizeof(rot), "%s.1", dlog);
+	struct stat st;
+	assert(stat(rot, &st) == 0 && st.st_size > E64_LOG_MAX_BYTES);
+	assert((st.st_mode & 0777) == 0600);
+	assert(stat(dlog, &st) == 0 && st.st_size > 0 && st.st_size < 512);
+	assert((st.st_mode & 0777) == 0600);
+
+	/* Test recursive idme permission lockdown (without following symlinks) */
+	char idme[PATH_MAX], sub[PATH_MAX], val[PATH_MAX], outside[PATH_MAX], slink[PATH_MAX];
+	snprintf(idme, sizeof(idme), "%s/idme", dir);
+	snprintf(sub, sizeof(sub), "%s/idme/mac_addr", dir);
+	snprintf(val, sizeof(val), "%s/idme/mac_addr/value", dir);
+	snprintf(outside, sizeof(outside), "%s/outside", dir);
+	snprintf(slink, sizeof(slink), "%s/idme/escape", dir);
+	assert(e64_mkdir_p(sub, 0755) == 0);
+	chmod(idme, 0755);
+	chmod(sub, 0755);
+	fp = fopen(val, "w");
+	assert(fp != NULL);
+	fputs("02005e100001", fp);
+	fclose(fp);
+	chmod(val, 0644);
+	fp = fopen(outside, "w");
+	assert(fp != NULL);
+	fputs("keep", fp);
+	fclose(fp);
+	chmod(outside, 0644);
+	assert(symlink(outside, slink) == 0);
+
+	e64_lockdown_tree_perms(idme);
+	assert(stat(idme, &st) == 0 && (st.st_mode & 0077) == 0);
+	assert(stat(sub, &st) == 0 && (st.st_mode & 0077) == 0);
+	assert(stat(val, &st) == 0 && (st.st_mode & 0777) == 0600);
+	assert(stat(outside, &st) == 0 && (st.st_mode & 0777) == 0644);
+
+	char rm_cmd[PATH_MAX + 32];
+	snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", dir);
+	(void)system(rm_cmd);
+}
+
+int main(void)
+{
+	test_sanitize_hostname();
+	test_parse_idme_mac();
+	test_route_parser();
+	test_service_conf_and_logs();
+	puts("test_echo64_init: ALL TESTS PASSED");
+	return 0;
+}

@@ -8,9 +8,9 @@ arch="aarch64"
 license="GPL-2.0-only"
 depends="echo64-base echo64-dsp"
 makedepends="gcc musl-dev linux-headers alsa-lib-dev binutils make python3"
+options="!fhs"
 source="
-	20-echo-micd.sh
-	20-echo-micd-stop.sh
+	20-echo-micd.conf
 "
 
 _src_root() {
@@ -20,6 +20,7 @@ _src_root() {
 prepare() {
 	mkdir -p "$builddir"
 	cp -a "$(_src_root)/mic"/. "$builddir/"
+	make -C "$builddir" clean
 }
 
 build() {
@@ -53,8 +54,9 @@ package() {
 		"$pkgdir/usr/lib/alsa-lib/libasound_module_pcm_echo_mic.so"
 	install -Dm644 alsa/echo-mic.conf \
 		"$pkgdir/etc/alsa/conf.d/41-echo64-mic.conf"
-	install -Dm755 "$srcdir/20-echo-micd.sh" \
-		"$pkgdir/etc/echo64/services.d/20-echo-micd.sh"
-	install -Dm755 "$srcdir/20-echo-micd-stop.sh" \
-		"$pkgdir/etc/echo64/shutdown.d/20-echo-micd.sh"
+	install -Dm644 "$srcdir/20-echo-micd.conf" \
+		"$pkgdir/etc/echo64/services.d/20-echo-micd.conf"
+	install -dm755 "$pkgdir/usr/local/bin"
+	ln -s /usr/bin/echo-micd "$pkgdir/usr/local/bin/echo-micd"
+	ln -s /usr/bin/echo-mic-ctl "$pkgdir/usr/local/bin/echo-mic-ctl"
 }

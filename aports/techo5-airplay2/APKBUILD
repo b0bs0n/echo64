@@ -30,13 +30,13 @@ makedepends="
 	xxd
 "
 install="$pkgname.pre-install"
+options="!fhs"
 
 _sha256_sps="670f9cefdb9c2d70f7df71890e63ab0a31d08a815dd0734245d935bfd01e766e"
 _sha256_nqptp="6aa1d73b8ee760bf19378c319db0d0537a867ff961764b150e19f87d96a02210"
 _sha256_ff="464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
 
 source="
-	05-techo5-airplay2.sh
 	shairport-sync-$pkgver.tar.gz::https://github.com/mikebrady/shairport-sync/archive/refs/tags/$pkgver.tar.gz
 	nqptp-$_nqptp_ver.tar.gz::https://github.com/mikebrady/nqptp/archive/refs/tags/$_nqptp_ver.tar.gz
 	ffmpeg-$_ffmpeg_ver.tar.xz::https://ffmpeg.org/releases/ffmpeg-$_ffmpeg_ver.tar.xz
@@ -107,6 +107,7 @@ package() {
 		"$pkgdir/usr/bin/techo5-shairport-sync"
 	install -Dm755 "$srcdir/nqptp-$_nqptp_ver/nqptp" \
 		"$pkgdir/usr/bin/techo5-nqptp"
-	install -Dm755 "$srcdir/05-techo5-airplay2.sh" \
-		"$pkgdir/etc/echo64/services.d/05-techo5-airplay2.sh"
+	install -dm755 "$pkgdir/usr/local/bin"
+	ln -s /usr/bin/techo5-shairport-sync "$pkgdir/usr/local/bin/techo5-shairport-sync"
+	ln -s /usr/bin/techo5-nqptp "$pkgdir/usr/local/bin/techo5-nqptp"
 }

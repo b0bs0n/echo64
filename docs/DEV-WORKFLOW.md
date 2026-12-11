@@ -44,7 +44,7 @@ On a fresh upstream Linux `6.12.120` tree at `/work/src/linux-6.12`:
 ```bash
 podman run --rm -v "$PWD":/work echo64:24.04 bash -c '
   set -euo pipefail
-  cat /work/configs/mt8519-612-base.config /work/configs/cannoli-612.fragment > /work/out/kbuild-p3/.config
+  cp /work/configs/mt8519-612-base.config /work/out/kbuild-p3/.config
   make -C /work/src/linux-6.12 O=/work/out/kbuild-p3 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
   # Check newly modified drivers with W=1 (must be 0 warnings)
@@ -96,8 +96,8 @@ The ambient light sensor (`tsl2540@39`, `0013-iio-light-add-ams-tsl2540.patch`) 
 Run the native `aarch64` pipeline in [README.md](../README.md#building-from-source) (`build-boot-fit.sh` → `build-aports.sh` → `build-image-from-apk.sh`, plus `make -C dsp test` / `make -C mic test`). Outputs, each with automatic pre-flight checks:
 
 - `out/cannoli-612-boot-a.itb` & `out/churro-612-boot-a.itb` — reproducible `boot_a`/`boot_b` FIT images (`~11 MiB`, verified `<= 13.04 MiB` / `0xD0B000`, stage-1 initramfs ELF deps musl-only, all `mtd0..mtd6` partitions verified `read-only;` in packed DTB).
-- `out/apk-repo/v3.25/aarch64/*.apk` + `APKINDEX.tar.gz` — signed `apk` repository (19 packages including `echo64-boot-{cannoli,churro}`).
-- `out/system-<board>-{base,techo5}.sqfs` — zstd-19 SquashFS (`~13 MiB` `base`, `~34 MiB` `techo5`; verified free of baked-in credentials/host keys and verified `messagebus` user created).
+- `out/apk-repo/v3.25/aarch64/*.apk` + `APKINDEX.tar.gz` — signed `apk` repository (23 packages including `echo64-boot-{cannoli,churro}`).
+- `out/system-<board>-{base,techo5}.sqfs` — zstd-19 SquashFS (`~13 MiB` `base`, `~38.6 MiB` `techo5`; verified free of baked-in credentials/host keys and verified `messagebus` user created).
 
 ---
 
@@ -112,18 +112,6 @@ make -C flasher
 ./flasher/echo64 ramboot --board cannoli out/cannoli-612-boot-a.itb
 # Or drop straight into the stage-1 RAM rescue shell over /dev/ttyGS0:
 ./flasher/echo64 rescue --board cannoli out/cannoli-612-boot-a.itb
-```
-
-Legacy Python alternative (requires `pyusb`, `pyserial`, a `firebreak` checkout, and an unlocked NAND `uboot_a` or EL3-shimmed RAM U-Boot):
-
-```bash
-python3 scripts/patch-uboot-unlocked.py \
-  --in out/backup/uboot_a.orig.img \
-  --out out/uboot-unlocked-fastboot.img \
-  --fastboot
-
-python3 scripts/echo64-install.py ramboot out/cannoli-612-boot-a.itb \
-  --firebreak /path/to/firebreak [--power-cycle-url <SMART_PLUG_OFF_URL>]
 ```
 
 ### 5.2 Wireless A/B OTA (`echo64-ota`)

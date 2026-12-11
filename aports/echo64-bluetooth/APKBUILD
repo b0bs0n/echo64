@@ -1,6 +1,6 @@
 # Maintainer: Louis <louis@dnge.de>
 pkgname=echo64-bluetooth
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=0
 pkgdesc="Bluetooth A2DP speaker stack (D-Bus, BlueZ, bluez-alsa) for echo64"
 url="https://github.com/b0bs0n/echo64"
@@ -13,15 +13,19 @@ depends="
 	dbus
 	echo64-base
 "
+install="$pkgname.post-install $pkgname.post-upgrade"
 options="!check !tracedeps"
 source="
-	10-bluetooth.sh
-	10-bluetooth-stop.sh
+	10-bt-mac.sh
+	10-bluetoothd.conf
+	15-bluealsad.conf
 "
 
 package() {
-	install -Dm755 "$srcdir/10-bluetooth.sh" \
-		"$pkgdir/etc/echo64/services.d/10-bluetooth.sh"
-	install -Dm755 "$srcdir/10-bluetooth-stop.sh" \
-		"$pkgdir/etc/echo64/shutdown.d/10-bluetooth.sh"
+	install -Dm755 "$srcdir/10-bt-mac.sh" \
+		"$pkgdir/etc/echo64/services.d/10-bt-mac.sh"
+	install -Dm644 "$srcdir/10-bluetoothd.conf" \
+		"$pkgdir/etc/echo64/services.d/10-bluetoothd.conf"
+	install -Dm644 "$srcdir/15-bluealsad.conf" \
+		"$pkgdir/etc/echo64/services.d/15-bluealsad.conf"
 }

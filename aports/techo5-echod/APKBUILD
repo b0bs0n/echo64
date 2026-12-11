@@ -15,10 +15,9 @@ subpackages="
 	$pkgname-cannoli
 	$pkgname-churro
 "
-options="!check !strip"
+options="!check !strip !fhs"
 source="
-	30-echod.sh
-	30-echod-stop.sh
+	30-echod.conf
 	techo5-addons.conf
 "
 
@@ -43,10 +42,12 @@ build() {
 package() {
 	install -Dm644 "$srcdir/techo5-addons.conf" \
 		"$pkgdir/etc/dbus-1/system.d/techo5-addons.conf"
-	install -Dm755 "$srcdir/30-echod.sh" \
-		"$pkgdir/etc/echo64/services.d/30-echod.sh"
-	install -Dm755 "$srcdir/30-echod-stop.sh" \
-		"$pkgdir/etc/echo64/shutdown.d/30-echod.sh"
+	install -Dm644 "$srcdir/30-echod.conf" \
+		"$pkgdir/etc/echo64/services.d/30-echod.conf"
+	install -dm755 "$pkgdir/vendor/etc" "$pkgdir/usr/local/bin"
+	ln -s /data/techo5-store "$pkgdir/store"
+	ln -s /data/techo5-store/techo5/audio-algorithms "$pkgdir/vendor/etc/audio-algorithms"
+	ln -s /usr/bin/echod "$pkgdir/usr/local/bin/echod"
 }
 
 cannoli() {

@@ -45,9 +45,9 @@ Every Linux audio client (`echod` via `echo-dsp-play`, `techo5-shairport-sync`, 
 
 ### Unified Mic Capture Architecture (`mic/`)
 
-The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously inside a 5-thread resident daemon (`echo-micd`) and exposes both raw and echo-canceled streams concurrently to `echod` and any root Linux ALSA client via `/etc/alsa/conf.d/50-echo64.conf` (`asym` combining playback `echo_dsp_plug` + capture `echo_mic_clean_plug`):
+The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously inside a 3-thread resident daemon (`echo-micd`) and exposes both raw and echo-canceled streams concurrently to `echod` and any root Linux ALSA client via `/etc/alsa/conf.d/50-echo64.conf` (`asym` combining playback `echo_dsp_plug` + capture `echo_mic_clean_plug`):
 
-- **Dual versioned SPMC rings (`/run/echo-mic/{raw,clean}.ring`, `0600`):** `raw.ring` carries native `96 kHz` (`cannoli`) or `48 kHz` (`churro`) 5-channel `S32_LE` (`3` canonical mics + `2` hardware `DL2` AEC loopback channels via `O30 I40`/`O31 I41`); `clean.ring` carries `16 kHz` mono `S16_LE` voice processed by in-process NEON **FlushLock v2** (240/120-tap direct-form Kaiser FIR decimation, Kalman PBFDAF + Hammerstein NL-AEC, causal RLS-WPE, 4-tap WPD beamformer, quiet-room 1-MWW / noisy 8–9-MWW idle gate, speech-gated leveler, and dynamic `.tflite` hot-swap).
+- **Dual versioned SPMC rings (`/run/echo-mic/{raw,clean}.ring`, `0600`):** `raw.ring` carries native `96 kHz` (`cannoli`) or `48 kHz` (`churro`) 5-channel `S32_LE` (`3` canonical mics + `2` hardware `DL2` AEC loopback channels via `O30 I40`/`O31 I41`); `clean.ring` carries `16 kHz` mono `S16_LE` voice processed by the synchronous single-threaded NEON **FlushLock** engine (NEON 240/120-tap Kaiser FIR decimation, Kalman PBFDAF + Hammerstein NL-AEC, trace-bounded causal RLS-WPE, WNG-bounded 4-tap WPD beamformer with continuous directional focus, 9-beam `microWakeWord` v2 scanning, speech-gated leveler, and dynamic `.tflite` hot-swap).
 - **Zero-copy `echod` bridge & ALSA `ioplug`:** `echod` stays pure Go (`CGO_ENABLED=0`), attaching over `/run/echo-mic/ctl.sock` (`SCM_RIGHTS` ring FDs + async control/model RPCs) without spawning an external-ASP subprocess. Standard Linux clients use `libasound_module_pcm_echo_mic.so` (`arecord -D default` for clean voice, `arecord -D echo_mic_raw` for 5-ch raw).
 - **Privacy & CLI:** `--start-muted` boot gate, `evdev` `SW_MUTE_DEVICE` latch with `SYN_DROPPED` resync, ring scrub on persistent mute, and `-static` `echo-mic-ctl` (`status`, `watch`, `mute`, `hush`, `gain`, `load`, `unload`). See [mic/README.md](mic/README.md) for the full ABI, mixer SKU table, and test commands.
 
@@ -74,7 +74,7 @@ openssl dgst -sha256 -verify keys/echo64-2026.rsa.pub \
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-See **[docs/INSTALL.md](docs/INSTALL.md)** for the zero-dependency native C11 `echo64` flasher ([`flasher/`](flasher/)), Wi-Fi SSH migration (`scripts/echo64-migrate-ssh.py`), and manual USB RAM-boot scripts (`scripts/echo64-install.py`).
+See **[docs/INSTALL.md](docs/INSTALL.md)** for the zero-dependency native C11 `echo64` flasher ([`flasher/`](flasher/)) supporting both BL2 USB RAM-boot flashing (`cannoli` & `churro`) and cable-free Wi-Fi SSH migration (`./echo64 migrate root@<ECHO_IP>`, `cannoli`).
 
 ---
 
@@ -145,7 +145,7 @@ See [aports/README.md](aports/README.md) for package inventory, release signing/
 
 ## Running & Debugging
 
-- **Init & service hooks:** `/sbin/echo64-init` starts `dbus-daemon`, `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, stamps `/data/echo64/boot-ok-_<slot>` once network and `echod` are healthy, and runs pluggable drop-ins under `/etc/echo64/services.d/` (`bluetoothd -E`/`bluealsad`, `echo-micd --start-muted`, `echod run`) and reverse-ordered `/etc/echo64/shutdown.d/`.
+- **Init & supervision:** Static C11 `/sbin/echo64-init` feeds `/dev/watchdog` in-process, starts `dbus-daemon`, supervises `dropbear` (key-only), `wpa_supplicant`/`udhcpc`, and declarative `/etc/echo64/services.d/*.conf` daemons (`bluetoothd -n -E`/`bluealsad`, `echo-micd --start-muted`, `echod run`), runs one-shot `services.d/*.sh` and reverse-ordered `shutdown.d/*.sh` hooks, and stamps `/data/echo64/boot-ok-_<slot>` once network and `echod` are healthy.
 - **Logs:** `/data/techo5-linux/echod.log` (rotated at 5 MB), `/var/log/echo-micd.log`, `/var/log/dbus.log`, `/var/log/bluetooth.log`, and `/run/echo64-ota.log`.
 - **Live DSP control:** `echo-dsp-ctl status`, `echo-dsp-ctl bypass 1|0`, `echo-dsp-ctl volume 0.5`; `echo-mic-ctl status`, `echo-mic-ctl watch`.
 - **Pause auto-respawn:** `touch /run/techo5/hold && killall -TERM echod` (and `/run/echo-mic/hold` for `echo-micd`).

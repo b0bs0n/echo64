@@ -14,12 +14,11 @@ makedepends="
 	rust
 "
 install="$pkgname.pre-install"
-options="net !strip"
+options="net !strip !fhs"
 
 _sha256_crate="030c5e98cc06f20283b5948ae23bdac1de0dec58dee2c5ec4c8dafc7aaa796ab"
 
 source="
-	05-techo5-librespot.sh
 	librespot-$pkgver.tar.gz::https://crates.io/api/v1/crates/librespot/$pkgver/download
 "
 
@@ -65,6 +64,6 @@ package() {
 		"$pkgdir/usr/bin/techo5-librespot"
 	install -Dm644 "$builddir/LICENSE" \
 		"$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-	install -Dm755 "$srcdir/05-techo5-librespot.sh" \
-		"$pkgdir/etc/echo64/services.d/05-techo5-librespot.sh"
+	install -dm755 "$pkgdir/usr/local/bin"
+	ln -s /usr/bin/techo5-librespot "$pkgdir/usr/local/bin/techo5-librespot"
 }
