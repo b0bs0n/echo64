@@ -23,8 +23,6 @@
 #include "mt8519-afe-common.h"
 #include "mt8519-afe-utils.h"
 #include "mt8519-reg.h"
-#include "mt8519-afe-debug.h"
-#include "mt8519-afe-controls.h"
 #include "../common/mtk-base-afe.h"
 #include "../common/mtk-afe-platform-driver.h"
 #include "../common/mtk-afe-fe-dai.h"
@@ -40,7 +38,6 @@
 #define PCM_STREAM_STR(x) \
 	(((x) == SNDRV_PCM_STREAM_CAPTURE) ? "capture" : "playback")
 
-// TODO: revise registers to backup
 static const unsigned int mt8519_afe_backup_list[] = {
 	AUDIO_TOP_CON0,
 	AUDIO_TOP_CON1,
@@ -187,7 +184,6 @@ static const unsigned int mt8519_afe_backup_list[] = {
 	AFE_UL9_END,
 	AFE_UL10_BASE,
 	AFE_UL10_END,
-	AFE_DAC_CON0,
 	AFE_IRQ_MASK,
 	ETDM_IN2_CON0,
 };
@@ -278,56 +274,6 @@ static int mt8519_afe_irq_direction_enable(struct mtk_base_afe *afe,
 }
 
 
-bool mt8519_afe_rate_supported(unsigned int rate, unsigned int id)
-{
-	switch (id) {
-	case MT8519_AFE_IO_ETDM1_IN:
-	case MT8519_AFE_IO_ETDM2_OUT:
-	case MT8519_AFE_IO_ETDM2_IN:
-		if (rate >= 8000 && rate <= 384000)
-			return true;
-		break;
-	case MT8519_AFE_IO_DMIC:
-	case MT8519_AFE_IO_PCM1:
-	case MT8519_AFE_IO_INT_ADDA:
-		if (rate >= 8000 && rate <= 48000)
-			return true;
-		break;
-	default:
-		break;
-	}
-
-	return false;
-}
-
-bool mt8519_afe_channel_supported(unsigned int channel, unsigned int id)
-{
-	switch (id) {
-	case MT8519_AFE_IO_ETDM1_IN:
-		if (channel >= 1 && channel <= 16)
-			return true;
-		break;
-	case MT8519_AFE_IO_ETDM2_OUT:
-	case MT8519_AFE_IO_ETDM2_IN:
-		if (channel >= 1 && channel <= 8)
-			return true;
-		break;
-	case MT8519_AFE_IO_DMIC:
-		if (channel >= 1 && channel <= 8)
-			return true;
-		break;
-	case MT8519_AFE_IO_PCM1:
-	case MT8519_AFE_IO_INT_ADDA:
-		if (channel >= 1 && channel <= 2)
-			return true;
-		break;
-	default:
-		break;
-	}
-
-	return false;
-}
-
 static bool is_ul3_in_direct_mode(struct mtk_base_afe *afe)
 {
 	unsigned int val = 0;
@@ -339,9 +285,6 @@ static bool is_ul3_in_direct_mode(struct mtk_base_afe *afe)
 	else
 		return false;
 }
-
-static int mt8519_afe_gasrc_get_period_val(unsigned int rate,
-	bool op_freq_45m, unsigned int cali_cycles);
 
 static void mt8519_afe_inc_etdm_occupy(struct mtk_base_afe *afe,
 	unsigned int etdm_set, unsigned int stream)
@@ -1654,11 +1597,9 @@ static int mt8519_afe_fe_hw_params(struct snd_pcm_substream *substream,
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
 	const int dai_id = snd_soc_rtd_to_cpu(rtd, 0)->id;
 	struct mtk_base_afe_memif *memif = &afe->memif[dai_id];
 	const struct mtk_base_memif_data *data = memif->data;
-	struct mt8519_control_data *ctrl_data = &afe_priv->ctrl_data;
 	unsigned int channels = params_channels(params);
 	int msb_at_bit33 = 0;
 	int msb2_at_bit33 = 0;
@@ -1684,38 +1625,27 @@ static int mt8519_afe_fe_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	if (dai_id == MT8519_AFE_MEMIF_UL2) {
-		unsigned int val = 0;
+		unsigned int val = UL_REORDER_START_DATA(8) |
+				   UL_REORDER_CHANNEL(channels) |
+				   UL_REORDER_NO_BYPASS;
 
-		if (!ctrl_data->bypass_cm1) {
-			regmap_update_bits(afe->regmap, ASYS_TOP_CON,
+		regmap_update_bits(afe->regmap, ASYS_TOP_CON,
 				   ASYS_TCON_O34_O41_1X_EN_MASK,
 				   ASYS_TCON_O34_O41_1X_EN_UL2);
-
-			val |= UL_REORDER_START_DATA(8 + ctrl_data->cm1_start_ch) |
-			       UL_REORDER_CHANNEL(channels) |
-			       UL_REORDER_NO_BYPASS;
-		}
-
 		regmap_update_bits(afe->regmap, AFE_I2S_UL2_REORDER,
 				   UL_REORDER_CTRL_MASK, val);
 	} else if (dai_id == MT8519_AFE_MEMIF_UL9) {
-		unsigned int val = 0;
+		unsigned int val = UL_REORDER_START_DATA(0) |
+				   UL_REORDER_CHANNEL(channels) |
+				   UL_REORDER_NO_BYPASS;
 
-		if (!ctrl_data->bypass_cm0) {
-			regmap_update_bits(afe->regmap, ASYS_TOP_CON,
+		regmap_update_bits(afe->regmap, ASYS_TOP_CON,
 				   ASYS_TCON_O26_O33_1X_EN_MASK,
 				   ASYS_TCON_O26_O33_1X_EN_UL9);
-
-			if (channels > 8)
-				regmap_update_bits(afe->regmap, ASYS_TOP_CON,
+		if (channels > 8)
+			regmap_update_bits(afe->regmap, ASYS_TOP_CON,
 					   ASYS_TCON_O34_O41_1X_EN_MASK,
 					   ASYS_TCON_O34_O41_1X_EN_UL9);
-
-			val |= UL_REORDER_START_DATA(0) |
-			       UL_REORDER_CHANNEL(channels) |
-			       UL_REORDER_NO_BYPASS;
-		}
-
 		regmap_update_bits(afe->regmap, AFE_I2S_UL9_REORDER,
 				   UL_REORDER_CTRL_MASK, val);
 	}
@@ -1856,26 +1786,22 @@ static int mt8519_afe_fe_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_RESUME:
 		/* enable channel merge */
 		if (dai_id == MT8519_AFE_MEMIF_UL2) {
-			regmap_update_bits(afe->regmap,
-				AFE_I2S_UL2_REORDER,
-				UL_REORDER_EN, UL_REORDER_EN);
+			regmap_update_bits(afe->regmap, AFE_I2S_UL2_REORDER,
+					   UL_REORDER_EN, UL_REORDER_EN);
 		} else if (dai_id == MT8519_AFE_MEMIF_UL9) {
-			regmap_update_bits(afe->regmap,
-				AFE_I2S_UL9_REORDER,
-				UL_REORDER_EN, UL_REORDER_EN);
+			regmap_update_bits(afe->regmap, AFE_I2S_UL9_REORDER,
+					   UL_REORDER_EN, UL_REORDER_EN);
 		}
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 		/* disable channel merge */
 		if (dai_id == MT8519_AFE_MEMIF_UL2) {
-			regmap_update_bits(afe->regmap,
-				AFE_I2S_UL2_REORDER,
-				UL_REORDER_EN, 0x0);
+			regmap_update_bits(afe->regmap, AFE_I2S_UL2_REORDER,
+					   UL_REORDER_EN, 0x0);
 		} else if (dai_id == MT8519_AFE_MEMIF_UL9) {
-			regmap_update_bits(afe->regmap,
-				AFE_I2S_UL9_REORDER,
-				UL_REORDER_EN, 0x0);
+			regmap_update_bits(afe->regmap, AFE_I2S_UL9_REORDER,
+					   UL_REORDER_EN, 0x0);
 		}
 		break;
 	default:
@@ -2031,3412 +1957,6 @@ static int mt8519_afe_etdm_set_sysclk(struct snd_soc_dai *dai,
 	return 0;
 }
 
-static void mt8519_afe_enable_pcm1(struct mtk_base_afe *afe)
-{
-	regmap_update_bits(afe->regmap, PCM_INTF_CON1,
-			   PCM_INTF_CON1_EN, PCM_INTF_CON1_EN);
-}
-
-static void mt8519_afe_disable_pcm1(struct mtk_base_afe *afe)
-{
-	regmap_update_bits(afe->regmap, PCM_INTF_CON1,
-			   PCM_INTF_CON1_EN, 0x0);
-
-	regmap_update_bits(afe->regmap, AFE_PCM_SRC_FS_CON0,
-		PCM_TX_RX_SYNC_ENABLE_MASK, PCM_TX_RX_SYNC_DISABLE);
-}
-
-static int mt8519_afe_configure_pcm1(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	bool slave_mode = afe_priv->pcm_intf_data.slave_mode;
-	bool lrck_inv = afe_priv->pcm_intf_data.lrck_inv;
-	bool bck_inv = afe_priv->pcm_intf_data.bck_inv;
-	unsigned int fmt = afe_priv->pcm_intf_data.format;
-	unsigned int rate = dai->symmetric_rate;
-	unsigned int bit_width = dai->symmetric_sample_bits;
-	unsigned int val = 0;
-	int fs;
-
-	regmap_update_bits(afe->regmap, AFE_PCM_SRC_FS_CON0,
-			PCM_TX_RX_SYNC_ENABLE_MASK, PCM_TX_RX_SYNC_ENABLE);
-
-	if (!slave_mode) {
-		val |= PCM_INTF_CON1_MASTER_MODE |
-		       PCM_INTF_CON1_BYPASS_ASRC;
-
-		if (lrck_inv)
-			val |= PCM_INTF_CON1_SYNC_OUT_INV;
-		if (bck_inv)
-			val |= PCM_INTF_CON1_BCLK_OUT_INV;
-
-		fs = mt8519_afe_fs_timing(rate);
-		regmap_update_bits(afe->regmap, AFE_PCM_SRC_FS_CON0,
-			PCM_TX_RX_SYNC_SAMPLE_RATE_MASK, PCM_TX_RX_SYNC_FS(fs));
-	} else {
-		val |= PCM_INTF_CON1_SLAVE_MODE;
-
-		if (lrck_inv)
-			val |= PCM_INTF_CON1_SYNC_IN_INV;
-		if (bck_inv)
-			val |= PCM_INTF_CON1_BCLK_IN_INV;
-
-		/* slave mode and not bypass asrc */
-		regmap_update_bits(afe->regmap, AFE_PCM_SRC_FS_CON0,
-				PCM_TX_RX_SYNC_SAMPLE_RATE_MASK, EXT_PCM_1X_EN);
-		// TODO: add asrc setting
-	}
-
-	val |= PCM_INTF_CON1_FORMAT(fmt);
-
-	if (fmt == MT8519_PCM_FORMAT_PCMA ||
-	    fmt == MT8519_PCM_FORMAT_PCMB)
-		val |= PCM_INTF_CON1_SYNC_LEN(1);
-	else
-		val |= PCM_INTF_CON1_SYNC_LEN(bit_width);
-
-	switch (rate) {
-	case 48000:
-		val |= PCM_INTF_CON1_FS_48K;
-		break;
-	case 32000:
-		val |= PCM_INTF_CON1_FS_32K;
-		break;
-	case 16000:
-		val |= PCM_INTF_CON1_FS_16K;
-		break;
-	case 8000:
-		val |= PCM_INTF_CON1_FS_8K;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	if (bit_width > 16)
-		val |= PCM_INTF_CON1_24BIT | PCM_INTF_CON1_64BCK;
-	else
-		val |= PCM_INTF_CON1_16BIT | PCM_INTF_CON1_32BCK;
-
-	regmap_update_bits(afe->regmap, PCM_INTF_CON1,
-			   PCM_INTF_CON1_CONFIG_MASK, val);
-
-	return 0;
-}
-
-static int mt8519_afe_pcm1_startup(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s active %u\n", __func__, snd_soc_dai_active(dai));
-
-	if (snd_soc_dai_active(dai))
-		return 0;
-
-	mt8519_afe_enable_main_clk(afe);
-
-	mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_PCMIF);
-
-	return 0;
-}
-
-static void mt8519_afe_pcm1_shutdown(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s active %u\n", __func__, snd_soc_dai_active(dai));
-
-	if (snd_soc_dai_active(dai))
-		return;
-
-	mt8519_afe_disable_pcm1(afe);
-
-	mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_PCMIF);
-}
-
-static int mt8519_afe_pcm1_prepare(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	int ret;
-
-	dev_dbg(dai->dev, "%s\n", __func__);
-
-	if (snd_soc_dai_active(dai) > 1) {
-		dev_info(afe->dev, "%s '%s' active(%u-%u) already\n",
-			 __func__, snd_pcm_stream_str(substream),
-			 snd_soc_dai_stream_active(dai, SNDRV_PCM_STREAM_PLAYBACK),
-			 snd_soc_dai_stream_active(dai, SNDRV_PCM_STREAM_CAPTURE));
-		return 0;
-	}
-
-	ret = mt8519_afe_configure_pcm1(substream, dai);
-	if (ret)
-		return ret;
-
-	mt8519_afe_enable_pcm1(afe);
-
-	return 0;
-}
-
-static int mt8519_afe_pcm1_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-
-	dev_dbg(dai->dev, "%s fmt 0x%x\n", __func__, fmt);
-
-	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
-	case SND_SOC_DAIFMT_I2S:
-		afe_priv->pcm_intf_data.format = MT8519_PCM_FORMAT_I2S;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
-	case SND_SOC_DAIFMT_NB_NF:
-		afe_priv->pcm_intf_data.bck_inv = false;
-		afe_priv->pcm_intf_data.lrck_inv = false;
-		break;
-	case SND_SOC_DAIFMT_NB_IF:
-		afe_priv->pcm_intf_data.bck_inv = false;
-		afe_priv->pcm_intf_data.lrck_inv = true;
-		break;
-	case SND_SOC_DAIFMT_IB_NF:
-		afe_priv->pcm_intf_data.bck_inv = true;
-		afe_priv->pcm_intf_data.lrck_inv = false;
-		break;
-	case SND_SOC_DAIFMT_IB_IF:
-		afe_priv->pcm_intf_data.bck_inv = true;
-		afe_priv->pcm_intf_data.lrck_inv = true;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
-	/* CPU DAIs get the direct spec: BP_FP means the AFE drives clocks */
-	case SND_SOC_DAIFMT_BC_FC:
-		afe_priv->pcm_intf_data.slave_mode = true;
-		break;
-	case SND_SOC_DAIFMT_BP_FP:
-		afe_priv->pcm_intf_data.slave_mode = false;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
-static void mt8519_afe_enable_dmic(struct mtk_base_afe *afe,
-					struct snd_soc_dai *dai)
-{
-	unsigned int channels = dai->symmetric_channels;
-	unsigned int val = 0;
-	unsigned int msk = 0;
-
-	msk |= DMIC_UL_CON0_MODE_3P25M_CH1_CTL;
-	msk |= DMIC_UL_CON0_MODE_3P25M_CH2_CTL;
-	msk |= DMIC_UL_CON0_SRC_ON_TMP_CTL;
-	val = msk;
-
-	if (channels > 6)
-		regmap_update_bits(afe->regmap, AFE_DMIC3_UL_SRC_CON0,
-			msk, val);
-
-	if (channels > 4)
-		regmap_update_bits(afe->regmap, AFE_DMIC2_UL_SRC_CON0,
-			msk, val);
-
-	if (channels > 2)
-		regmap_update_bits(afe->regmap, AFE_DMIC1_UL_SRC_CON0,
-			msk, val);
-
-	if (channels > 0) {
-		regmap_update_bits(afe->regmap, AFE_DMIC0_UL_SRC_CON0,
-			msk, val);
-	}
-
-	/* dmic ck div on */
-	regmap_update_bits(afe->regmap, PWR2_TOP_CON1,
-					PWR2_TOP_CON1_DMIC_PDM_INTF_ON,
-					PWR2_TOP_CON1_DMIC_PDM_INTF_ON);
-	usleep_range(20000, 20000);
-}
-
-static void mt8519_afe_disable_dmic(struct mtk_base_afe *afe)
-{
-	unsigned int msk = 0;
-
-	msk |= DMIC_UL_CON0_MODE_3P25M_CH1_CTL;
-	msk |= DMIC_UL_CON0_MODE_3P25M_CH2_CTL;
-	msk |= DMIC_UL_CON0_SRC_ON_TMP_CTL;
-
-	regmap_update_bits(afe->regmap, AFE_DMIC3_UL_SRC_CON0,
-		msk, 0x0);
-	regmap_update_bits(afe->regmap, AFE_DMIC2_UL_SRC_CON0,
-		msk, 0x0);
-	regmap_update_bits(afe->regmap, AFE_DMIC1_UL_SRC_CON0,
-		msk, 0x0);
-	regmap_update_bits(afe->regmap, AFE_DMIC0_UL_SRC_CON0,
-		msk, 0x0);
-
-	regmap_update_bits(afe->regmap, PWR2_TOP_CON1,
-		PWR2_TOP_CON1_DMIC_PDM_INTF_ON, 0x0);
-}
-
-static const struct reg_sequence mt8519_afe_dmic_iir_coeff_reg_defaults[] = {
-	{ AFE_DMIC0_IIR_COEF_02_01, 0x00000000 },
-	{ AFE_DMIC0_IIR_COEF_04_03, 0x00003FB8 },
-	{ AFE_DMIC0_IIR_COEF_06_05, 0x3FB80000 },
-	{ AFE_DMIC0_IIR_COEF_08_07, 0x3FB80000 },
-	{ AFE_DMIC0_IIR_COEF_10_09, 0x0000C048 },
-	{ AFE_DMIC1_IIR_COEF_02_01, 0x00000000 },
-	{ AFE_DMIC1_IIR_COEF_04_03, 0x00003FB8 },
-	{ AFE_DMIC1_IIR_COEF_06_05, 0x3FB80000 },
-	{ AFE_DMIC1_IIR_COEF_08_07, 0x3FB80000 },
-	{ AFE_DMIC1_IIR_COEF_10_09, 0x0000C048 },
-	{ AFE_DMIC2_IIR_COEF_02_01, 0x00000000 },
-	{ AFE_DMIC2_IIR_COEF_04_03, 0x00003FB8 },
-	{ AFE_DMIC2_IIR_COEF_06_05, 0x3FB80000 },
-	{ AFE_DMIC2_IIR_COEF_08_07, 0x3FB80000 },
-	{ AFE_DMIC2_IIR_COEF_10_09, 0x0000C048 },
-	{ AFE_DMIC3_IIR_COEF_02_01, 0x00000000 },
-	{ AFE_DMIC3_IIR_COEF_04_03, 0x00003FB8 },
-	{ AFE_DMIC3_IIR_COEF_06_05, 0x3FB80000 },
-	{ AFE_DMIC3_IIR_COEF_08_07, 0x3FB80000 },
-	{ AFE_DMIC3_IIR_COEF_10_09, 0x0000C048 },
-};
-
-static int mt8519_afe_load_dmic_iir_coeff_table(struct mtk_base_afe *afe)
-{
-	return regmap_multi_reg_write(afe->regmap,
-			mt8519_afe_dmic_iir_coeff_reg_defaults,
-			ARRAY_SIZE(mt8519_afe_dmic_iir_coeff_reg_defaults));
-}
-
-static int mt8519_afe_configure_dmic_array(struct mtk_base_afe *afe)
-{
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct mt8519_dmic_data *dmic_data = &afe_priv->dmic_data;
-	unsigned int *dmic_src_sel = dmic_data->dmic_src_sel;
-	unsigned int mask =
-			PWR2_TOP_CON_DMIC8_SRC_SEL_MASK |
-			PWR2_TOP_CON_DMIC7_SRC_SEL_MASK |
-			PWR2_TOP_CON_DMIC6_SRC_SEL_MASK |
-			PWR2_TOP_CON_DMIC5_SRC_SEL_MASK |
-			PWR2_TOP_CON_DMIC4_SRC_SEL_MASK |
-			PWR2_TOP_CON_DMIC3_SRC_SEL_MASK |
-			PWR2_TOP_CON_DMIC2_SRC_SEL_MASK |
-			PWR2_TOP_CON_DMIC1_SRC_SEL_MASK;
-	unsigned int val =
-			PWR2_TOP_CON_DMIC8_SRC_SEL_VAL(dmic_src_sel[7]) |
-			PWR2_TOP_CON_DMIC7_SRC_SEL_VAL(dmic_src_sel[6]) |
-			PWR2_TOP_CON_DMIC6_SRC_SEL_VAL(dmic_src_sel[5]) |
-			PWR2_TOP_CON_DMIC5_SRC_SEL_VAL(dmic_src_sel[4]) |
-			PWR2_TOP_CON_DMIC4_SRC_SEL_VAL(dmic_src_sel[3]) |
-			PWR2_TOP_CON_DMIC3_SRC_SEL_VAL(dmic_src_sel[2]) |
-			PWR2_TOP_CON_DMIC2_SRC_SEL_VAL(dmic_src_sel[1]) |
-			PWR2_TOP_CON_DMIC1_SRC_SEL_VAL(dmic_src_sel[0]);
-
-	regmap_update_bits(afe->regmap, PWR2_TOP_CON0, mask, val);
-
-	return 0;
-}
-
-static int mt8519_afe_configure_dmic(struct mtk_base_afe *afe,
-	struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct mt8519_dmic_data *dmic_data = &afe_priv->dmic_data;
-	unsigned int rate = dai->symmetric_rate;
-	unsigned int channels = dai->symmetric_channels;
-	bool two_wire_mode = dmic_data->two_wire_mode;
-	unsigned int clk_phase_sel_ch1 = dmic_data->clk_phase_sel_ch1;
-	unsigned int clk_phase_sel_ch2 = dmic_data->clk_phase_sel_ch2;
-	bool iir_on = dmic_data->iir_on;
-	unsigned int dmic_ul_mode = dmic_data->ul_mode;
-	unsigned int val = 0;
-
-	val |= DMIC_UL_CON0_SDM_3_LEVEL_CTL;
-
-	if (two_wire_mode) {
-		val |= DMIC_UL_CON0_TWO_WIRE_MODE_CTL;
-		val |= DMIC_UL_CON0_PHASE_SEL_CH1(clk_phase_sel_ch1);
-		val |= DMIC_UL_CON0_PHASE_SEL_CH2(clk_phase_sel_ch2);
-	} else {
-		val |= DMIC_UL_CON0_PHASE_SEL_CH1(clk_phase_sel_ch1);
-		val |= DMIC_UL_CON0_PHASE_SEL_CH2((clk_phase_sel_ch1 + 4)
-						  & 0x7);
-	}
-
-	mt8519_afe_configure_dmic_array(afe);
-
-	switch (rate) {
-	case 48000: /* 3.072M */
-		val |= DMIC_UL_CON0_VOCIE_MODE_48K;
-		break;
-	case 32000: /* 2.048M */
-		val |= DMIC_UL_CON0_VOCIE_MODE_32K;
-		break;
-	case 16000: /* 2.048M */
-		val |= DMIC_UL_CON0_VOCIE_MODE_16K;
-		break;
-	case 8000: /* 2.048M */
-		val |= DMIC_UL_CON0_VOCIE_MODE_8K;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	val |= DMIC_UL_CON0_3P25M_1P625M_SEL(dmic_ul_mode & 0x1);
-	val |= DMIC_UL_CON0_LOW_POWER_MODE_SEL(dmic_ul_mode);
-
-	if (iir_on) {
-		mt8519_afe_load_dmic_iir_coeff_table(afe);
-		val |= DMIC_UL_CON0_IIR_MODE_SEL(0); /* SW mode */
-		val |= DMIC_UL_CON0_IIR_ON_TMP_CTL;
-	}
-
-	if (channels > 6)
-		regmap_update_bits(afe->regmap, AFE_DMIC3_UL_SRC_CON0,
-			DMIC_UL_CON0_CONFIG_MASK, val);
-
-	if (channels > 4)
-		regmap_update_bits(afe->regmap, AFE_DMIC2_UL_SRC_CON0,
-			DMIC_UL_CON0_CONFIG_MASK, val);
-
-	if (channels > 2)
-		regmap_update_bits(afe->regmap, AFE_DMIC1_UL_SRC_CON0,
-			DMIC_UL_CON0_CONFIG_MASK, val);
-
-	if (channels > 0) {
-		regmap_update_bits(afe->regmap, AFE_DMIC0_UL_SRC_CON0,
-			DMIC_UL_CON0_CONFIG_MASK, val);
-	}
-
-	return 0;
-}
-
-static int mt8519_afe_dmic_startup(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s\n", __func__);
-
-	mt8519_afe_enable_main_clk(afe);
-
-	mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_DMIC0);
-	mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_DMIC1);
-	mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_DMIC2);
-	mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_DMIC3);
-
-	return 0;
-}
-
-static void mt8519_afe_dmic_shutdown(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s\n", __func__);
-
-	mt8519_afe_disable_dmic(afe);
-
-	mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DMIC3);
-	mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DMIC2);
-	mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DMIC1);
-	mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DMIC0);
-
-	mt8519_afe_disable_main_clk(afe);
-}
-
-static int mt8519_afe_dmic_prepare(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s\n", __func__);
-
-	mt8519_afe_configure_dmic(afe, substream, dai);
-	mt8519_afe_enable_dmic(afe, dai);
-
-	return 0;
-}
-
-static int mt8519_afe_int_adda_startup(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	unsigned int stream = substream->stream;
-
-	dev_dbg(dai->dev, "%s\n", __func__);
-
-	mt8519_afe_enable_main_clk(afe);
-	mt8519_afe_enable_clk(afe, afe_priv->clocks[MT8519_CLK_TOP_AUD_26M]);
-
-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_DAC);
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_DAC_PREDIS);
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_DL_ASRC);
-	} else if (stream == SNDRV_PCM_STREAM_CAPTURE) {
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_ADC);
-	}
-
-	return 0;
-}
-
-static void mt8519_afe_int_adda_shutdown(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct mt8519_be_dai_data *be =
-		&afe_priv->be_data[dai->id - MT8519_AFE_BACKEND_BASE];
-	unsigned int stream = substream->stream;
-
-	dev_dbg(dai->dev, "%s, rate:%u\n", __func__, be->prepared_rate[stream]);
-
-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DL_ASRC);
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DAC_PREDIS);
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DAC);
-	} else if (stream == SNDRV_PCM_STREAM_CAPTURE) {
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_ADC);
-	}
-
-	if (be->apll_enabled[stream]) {
-		mt8519_afe_disable_apll_associated_cfg(afe,
-			be->apll_enabled[stream] - 1);
-		be->apll_enabled[stream] = 0;
-	}
-	be->prepared[stream] = false;
-	be->prepared_rate[stream] = 0;
-
-	mt8519_afe_disable_clk(afe, afe_priv->clocks[MT8519_CLK_TOP_AUD_26M]);
-	mt8519_afe_disable_main_clk(afe);
-}
-
-static int mt8519_afe_int_adda_prepare(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct mt8519_be_dai_data *be =
-		&afe_priv->be_data[dai->id - MT8519_AFE_BACKEND_BASE];
-	unsigned int stream = substream->stream;
-	unsigned int rate = dai->symmetric_rate;
-	int target_apll = 0;
-
-	dev_info(dai->dev, "%s stream %d, rate = %d\n", __func__, stream, rate);
-
-	if (!mt8519_afe_is_int_1x_en_low_power(afe))
-		target_apll = ((rate % 8000) ? MT8519_AFE_APLL1 :
-			       MT8519_AFE_APLL2) + 1;
-
-	if (be->apll_enabled[stream] != target_apll) {
-		if (be->apll_enabled[stream])
-			mt8519_afe_disable_apll_associated_cfg(afe,
-				be->apll_enabled[stream] - 1);
-		if (target_apll)
-			mt8519_afe_enable_apll_associated_cfg(afe,
-				target_apll - 1);
-		be->apll_enabled[stream] = target_apll;
-	}
-
-	be->prepared[stream] = true;
-	be->prepared_rate[stream] = rate;
-
-	if (stream == SNDRV_PCM_STREAM_CAPTURE)
-		return 0;
-
-	regmap_update_bits(afe->regmap, ASMO_TIMING_CON0,
-		ASMO_TIMING_CON0_ASMO0_MODE_MASK,
-		ASMO_TIMING_CON0_ASMO0_MODE_VAL(mt8519_afe_fs_timing(rate)));
-
-	return 0;
-}
-
-static const struct mt8519_gasrc_ctrl_reg gasrc_ctrl_reg[MT8519_GASRC_NUM] = {
-	[MT8519_GASRC0] = {
-		.con0 = AFE_GASRC0_NEW_CON0,
-		.con1 = AFE_GASRC0_NEW_CON1,
-		.con2 = AFE_GASRC0_NEW_CON2,
-		.con3 = AFE_GASRC0_NEW_CON3,
-		.con4 = AFE_GASRC0_NEW_CON4,
-		.con6 = AFE_GASRC0_NEW_CON6,
-		.con7 = AFE_GASRC0_NEW_CON7,
-		.con10 = AFE_GASRC0_NEW_CON10,
-		.con11 = AFE_GASRC0_NEW_CON11,
-		.con13 = AFE_GASRC0_NEW_CON13,
-		.con14 = AFE_GASRC0_NEW_CON14,
-	},
-	[MT8519_GASRC1] = {
-		.con0 = AFE_GASRC1_NEW_CON0,
-		.con1 = AFE_GASRC1_NEW_CON1,
-		.con2 = AFE_GASRC1_NEW_CON2,
-		.con3 = AFE_GASRC1_NEW_CON3,
-		.con4 = AFE_GASRC1_NEW_CON4,
-		.con6 = AFE_GASRC1_NEW_CON6,
-		.con7 = AFE_GASRC1_NEW_CON7,
-		.con10 = AFE_GASRC1_NEW_CON10,
-		.con11 = AFE_GASRC1_NEW_CON11,
-		.con13 = AFE_GASRC1_NEW_CON13,
-		.con14 = AFE_GASRC1_NEW_CON14,
-	},
-	[MT8519_GASRC2] = {
-		.con0 = AFE_GASRC2_NEW_CON0,
-		.con1 = AFE_GASRC2_NEW_CON1,
-		.con2 = AFE_GASRC2_NEW_CON2,
-		.con3 = AFE_GASRC2_NEW_CON3,
-		.con4 = AFE_GASRC2_NEW_CON4,
-		.con6 = AFE_GASRC2_NEW_CON6,
-		.con7 = AFE_GASRC2_NEW_CON7,
-		.con10 = AFE_GASRC2_NEW_CON10,
-		.con11 = AFE_GASRC2_NEW_CON11,
-		.con13 = AFE_GASRC2_NEW_CON13,
-		.con14 = AFE_GASRC2_NEW_CON14,
-	},
-	[MT8519_GASRC3] = {
-		.con0 = AFE_GASRC3_NEW_CON0,
-		.con1 = AFE_GASRC3_NEW_CON1,
-		.con2 = AFE_GASRC3_NEW_CON2,
-		.con3 = AFE_GASRC3_NEW_CON3,
-		.con4 = AFE_GASRC3_NEW_CON4,
-		.con6 = AFE_GASRC3_NEW_CON6,
-		.con7 = AFE_GASRC3_NEW_CON7,
-		.con10 = AFE_GASRC3_NEW_CON10,
-		.con11 = AFE_GASRC3_NEW_CON11,
-		.con13 = AFE_GASRC3_NEW_CON13,
-		.con14 = AFE_GASRC3_NEW_CON14,
-	},
-};
-
-static const struct mt8519_afe_gasrc_mux_map gasrc_mux_maps[] = {
-	{ MT8519_GASRC0, 0, MUX_GASRC_8CH, },
-	{ MT8519_GASRC0, 1, MUX_GASRC_6CH, },
-	{ MT8519_GASRC0, 2, MUX_GASRC_4CH, },
-	{ MT8519_GASRC0, 3, MUX_GASRC_2CH, },
-	{ MT8519_GASRC1, 0, MUX_GASRC_8CH, },
-	{ MT8519_GASRC1, 1, MUX_GASRC_6CH, },
-	{ MT8519_GASRC1, 2, MUX_GASRC_4CH, },
-	{ MT8519_GASRC1, 3, MUX_GASRC_2CH, },
-	{ MT8519_GASRC2, 0, MUX_GASRC_8CH, },
-	{ MT8519_GASRC2, 1, MUX_GASRC_6CH, },
-	{ MT8519_GASRC2, 2, MUX_GASRC_2CH, },
-	{ MT8519_GASRC3, 0, MUX_GASRC_8CH, },
-	{ MT8519_GASRC3, 1, MUX_GASRC_2CH, },
-};
-
-static int mt8519_afe_query_gasrc_mux(int gasrc_id, int idx)
-{
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(gasrc_mux_maps); i++)
-		if ((gasrc_mux_maps[i].gasrc_id == gasrc_id) &&
-			(gasrc_mux_maps[i].idx == idx))
-			return gasrc_mux_maps[i].mux;
-
-	return -EINVAL;
-}
-
-static int mt8519_afe_get_gasrc_mux_config(struct mtk_base_afe *afe,
-	int gasrc_id, unsigned int stream)
-{
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	int input_mux;
-	int output_mux;
-
-	if (gasrc_id < 0)
-		return -EINVAL;
-
-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		input_mux = mt8519_afe_query_gasrc_mux(gasrc_id,
-			afe_priv->gasrc_data[gasrc_id].input_mux);
-		if (input_mux < 0)
-			return -EINVAL;
-		else
-			return input_mux;
-	} else if (stream == SNDRV_PCM_STREAM_CAPTURE) {
-		output_mux = mt8519_afe_query_gasrc_mux(gasrc_id,
-			afe_priv->gasrc_data[gasrc_id].output_mux);
-		if (output_mux < 0)
-			return -EINVAL;
-		else
-			return output_mux;
-	}
-
-	return -EINVAL;
-}
-
-static int mt8519_dai_num_to_gasrc(int num)
-{
-	int val = num - MT8519_AFE_IO_GASRC0;
-
-	if (val < 0 || val >= MT8519_GASRC_NUM)
-		return -EINVAL;
-
-	return val;
-}
-
-static void mt8519_afe_reset_gasrc(struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai)
-{
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	unsigned int val = 0;
-
-	switch (gasrc_id) {
-	case MT8519_GASRC0:
-		val = GASRC_CFG0_GASRC0_SOFT_RST;
-		break;
-	case MT8519_GASRC1:
-		val = GASRC_CFG0_GASRC1_SOFT_RST;
-		break;
-	case MT8519_GASRC2:
-		val = GASRC_CFG0_GASRC2_SOFT_RST;
-		break;
-	case MT8519_GASRC3:
-		val = GASRC_CFG0_GASRC3_SOFT_RST;
-		break;
-	default:
-		return;
-	}
-
-	regmap_update_bits(afe->regmap, GASRC_CFG0, val, val);
-	regmap_update_bits(afe->regmap, GASRC_CFG0, val, 0);
-
-}
-
-static void mt8519_afe_clear_gasrc(struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai)
-{
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	unsigned int ctrl_reg = 0;
-
-	if (gasrc_id < 0)
-		return;
-
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con0;
-
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_CHSET_STR_CLR, GASRC_NEW_CON0_CHSET_STR_CLR);
-}
-
-static struct snd_soc_dai *mt8519_get_be_cpu_dai(
-	struct snd_pcm_substream *be_substream,
-	char *dai_name)
-{
-	struct snd_soc_dpcm *dpcm_be;
-	struct snd_soc_dpcm *dpcm_fe;
-	struct snd_soc_pcm_runtime *be = snd_soc_substream_to_rtd(be_substream);
-	int stream = be_substream->stream;
-
-	for_each_dpcm_fe(be, stream, dpcm_fe) {
-		for_each_dpcm_be(dpcm_fe->fe, stream, dpcm_be) {
-			struct snd_soc_dai *cpu_dai =
-				snd_soc_rtd_to_cpu(dpcm_be->be, 0);
-
-			if (!strcmp(cpu_dai->name, dai_name))
-				return cpu_dai;
-		}
-	}
-
-	return NULL;
-}
-
-static bool mt8519_be_cpu_dai_matched(struct snd_soc_dapm_widget *w,
-	int dai_id, int stream)
-{
-	struct snd_soc_dapm_path *path;
-	struct snd_soc_dai *dai;
-	bool ret = false;
-	bool playback = (stream == SNDRV_PCM_STREAM_PLAYBACK) ? true : false;
-
-	if (!w)
-		return false;
-
-	if (w->is_ep)
-		return false;
-
-	if (playback) {
-		snd_soc_dapm_widget_for_each_source_path(w, path) {
-			if (path && path->source) {
-				if (!path->connect)
-					continue;
-
-				dai = path->source->priv;
-				if (dai && dai_id == dai->id)
-					return true;
-
-				ret = mt8519_be_cpu_dai_matched(path->source,
-						dai_id, stream);
-				if (ret)
-					return ret;
-			}
-		}
-	} else {
-		snd_soc_dapm_widget_for_each_sink_path(w, path) {
-			if (path && path->sink) {
-				if (!path->connect)
-					continue;
-
-				dai = path->sink->priv;
-				if (dai && dai_id == dai->id)
-					return true;
-
-				ret = mt8519_be_cpu_dai_matched(path->sink,
-						dai_id, stream);
-				if (ret)
-					return ret;
-			}
-		}
-	}
-
-	return false;
-}
-
-static bool mt8519_be_cpu_dai_connected(
-	struct snd_pcm_substream *be_substream,
-	char *dai_name, int stream, int dai_id)
-{
-	struct snd_soc_dai *dai =
-		mt8519_get_be_cpu_dai(be_substream, dai_name);
-
-	if (!dai)
-		return false;
-
-	return mt8519_be_cpu_dai_matched(snd_soc_dai_get_widget(dai, stream),
-					 dai_id, stream);
-}
-
-static bool mt8519_get_be_cpu_dai_rate(struct snd_pcm_substream *be_substream,
-	char *dai_name, int stream, int dai_id, unsigned int *rate)
-{
-	struct snd_soc_dai *dai = mt8519_get_be_cpu_dai(be_substream, dai_name);
-	bool ret = false;
-
-	if (!rate)
-		return ret;
-
-	ret = mt8519_be_cpu_dai_connected(be_substream,
-			dai_name, stream, dai_id);
-	if (!ret)
-		return false;
-
-	*rate = dai->symmetric_rate;
-
-	return ret;
-}
-
-static int mt8519_afe_gasrc_get_input_rate(
-	struct snd_pcm_substream *substream, int dai_id, unsigned int rate)
-{
-	unsigned int input_rate;
-
-	if (mt8519_get_be_cpu_dai_rate(substream, "INT ADDA",
-			SNDRV_PCM_STREAM_CAPTURE, dai_id, &input_rate))
-		return input_rate;
-	else if (mt8519_get_be_cpu_dai_rate(substream, "ETDM1_IN",
-			SNDRV_PCM_STREAM_CAPTURE, dai_id, &input_rate))
-		return input_rate;
-	else if (mt8519_get_be_cpu_dai_rate(substream, "ETDM2_IN",
-			SNDRV_PCM_STREAM_CAPTURE, dai_id, &input_rate))
-		return input_rate;
-	else if (mt8519_get_be_cpu_dai_rate(substream, "DMIC",
-			SNDRV_PCM_STREAM_CAPTURE, dai_id, &input_rate))
-		return input_rate;
-
-	return rate;
-}
-
-static int mt8519_afe_gasrc_get_output_rate(
-	struct snd_pcm_substream *substream, int dai_id, unsigned int rate)
-{
-	unsigned int output_rate;
-
-	if (mt8519_get_be_cpu_dai_rate(substream, "ETDM2_OUT",
-			SNDRV_PCM_STREAM_PLAYBACK, dai_id, &output_rate))
-		return output_rate;
-
-	if (mt8519_get_be_cpu_dai_rate(substream, "INT ADDA",
-			SNDRV_PCM_STREAM_PLAYBACK, dai_id, &output_rate))
-		return output_rate;
-
-	return rate;
-}
-
-static int mt8519_afe_gasrc_get_input_fs(struct snd_pcm_substream *substream,
-	int dai_id, unsigned int rate)
-{
-	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
-	struct snd_soc_component *component =
-		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	int fs;
-	struct mt8519_etdm_data *etdm_data;
-	int be_rate;
-
-	fs = mt8519_afe_fs_timing(rate);
-
-	if (mt8519_be_cpu_dai_connected(substream, "INT ADDA",
-			SNDRV_PCM_STREAM_CAPTURE, dai_id))
-		fs = MT8519_FS_AMIC_1X_EN_ASYNC;
-
-	if (mt8519_be_cpu_dai_connected(substream, "ETDM1_IN",
-			SNDRV_PCM_STREAM_CAPTURE, dai_id)) {
-		etdm_data = &afe_priv->etdm_data[MT8519_ETDM1];
-		if (etdm_data->slave_mode[substream->stream]) {
-			fs = MT8519_FS_ETDMIN1_1X_EN;
-		} else {
-			be_rate = mt8519_afe_gasrc_get_input_rate(substream,
-				dai_id, rate);
-			fs = mt8519_afe_fs_timing(be_rate);
-		}
-	}
-
-	if (mt8519_be_cpu_dai_connected(substream, "ETDM2_IN",
-			SNDRV_PCM_STREAM_CAPTURE, dai_id)) {
-		etdm_data = &afe_priv->etdm_data[MT8519_ETDM2];
-		if (etdm_data->slave_mode[substream->stream]) {
-			fs = MT8519_FS_ETDMIN2_1X_EN;
-		} else {
-			be_rate = mt8519_afe_gasrc_get_input_rate(substream,
-				dai_id, rate);
-			fs = mt8519_afe_fs_timing(be_rate);
-		}
-	}
-
-	if (mt8519_be_cpu_dai_connected(substream, "DMIC",
-			SNDRV_PCM_STREAM_CAPTURE, dai_id)) {
-		be_rate = mt8519_afe_gasrc_get_input_rate(substream,
-			dai_id, rate);
-		fs = mt8519_afe_fs_timing(be_rate);
-	}
-
-	return fs;
-}
-
-static int mt8519_afe_gasrc_get_output_fs(struct snd_pcm_substream *substream,
-	int dai_id, unsigned int rate)
-{
-	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
-	struct snd_soc_component *component =
-		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	int fs;
-	struct mt8519_etdm_data *etdm_data;
-	int be_rate;
-
-	fs = mt8519_afe_fs_timing(rate);
-
-	if (mt8519_be_cpu_dai_connected(substream, "ETDM2_OUT",
-		SNDRV_PCM_STREAM_PLAYBACK, dai_id)) {
-		etdm_data = &afe_priv->etdm_data[MT8519_ETDM2];
-		if (etdm_data->slave_mode[substream->stream]) {
-			fs = MT8519_FS_ETDMOUT2_1X_EN;
-		} else {
-			be_rate = mt8519_afe_gasrc_get_output_rate(substream,
-				dai_id, rate);
-			fs = mt8519_afe_fs_timing(be_rate);
-		}
-	}
-
-	if (mt8519_be_cpu_dai_connected(substream, "INT ADDA",
-		SNDRV_PCM_STREAM_PLAYBACK, dai_id)) {
-		be_rate = mt8519_afe_gasrc_get_output_rate(substream,
-			dai_id, rate);
-		fs = mt8519_afe_fs_timing(be_rate);
-	}
-
-	return fs;
-}
-
-static void mt8519_afe_gasrc_set_input_fs(struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai, int fs_timing)
-{
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	unsigned int val = 0;
-	unsigned int mask = 0;
-
-	switch (gasrc_id) {
-	case MT8519_GASRC0:
-		mask = GASRC_TIMING_CON0_GASRC0_IN_MODE_MASK;
-		val = GASRC_TIMING_CON0_GASRC0_IN_MODE(fs_timing);
-		break;
-	case MT8519_GASRC1:
-		mask = GASRC_TIMING_CON0_GASRC1_IN_MODE_MASK;
-		val = GASRC_TIMING_CON0_GASRC1_IN_MODE(fs_timing);
-		break;
-	case MT8519_GASRC2:
-		mask = GASRC_TIMING_CON0_GASRC2_IN_MODE_MASK;
-		val = GASRC_TIMING_CON0_GASRC2_IN_MODE(fs_timing);
-		break;
-	case MT8519_GASRC3:
-		mask = GASRC_TIMING_CON0_GASRC3_IN_MODE_MASK;
-		val = GASRC_TIMING_CON0_GASRC3_IN_MODE(fs_timing);
-		break;
-	default:
-		return;
-	}
-
-	regmap_update_bits(afe->regmap, GASRC_TIMING_CON0, mask, val);
-}
-
-static void mt8519_afe_gasrc_set_output_fs(struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai, int fs_timing)
-{
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	unsigned int val = 0;
-	unsigned int mask = 0;
-
-	switch (gasrc_id) {
-	case MT8519_GASRC0:
-		mask = GASRC_TIMING_CON1_GASRC0_OUT_MODE_MASK;
-		val = GASRC_TIMING_CON1_GASRC0_OUT_MODE(fs_timing);
-		break;
-	case MT8519_GASRC1:
-		mask = GASRC_TIMING_CON1_GASRC1_OUT_MODE_MASK;
-		val = GASRC_TIMING_CON1_GASRC1_OUT_MODE(fs_timing);
-		break;
-	case MT8519_GASRC2:
-		mask = GASRC_TIMING_CON1_GASRC2_OUT_MODE_MASK;
-		val = GASRC_TIMING_CON1_GASRC2_OUT_MODE(fs_timing);
-		break;
-	case MT8519_GASRC3:
-		mask = GASRC_TIMING_CON1_GASRC3_OUT_MODE_MASK;
-		val = GASRC_TIMING_CON1_GASRC3_OUT_MODE(fs_timing);
-		break;
-	default:
-		return;
-	}
-
-	regmap_update_bits(afe->regmap, GASRC_TIMING_CON1, mask, val);
-}
-
-struct mt8519_afe_gasrc_freq {
-	unsigned int rate;
-	unsigned int freq_val;
-};
-
-static const
-	struct mt8519_afe_gasrc_freq
-		mt8519_afe_gasrc_freq_palette_49m_45m_64_cycles[] = {
-	{ .rate = 8000, .freq_val = 0x050000 },
-	{ .rate = 12000, .freq_val = 0x078000 },
-	{ .rate = 16000, .freq_val = 0x0A0000 },
-	{ .rate = 24000, .freq_val = 0x0F0000 },
-	{ .rate = 32000, .freq_val = 0x140000 },
-	{ .rate = 48000, .freq_val = 0x1E0000 },
-	{ .rate = 96000, .freq_val = 0x3C0000 },
-	{ .rate = 192000, .freq_val = 0x780000 },
-	{ .rate = 384000, .freq_val = 0xF00000 },
-	{ .rate = 7350, .freq_val = 0x049800 },
-	{ .rate = 11025, .freq_val = 0x06E400 },
-	{ .rate = 14700, .freq_val = 0x093000 },
-	{ .rate = 22050, .freq_val = 0x0DC800 },
-	{ .rate = 29400, .freq_val = 0x126000 },
-	{ .rate = 44100, .freq_val = 0x1B9000 },
-	{ .rate = 88200, .freq_val = 0x372000 },
-	{ .rate = 176400, .freq_val = 0x6E4000 },
-	{ .rate = 352800, .freq_val = 0xDC8000 },
-};
-
-static const
-	struct mt8519_afe_gasrc_freq
-		mt8519_afe_gasrc_period_palette_49m_64_cycles[] = {
-	{ .rate = 8000, .freq_val = 0x060000 },
-	{ .rate = 12000, .freq_val = 0x040000 },
-	{ .rate = 16000, .freq_val = 0x030000 },
-	{ .rate = 24000, .freq_val = 0x020000 },
-	{ .rate = 32000, .freq_val = 0x018000 },
-	{ .rate = 48000, .freq_val = 0x010000 },
-	{ .rate = 96000, .freq_val = 0x008000 },
-	{ .rate = 192000, .freq_val = 0x004000 },
-	{ .rate = 384000, .freq_val = 0x002000 },
-	{ .rate = 7350, .freq_val = 0x0687D8 },
-	{ .rate = 11025, .freq_val = 0x045A90 },
-	{ .rate = 14700, .freq_val = 0x0343EC },
-	{ .rate = 22050, .freq_val = 0x022D48 },
-	{ .rate = 29400, .freq_val = 0x01A1F6 },
-	{ .rate = 44100, .freq_val = 0x0116A4 },
-	{ .rate = 88200, .freq_val = 0x008B52 },
-	{ .rate = 176400, .freq_val = 0x0045A9 },
-	{ .rate = 352800, .freq_val = 0x0022D4 },
-};
-
-static const
-	struct mt8519_afe_gasrc_freq
-		mt8519_afe_gasrc_period_palette_45m_64_cycles[] = {
-	{ .rate = 8000, .freq_val = 0x058332 },
-	{ .rate = 12000, .freq_val = 0x03ACCC },
-	{ .rate = 16000, .freq_val = 0x02C199 },
-	{ .rate = 24000, .freq_val = 0x01D666 },
-	{ .rate = 32000, .freq_val = 0x0160CC },
-	{ .rate = 48000, .freq_val = 0x00EB33 },
-	{ .rate = 96000, .freq_val = 0x007599 },
-	{ .rate = 192000, .freq_val = 0x003ACD },
-	{ .rate = 384000, .freq_val = 0x001D66 },
-	{ .rate = 7350, .freq_val = 0x060000 },
-	{ .rate = 11025, .freq_val = 0x040000 },
-	{ .rate = 14700, .freq_val = 0x030000 },
-	{ .rate = 22050, .freq_val = 0x020000 },
-	{ .rate = 29400, .freq_val = 0x018000 },
-	{ .rate = 44100, .freq_val = 0x010000 },
-	{ .rate = 88200, .freq_val = 0x008000 },
-	{ .rate = 176400, .freq_val = 0x004000 },
-	{ .rate = 352800, .freq_val = 0x002000 },
-};
-
-/* INT_ADDA ADC (RX Tracking of 26m) */
-static const
-	struct mt8519_afe_gasrc_freq
-		mt8519_afe_gasrc_freq_palette_49m_45m_48_cycles[] = {
-	{ .rate = 8000, .freq_val = 0x06AAAA },
-	{ .rate = 12000, .freq_val = 0x0A0000 },
-	{ .rate = 16000, .freq_val = 0x0D5555 },
-	{ .rate = 24000, .freq_val = 0x140000 },
-	{ .rate = 32000, .freq_val = 0x1AAAAA },
-	{ .rate = 48000, .freq_val = 0x280000 },
-	{ .rate = 96000, .freq_val = 0x500000 },
-	{ .rate = 192000, .freq_val = 0xA00000 },
-	{ .rate = 384000, .freq_val = 0x1400000 },
-	{ .rate = 11025, .freq_val = 0x093000 },
-	{ .rate = 22050, .freq_val = 0x126000 },
-	{ .rate = 44100, .freq_val = 0x24C000 },
-	{ .rate = 88200, .freq_val = 0x498000 },
-	{ .rate = 176400, .freq_val = 0x930000 },
-	{ .rate = 352800, .freq_val = 0x1260000 },
-};
-
-/* INT_ADDA DAC (TX Tracking of 26m) */
-static const
-	struct mt8519_afe_gasrc_freq
-		mt8519_afe_gasrc_period_palette_49m_48_cycles[] = {
-	{ .rate = 8000, .freq_val = 0x048000 },
-	{ .rate = 12000, .freq_val = 0x030000 },
-	{ .rate = 16000, .freq_val = 0x024000 },
-	{ .rate = 24000, .freq_val = 0x018000 },
-	{ .rate = 32000, .freq_val = 0x012000 },
-	{ .rate = 48000, .freq_val = 0x00C000 },
-	{ .rate = 96000, .freq_val = 0x006000 },
-	{ .rate = 192000, .freq_val = 0x003000 },
-	{ .rate = 384000, .freq_val = 0x001800 },
-	{ .rate = 11025, .freq_val = 0x0343EB },
-	{ .rate = 22050, .freq_val = 0x01A1F6 },
-	{ .rate = 44100, .freq_val = 0x00D0FB },
-	{ .rate = 88200, .freq_val = 0x00687D },
-	{ .rate = 176400, .freq_val = 0x00343F },
-	{ .rate = 352800, .freq_val = 0x001A1F },
-};
-
-/* INT_ADDA DAC (TX Tracking of 26m) */
-static const
-	struct mt8519_afe_gasrc_freq
-		mt8519_afe_gasrc_period_palette_45m_441_cycles[] = {
-	{ .rate = 8000, .freq_val = 0x25FC0D },
-	{ .rate = 12000, .freq_val = 0x1952B3 },
-	{ .rate = 16000, .freq_val = 0x12FE06 },
-	{ .rate = 24000, .freq_val = 0x0CA95A },
-	{ .rate = 32000, .freq_val = 0x097F03 },
-	{ .rate = 48000, .freq_val = 0x0654AD },
-	{ .rate = 96000, .freq_val = 0x032A56 },
-	{ .rate = 192000, .freq_val = 0x01952B },
-	{ .rate = 384000, .freq_val = 0x00CA96 },
-	{ .rate = 11025, .freq_val = 0x1B9000 },
-	{ .rate = 22050, .freq_val = 0x0DC800 },
-	{ .rate = 44100, .freq_val = 0x06E400 },
-	{ .rate = 88200, .freq_val = 0x037200 },
-	{ .rate = 176400, .freq_val = 0x01B900 },
-	{ .rate = 352800, .freq_val = 0x00DC80 },
-};
-
-static int mt8519_afe_gasrc_get_freq_val(unsigned int rate,
-	unsigned int cali_cycles)
-{
-	int i;
-	const struct mt8519_afe_gasrc_freq *freq_palette = NULL;
-	int tbl_size = 0;
-
-	if (cali_cycles == 48) {
-		freq_palette =
-			mt8519_afe_gasrc_freq_palette_49m_45m_48_cycles;
-		tbl_size = ARRAY_SIZE(
-			mt8519_afe_gasrc_freq_palette_49m_45m_48_cycles);
-	} else {
-		freq_palette =
-			mt8519_afe_gasrc_freq_palette_49m_45m_64_cycles;
-		tbl_size = ARRAY_SIZE(
-			mt8519_afe_gasrc_freq_palette_49m_45m_64_cycles);
-	}
-
-	for (i = 0; i < tbl_size; i++)
-		if (freq_palette[i].rate == rate)
-			return freq_palette[i].freq_val;
-
-	return -EINVAL;
-}
-
-static int mt8519_afe_gasrc_get_period_val(unsigned int rate,
-	bool op_freq_45m, unsigned int cali_cycles)
-{
-	int i;
-	const struct mt8519_afe_gasrc_freq *period_palette = NULL;
-	int tbl_size = 0;
-
-	if (cali_cycles == 48) {
-		period_palette =
-			mt8519_afe_gasrc_period_palette_49m_48_cycles;
-		tbl_size = ARRAY_SIZE(
-			mt8519_afe_gasrc_period_palette_49m_48_cycles);
-	} else if (cali_cycles == 441) {
-		period_palette =
-			mt8519_afe_gasrc_period_palette_45m_441_cycles;
-		tbl_size = ARRAY_SIZE(
-			mt8519_afe_gasrc_period_palette_45m_441_cycles);
-	} else {
-		if (op_freq_45m) {
-			period_palette =
-				mt8519_afe_gasrc_period_palette_45m_64_cycles;
-			tbl_size = ARRAY_SIZE(
-				mt8519_afe_gasrc_period_palette_45m_64_cycles);
-		} else {
-			period_palette =
-				mt8519_afe_gasrc_period_palette_49m_64_cycles;
-			tbl_size = ARRAY_SIZE(
-				mt8519_afe_gasrc_period_palette_49m_64_cycles);
-		}
-	}
-
-	for (i = 0; i < tbl_size; i++) {
-		if (period_palette[i].rate == rate)
-			return period_palette[i].freq_val;
-	}
-
-	return -EINVAL;
-}
-
-static void mt8519_afe_gasrc_set_rx_mode_fs(struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai, int input_rate, int output_rate)
-{
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	unsigned int cali_cycles = 0;
-	unsigned int ctrl_reg = 0;
-	int val = 0;
-
-	if (gasrc_id < 0)
-		return;
-
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con0;
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_CHSET0_OFS_SEL_MASK,
-		GASRC_NEW_CON0_CHSET0_OFS_SEL_RX);
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_CHSET0_IFS_SEL_MASK,
-		GASRC_NEW_CON0_CHSET0_IFS_SEL_RX);
-
-	cali_cycles = afe_priv->gasrc_data[gasrc_id].cali_cycles;
-
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con2;
-	val = mt8519_afe_gasrc_get_freq_val(output_rate, cali_cycles);
-	if (val > 0)
-		regmap_write(afe->regmap, ctrl_reg, val);
-
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con3;
-	val = mt8519_afe_gasrc_get_freq_val(input_rate, cali_cycles);
-	if (val > 0)
-		regmap_write(afe->regmap, ctrl_reg, val);
-}
-
-static void mt8519_afe_gasrc_set_tx_mode_fs(struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai, int input_rate, int output_rate)
-{
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	bool gasrc_op_freq_45m;
-	unsigned int cali_cycles;
-	unsigned int ctrl_reg = 0;
-	int val = 0;
-
-	if (gasrc_id < 0)
-		return;
-
-	gasrc_op_freq_45m = afe_priv->gasrc_data[gasrc_id].op_freq_45m;
-	cali_cycles = afe_priv->gasrc_data[gasrc_id].cali_cycles;
-
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con0;
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_CHSET0_OFS_SEL_MASK,
-		GASRC_NEW_CON0_CHSET0_OFS_SEL_TX);
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_CHSET0_IFS_SEL_MASK,
-		GASRC_NEW_CON0_CHSET0_IFS_SEL_TX);
-
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con4;
-	val = mt8519_afe_gasrc_get_period_val(output_rate,
-		gasrc_op_freq_45m, cali_cycles);
-	if (val > 0)
-		regmap_write(afe->regmap, ctrl_reg, val);
-
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con1;
-	val = mt8519_afe_gasrc_get_period_val(input_rate,
-		gasrc_op_freq_45m, cali_cycles);
-	if (val > 0)
-		regmap_write(afe->regmap, ctrl_reg, val);
-}
-
-static void mt8519_afe_gasrc_use_sel(struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai, bool no_bypass)
-{
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	unsigned int mask = 0;
-	unsigned int val = 0;
-
-	switch (gasrc_id) {
-	case MT8519_GASRC0:
-		mask = GASRC_CFG0_GASRC0_USE_SEL_MASK;
-		val = GASRC_CFG0_GASRC0_USE_SEL(no_bypass);
-		break;
-	case MT8519_GASRC1:
-		mask = GASRC_CFG0_GASRC1_USE_SEL_MASK;
-		val = GASRC_CFG0_GASRC1_USE_SEL(no_bypass);
-		break;
-	case MT8519_GASRC2:
-		mask = GASRC_CFG0_GASRC2_USE_SEL_MASK;
-		val = GASRC_CFG0_GASRC2_USE_SEL(no_bypass);
-		break;
-	case MT8519_GASRC3:
-		mask = GASRC_CFG0_GASRC3_USE_SEL_MASK;
-		val = GASRC_CFG0_GASRC3_USE_SEL(no_bypass);
-		break;
-	default:
-		break;
-	}
-
-	regmap_update_bits(afe->regmap, GASRC_CFG0, mask, val);
-}
-
-struct mt8519_afe_gasrc_lrck_sel {
-	int fs_timing;
-	unsigned int lrck_sel_val;
-};
-
-static const
-	struct mt8519_afe_gasrc_lrck_sel mt8519_afe_gasrc_lrck_sels[] = {
-	{
-		.fs_timing = MT8519_FS_ETDMIN2_1X_EN,
-		.lrck_sel_val = MT8519_AFE_GASRC_LRCK_SEL_ETDM_IN2,
-	},
-	{
-		.fs_timing = MT8519_FS_ETDMIN1_1X_EN,
-		.lrck_sel_val = MT8519_AFE_GASRC_LRCK_SEL_ETDM_IN1,
-	},
-	{
-		.fs_timing = MT8519_FS_ETDMOUT2_1X_EN,
-		.lrck_sel_val = MT8519_AFE_GASRC_LRCK_SEL_ETDM_OUT2,
-	},
-	{
-		.fs_timing = MT8519_FS_AMIC_1X_EN_ASYNC,
-		.lrck_sel_val = MT8519_AFE_GASRC_LRCK_SEL_UL_VIRTUAL,
-	},
-};
-
-static int mt8519_afe_gasrc_get_lrck_sel_val(int fs_timing)
-{
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(mt8519_afe_gasrc_lrck_sels); i++)
-		if (mt8519_afe_gasrc_lrck_sels[i].fs_timing == fs_timing)
-			return mt8519_afe_gasrc_lrck_sels[i].lrck_sel_val;
-
-	return -EINVAL;
-}
-
-static void mt8519_afe_gasrc_sel_lrck(
-	struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai, int fs_timing)
-{
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	unsigned int mask = 0;
-	unsigned int val = 0;
-
-	val = mt8519_afe_gasrc_get_lrck_sel_val(fs_timing);
-	if (val < 0)
-		return;
-
-	switch (gasrc_id) {
-	case MT8519_GASRC0:
-		mask = GASRC_CFG0_GASRC0_LRCK_SEL_MASK;
-		val = GASRC_CFG0_GASRC0_LRCK_SEL(val);
-		break;
-	case MT8519_GASRC1:
-		mask = GASRC_CFG0_GASRC1_LRCK_SEL_MASK;
-		val = GASRC_CFG0_GASRC1_LRCK_SEL(val);
-		break;
-	case MT8519_GASRC2:
-		mask = GASRC_CFG0_GASRC2_LRCK_SEL_MASK;
-		val = GASRC_CFG0_GASRC2_LRCK_SEL(val);
-		break;
-	case MT8519_GASRC3:
-		mask = GASRC_CFG0_GASRC3_LRCK_SEL_MASK;
-		val = GASRC_CFG0_GASRC3_LRCK_SEL(val);
-		break;
-	default:
-		break;
-	}
-
-	regmap_update_bits(afe->regmap, GASRC_CFG0, mask, val);
-}
-
-static void mt8519_afe_gasrc_sel_cali_clk(
-	struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai, bool gasrc_op_freq_45m)
-{
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	unsigned int mask = 0;
-	unsigned int val = 0;
-
-	val = gasrc_op_freq_45m;
-
-	switch (gasrc_id) {
-	case MT8519_GASRC0:
-		mask = PWR1_ASM_CON1_GASRC0_CALI_CK_SEL_MASK;
-		val = PWR1_ASM_CON1_GASRC0_CALI_CK_SEL(val);
-		break;
-	case MT8519_GASRC1:
-		mask = PWR1_ASM_CON1_GASRC1_CALI_CK_SEL_MASK;
-		val = PWR1_ASM_CON1_GASRC1_CALI_CK_SEL(val);
-		break;
-	case MT8519_GASRC2:
-		mask = PWR1_ASM_CON1_GASRC2_CALI_CK_SEL_MASK;
-		val = PWR1_ASM_CON1_GASRC2_CALI_CK_SEL(val);
-		break;
-	case MT8519_GASRC3:
-		mask = PWR1_ASM_CON1_GASRC3_CALI_CK_SEL_MASK;
-		val = PWR1_ASM_CON1_GASRC3_CALI_CK_SEL(val);
-		break;
-	default:
-		break;
-	}
-
-	regmap_update_bits(afe->regmap, PWR1_ASM_CON1, mask, val);
-}
-
-static bool mt8519_afe_gasrc_is_tx_tracking(int fs_timing)
-{
-	if (fs_timing == MT8519_FS_ETDMOUT2_1X_EN)
-		return true;
-	else
-		return false;
-}
-
-static bool mt8519_afe_gasrc_is_rx_tracking(int fs_timing)
-{
-	if ((fs_timing == MT8519_FS_ETDMIN1_1X_EN) ||
-		(fs_timing == MT8519_FS_ETDMIN2_1X_EN) ||
-		(fs_timing == MT8519_FS_AMIC_1X_EN_ASYNC))
-		return true;
-	else
-		return false;
-}
-
-static void mt8519_afe_gasrc_enable_iir(struct mtk_base_afe *afe,
-	int gasrc_id)
-{
-	unsigned int ctrl_reg = 0;
-
-	if (gasrc_id < 0)
-		return;
-
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con0;
-
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_CHSET0_IIR_STAGE_MASK,
-		GASRC_NEW_CON0_CHSET0_IIR_STAGE(8));
-
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_CHSET0_CLR_IIR_HISTORY,
-		GASRC_NEW_CON0_CHSET0_CLR_IIR_HISTORY);
-
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_CHSET0_IIR_EN,
-		GASRC_NEW_CON0_CHSET0_IIR_EN);
-}
-
-static void mt8519_afe_gasrc_disable_iir(struct mtk_base_afe *afe,
-	int gasrc_id)
-{
-	unsigned int ctrl_reg = 0;
-
-	if (gasrc_id < 0)
-		return;
-
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con0;
-
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_CHSET0_IIR_EN, 0);
-}
-
-enum afe_gasrc_iir_coeff_table_id {
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_352 = 0,
-	MT8519_AFE_GASRC_IIR_COEFF_256_to_192,
-	MT8519_AFE_GASRC_IIR_COEFF_352_to_256,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_256,
-	MT8519_AFE_GASRC_IIR_COEFF_352_to_192,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_176,
-	MT8519_AFE_GASRC_IIR_COEFF_256_to_96,
-	MT8519_AFE_GASRC_IIR_COEFF_352_to_128,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_128,
-	MT8519_AFE_GASRC_IIR_COEFF_352_to_96,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_88,
-	MT8519_AFE_GASRC_IIR_COEFF_256_to_48,
-	MT8519_AFE_GASRC_IIR_COEFF_352_to_64,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_64,
-	MT8519_AFE_GASRC_IIR_COEFF_352_to_48,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_48,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_44,
-	MT8519_AFE_GASRC_IIR_COEFF_352_to_32,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_32,
-	MT8519_AFE_GASRC_IIR_COEFF_352_to_24,
-	MT8519_AFE_GASRC_IIR_COEFF_384_to_24,
-	MT8519_AFE_GASRC_IIR_TABLES,
-};
-
-struct mt8519_afe_gasrc_iir_coeff_table_id {
-	int input_rate;
-	int output_rate;
-	int table_id;
-};
-
-static const struct mt8519_afe_gasrc_iir_coeff_table_id
-	mt8519_afe_gasrc_iir_coeff_table_ids[] = {
-	{
-		.input_rate = 8000,
-		.output_rate = 7350,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_352,
-	},
-	{
-		.input_rate = 12000,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_256,
-	},
-	{
-		.input_rate = 12000,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_352,
-	},
-	{
-		.input_rate = 16000,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 16000,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_256_to_192,
-	},
-	{
-		.input_rate = 16000,
-		.output_rate = 7350,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_176,
-	},
-	{
-		.input_rate = 16000,
-		.output_rate = 14700,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_352,
-	},
-	{
-		.input_rate = 24000,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_128,
-	},
-	{
-		.input_rate = 24000,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 24000,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_256,
-	},
-	{
-		.input_rate = 24000,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_176,
-	},
-	{
-		.input_rate = 24000,
-		.output_rate = 22050,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_352,
-	},
-	{
-		.input_rate = 32000,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 32000,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_256_to_96,
-	},
-	{
-		.input_rate = 32000,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 32000,
-		.output_rate = 24000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_256_to_192,
-	},
-	{
-		.input_rate = 32000,
-		.output_rate = 7350,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_88,
-	},
-	{
-		.input_rate = 32000,
-		.output_rate = 14700,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_176,
-	},
-	{
-		.input_rate = 32000,
-		.output_rate = 29400,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_352,
-	},
-	{
-		.input_rate = 48000,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_64,
-	},
-	{
-		.input_rate = 48000,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 48000,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_128,
-	},
-	{
-		.input_rate = 48000,
-		.output_rate = 24000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 48000,
-		.output_rate = 32000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_256,
-	},
-	{
-		.input_rate = 48000,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_88,
-	},
-	{
-		.input_rate = 48000,
-		.output_rate = 22050,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_176,
-	},
-	{
-		.input_rate = 48000,
-		.output_rate = 44100,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_352,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_32,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_48,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_64,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 24000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 32000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_128,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 48000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_44,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 22050,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_88,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 44100,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_176,
-	},
-	{
-		.input_rate = 96000,
-		.output_rate = 88200,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_352,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_24,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_32,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 24000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_48,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 32000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_64,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 48000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 96000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 22050,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_44,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 44100,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_88,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 88200,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_176,
-	},
-	{
-		.input_rate = 192000,
-		.output_rate = 176400,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_352,
-	},
-	{
-		.input_rate = 384000,
-		.output_rate = 24000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_24,
-	},
-	{
-		.input_rate = 384000,
-		.output_rate = 32000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_32,
-	},
-	{
-		.input_rate = 384000,
-		.output_rate = 48000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_48,
-	},
-	{
-		.input_rate = 384000,
-		.output_rate = 96000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 384000,
-		.output_rate = 192000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 384000,
-		.output_rate = 44100,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_44,
-	},
-	{
-		.input_rate = 384000,
-		.output_rate = 88200,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_88,
-	},
-	{
-		.input_rate = 384000,
-		.output_rate = 176400,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_176,
-	},
-	{
-		.input_rate = 384000,
-		.output_rate = 352800,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_352,
-	},
-	{
-		.input_rate = 11025,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_256,
-	},
-	{
-		.input_rate = 11025,
-		.output_rate = 7350,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_256,
-	},
-	{
-		.input_rate = 14700,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_192,
-	},
-	{
-		.input_rate = 14700,
-		.output_rate = 7350,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 14700,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_256_to_192,
-	},
-	{
-		.input_rate = 22050,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_128,
-	},
-	{
-		.input_rate = 22050,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_192,
-	},
-	{
-		.input_rate = 22050,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_256,
-	},
-	{
-		.input_rate = 22050,
-		.output_rate = 7350,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_128,
-	},
-	{
-		.input_rate = 22050,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 22050,
-		.output_rate = 14700,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_256,
-	},
-	{
-		.input_rate = 29400,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_96,
-	},
-	{
-		.input_rate = 29400,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_192,
-	},
-	{
-		.input_rate = 29400,
-		.output_rate = 7350,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 29400,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_256_to_96,
-	},
-	{
-		.input_rate = 29400,
-		.output_rate = 14700,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 29400,
-		.output_rate = 22050,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_256_to_192,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_64,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_96,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_128,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 24000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_192,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 32000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_256,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 7350,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_64,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 14700,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_128,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 22050,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 44100,
-		.output_rate = 29400,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_256,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 8000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_32,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_48,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_64,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 24000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_96,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 32000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_128,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 48000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_192,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 7350,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_32,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_48,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 14700,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_64,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 22050,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 29400,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_128,
-	},
-	{
-		.input_rate = 88200,
-		.output_rate = 44100,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 12000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_24,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 16000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_32,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 24000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_48,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 32000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_64,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 48000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_96,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 96000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_192,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 11025,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_24,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 14700,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_32,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 22050,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_48,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 29400,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_64,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 44100,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 176400,
-		.output_rate = 88200,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 24000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_24,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 32000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_32,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 48000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_48,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 96000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_96,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 192000,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_352_to_192,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 22050,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_24,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 29400,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_32,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 44100,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_48,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 88200,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_96,
-	},
-	{
-		.input_rate = 352800,
-		.output_rate = 176400,
-		.table_id = MT8519_AFE_GASRC_IIR_COEFF_384_to_192,
-	},
-};
-
-#define IIR_NUMS (48)
-
-static const unsigned int
-	mt8519_afe_gasrc_iir_coeffs[MT8519_AFE_GASRC_IIR_TABLES][IIR_NUMS] = {
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_352] = {
-		0x10bea3af, 0x2007e9be, 0x10bea3af,
-		0xe2821372, 0xf0848d58, 0x00000003,
-		0x08f9d435, 0x113d1a1f, 0x08f9d435,
-		0xe31a73c5, 0xf1030af1, 0x00000003,
-		0x09dd37b9, 0x13106967, 0x09dd37b9,
-		0xe41398e1, 0xf1c98ae5, 0x00000003,
-		0x0b55c74b, 0x16182d46, 0x0b55c74b,
-		0xe5bce8cb, 0xf316f594, 0x00000003,
-		0x0e02cb05, 0x1b950f07, 0x0e02cb05,
-		0xf44d829a, 0xfaa9876b, 0x00000004,
-		0x13e0e18e, 0x277f6d77, 0x13e0e18e,
-		0xf695efae, 0xfc700da4, 0x00000004,
-		0x0db3df0d, 0x1b6240b3, 0x0db3df0d,
-		0xf201ce8e, 0xfca24567, 0x00000003,
-		0x06b31e0f, 0x0cca96d1, 0x06b31e0f,
-		0xc43a9021, 0xe051c370, 0x00000002,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_256_to_192] = {
-		0x0de3c667, 0x137bf0e3, 0x0de3c667,
-		0xd9575388, 0xe0d4770d, 0x00000002,
-		0x0e54ed46, 0x1474090f, 0x0e54ed46,
-		0xdb1c8213, 0xe2a7b6b7, 0x00000002,
-		0x0d58713b, 0x13bde364, 0x05d8713b,
-		0xde0a3770, 0xe5183cde, 0x00000002,
-		0x0bdcfce3, 0x128ef355, 0x0bdcfce3,
-		0xe2be28af, 0xe8affd19, 0x00000002,
-		0x139091b3, 0x20f20a8e, 0x139091b3,
-		0xe9ed58af, 0xedff795d, 0x00000002,
-		0x0e68e9cd, 0x1a4cb00b, 0x0e68e9cd,
-		0xf3ba2b24, 0xf5275137, 0x00000002,
-		0x13079595, 0x251713f9, 0x13079595,
-		0xf78c204d, 0xf227616a, 0x00000000,
-		0x00000000, 0x2111eb8f, 0x2111eb8f,
-		0x0014ac5b, 0x00000000, 0x00000006,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_352_to_256] = {
-		0x0db45c84, 0x1113e68a, 0x0db45c84,
-		0xdf58fbd3, 0xe0e51ba2, 0x00000002,
-		0x0e0c4d8f, 0x11eaf5ef, 0x0e0c4d8f,
-		0xe11e9264, 0xe2da4b80, 0x00000002,
-		0x0cf2558c, 0x1154c11a, 0x0cf2558c,
-		0xe41c6288, 0xe570c517, 0x00000002,
-		0x0b5132d7, 0x10545ecd, 0x0b5132d7,
-		0xe8e2e944, 0xe92f8dc6, 0x00000002,
-		0x1234ffbb, 0x1cfba5c7, 0x1234ffbb,
-		0xf00653e0, 0xee9406e3, 0x00000002,
-		0x0cfd073a, 0x170277ad, 0x0cfd073a,
-		0xf96e16e7, 0xf59562f9, 0x00000002,
-		0x08506c2b, 0x1011cd72, 0x08506c2b,
-		0x164a9eae, 0xe4203311, 0xffffffff,
-		0x00000000, 0x3d58af1e, 0x3d58af1e,
-		0x001bee13, 0x00000000, 0x00000007,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_256] = {
-		0x0eca2fa9, 0x0f2b0cd3, 0x0eca2fa9,
-		0xf50313ef, 0xf15857a7, 0x00000003,
-		0x0ee239a9, 0x1045115c, 0x0ee239a9,
-		0xec9f2976, 0xe5090807, 0x00000002,
-		0x0ec57a45, 0x11d000f7, 0x0ec57a45,
-		0xf0bb67bb, 0xe84c86de, 0x00000002,
-		0x0e85ba7e, 0x13ee7e9a, 0x0e85ba7e,
-		0xf6c74ebb, 0xecdba82c, 0x00000002,
-		0x1cba1ac9, 0x2da90ada, 0x1cba1ac9,
-		0xfecba589, 0xf2c756e1, 0x00000002,
-		0x0f79dec4, 0x1c27f5e0, 0x0f79dec4,
-		0x03c44399, 0xfc96c6aa, 0x00000003,
-		0x1104a702, 0x21a72c89, 0x1104a702,
-		0x1b6a6fb8, 0xfb5ee0f2, 0x00000001,
-		0x0622fc30, 0x061a0c67, 0x0622fc30,
-		0xe88911f2, 0xe0da327a, 0x00000002,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_352_to_192] = {
-		0x1c012b9a, 0x09302bd9, 0x1c012b9a,
-		0x0056c6d0, 0xe2b7f35c, 0x00000002,
-		0x1b60cee5, 0x0b59639b, 0x1b60cee5,
-		0x045dc965, 0xca2264a0, 0x00000001,
-		0x19ec96ad, 0x0eb20aa9, 0x19ec96ad,
-		0x0a6789cd, 0xd08944ba, 0x00000001,
-		0x17c243aa, 0x1347e7fc, 0x17c243aa,
-		0x131e03a8, 0xd9241dd4, 0x00000001,
-		0x1563b168, 0x1904032f, 0x1563b168,
-		0x0f0d206b, 0xf1d7f8e1, 0x00000002,
-		0x14cd0206, 0x2169e2af, 0x14cd0206,
-		0x14a5d991, 0xf7279caf, 0x00000002,
-		0x0aac4c7f, 0x14cb084b, 0x0aac4c7f,
-		0x30bc41c6, 0xf5565720, 0x00000001,
-		0x0cea20d5, 0x03bc5f00, 0x0cea20d5,
-		0xfeec800a, 0xc1b99664, 0x00000001,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_192] = {
-		0x1bd356f3, 0x012e014f, 0x1bd356f3,
-		0x081be0a6, 0xe28e2407, 0x00000002,
-		0x0d7d8ee8, 0x01b9274d, 0x0d7d8ee8,
-		0x09857a7b, 0xe4cae309, 0x00000002,
-		0x0c999cbe, 0x038e89c5, 0x0c999cbe,
-		0x0beae5bc, 0xe7ded2a4, 0x00000002,
-		0x0b4b6e2c, 0x061cd206, 0x0b4b6e2c,
-		0x0f6a2551, 0xec069422, 0x00000002,
-		0x13ad5974, 0x129397e7, 0x13ad5974,
-		0x13d3c166, 0xf11cacb8, 0x00000002,
-		0x126195d4, 0x1b259a6c, 0x126195d4,
-		0x184cdd94, 0xf634a151, 0x00000002,
-		0x092aa1ea, 0x11add077, 0x092aa1ea,
-		0x3682199e, 0xf31b28fc, 0x00000001,
-		0x0e09b91b, 0x0010b76f, 0x0e09b91b,
-		0x0f0e2575, 0xc19d364a, 0x00000001,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_176] = {
-		0x1b4feb25, 0xfa1874df, 0x1b4feb25,
-		0x0fc84364, 0xe27e7427, 0x00000002,
-		0x0d22ad1f, 0xfe465ea8, 0x0d22ad1f,
-		0x10d89ab2, 0xe4aa760e, 0x00000002,
-		0x0c17b497, 0x004c9a14, 0x0c17b497,
-		0x12ba36ef, 0xe7a11513, 0x00000002,
-		0x0a968b87, 0x031b65c2, 0x0a968b87,
-		0x157c39d1, 0xeb9561ce, 0x00000002,
-		0x11cea26a, 0x0d025bcc, 0x11cea26a,
-		0x18ef4a32, 0xf05a2342, 0x00000002,
-		0x0fe5d188, 0x156af55c, 0x0fe5d188,
-		0x1c6234df, 0xf50cd288, 0x00000002,
-		0x07a1ea25, 0x0e900dd7, 0x07a1ea25,
-		0x3d441ae6, 0xf0314c15, 0x00000001,
-		0x0dd3517a, 0xfc7f1621, 0x0dd3517a,
-		0x1ee4972a, 0xc193ad77, 0x00000001,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_256_to_96] = {
-		0x0bad1c6d, 0xf7125e39, 0x0bad1c6d,
-		0x200d2195, 0xe0e69a20, 0x00000002,
-		0x0b7cc85d, 0xf7b2aa2b, 0x0b7cc85d,
-		0x1fd4a137, 0xe2d2e8fc, 0x00000002,
-		0x09ad4898, 0xf9f3edb1, 0x09ad4898,
-		0x202ffee3, 0xe533035b, 0x00000002,
-		0x073ebe31, 0xfcd552f2, 0x073ebe31,
-		0x2110eb62, 0xe84975f6, 0x00000002,
-		0x092af7cc, 0xff2b1fc9, 0x092af7cc,
-		0x2262052a, 0xec1ceb75, 0x00000002,
-		0x09655d3e, 0x04f0939d, 0x09655d3e,
-		0x47cf219d, 0xe075904a, 0x00000001,
-		0x021b3ca5, 0x03057f44, 0x021b3ca5,
-		0x4a5c8f68, 0xe72b7f7b, 0x00000001,
-		0x00000000, 0x389ecf53, 0x358ecf53,
-		0x04b60049, 0x00000000, 0x00000004,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_352_to_128] = {
-		0x0c4deacd, 0xf5b3be35, 0x0c4deacd,
-		0x20349d1f, 0xe0b9a80d, 0x00000002,
-		0x0c5dbbaa, 0xf6157998, 0x0c5dbbaa,
-		0x200c143d, 0xe25209ea, 0x00000002,
-		0x0a9de1bd, 0xf85ee460, 0x0a9de1bd,
-		0x206099de, 0xe46a166c, 0x00000002,
-		0x081f9a34, 0xfb7ffe47, 0x081f9a34,
-		0x212dd0f7, 0xe753c9ab, 0x00000002,
-		0x0a6f9ddb, 0xfd863e9e, 0x0a6f9ddb,
-		0x226bd8a2, 0xeb2ead0b, 0x00000002,
-		0x05497d0e, 0x01ebd7f0, 0x05497d0e,
-		0x23eba2f6, 0xef958aff, 0x00000002,
-		0x008e7c5f, 0x00be6aad, 0x008e7c5f,
-		0x4a74b30a, 0xe6b0319a, 0x00000001,
-		0x00000000, 0x38f3c5aa, 0x38f3c5aa,
-		0x012e1306, 0x00000000, 0x00000006,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_128] = {
-		0x08cc3b9a, 0xf7322a4e, 0x08cc3b9a,
-		0x22659b56, 0xe04529b8, 0x00000002,
-		0x0dfec98d, 0xf246d874, 0x0dfec98d,
-		0x228c0369, 0xe0eb257c, 0x00000002,
-		0x0c9132f7, 0xf4503094, 0x0c9132f7,
-		0x232d11ae, 0xe1edc14e, 0x00000002,
-		0x0a24dd72, 0xf7ab8c8b, 0x0a24dd72,
-		0x24759a82, 0xe39fd6a1, 0x00000002,
-		0x0d7b5edf, 0xf813b4f0, 0x0d7b5edf,
-		0x269f376b, 0xe65655e7, 0x00000002,
-		0x065de739, 0xff903f27, 0x065de739,
-		0x29a35e05, 0xea109462, 0x00000002,
-		0x01d526a4, 0x01dd9358, 0x01d526a4,
-		0x2cac1287, 0xedcc0cda, 0x00000002,
-		0x00000000, 0x1dfc1f40, 0x1dfc1f40,
-		0x05c0aa28, 0x00000000, 0x00000004,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_352_to_96] = {
-		0x0ba3aaf1, 0xf0c12941, 0x0ba3aaf1,
-		0x2d8fe4ae, 0xe097f1ad, 0x00000002,
-		0x0be92064, 0xf0b1f1a9, 0x0be92064,
-		0x2d119d04, 0xe1e5fe1b, 0x00000002,
-		0x0a1220de, 0xf3a9aff8, 0x0a1220de,
-		0x2ccb18cb, 0xe39903cf, 0x00000002,
-		0x07794a30, 0xf7c2c155, 0x07794a30,
-		0x2ca647c8, 0xe5ef0ccd, 0x00000002,
-		0x0910b1c4, 0xf84c9886, 0x0910b1c4,
-		0x2c963877, 0xe8fbcb7a, 0x00000002,
-		0x041d6154, 0xfec82c8a, 0x041d6154,
-		0x2c926893, 0xec6aa839, 0x00000002,
-		0x005b2676, 0x0050bb1f, 0x005b2676,
-		0x5927e9f4, 0xde9fd5bc, 0x00000001,
-		0x00000000, 0x2b1e5dc1, 0x2b1e5dc1,
-		0x0164aa09, 0x00000000, 0x00000006,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_96] = {
-		0x0481f41d, 0xf9c1b194, 0x0481f41d,
-		0x31c66864, 0xe0581a1d, 0x00000002,
-		0x0a3e5a4c, 0xf216665d, 0x0a3e5a4c,
-		0x31c3de69, 0xe115ebae, 0x00000002,
-		0x0855f15c, 0xf5369aef, 0x0855f15c,
-		0x323c17ad, 0xe1feed04, 0x00000002,
-		0x05caeeeb, 0xf940c54b, 0x05caeeeb,
-		0x33295d2b, 0xe3295c94, 0x00000002,
-		0x0651a46a, 0xfa4d6542, 0x0651a46a,
-		0x3479d138, 0xe49580b2, 0x00000002,
-		0x025e0ccb, 0xff36a412, 0x025e0ccb,
-		0x35f517d7, 0xe6182a82, 0x00000002,
-		0x0085eff3, 0x0074e0ca, 0x0085eff3,
-		0x372ef0de, 0xe7504e71, 0x00000002,
-		0x00000000, 0x29b76685, 0x29b76685,
-		0x0deab1c3, 0x00000000, 0x00000003,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_88] = {
-		0x0c95e01f, 0xed56f8fc, 0x0c95e01f,
-		0x191b8467, 0xf0c99b0e, 0x00000003,
-		0x0bbee41a, 0xef0e8160, 0x0bbee41a,
-		0x31c02b41, 0xe2ef4cd9, 0x00000002,
-		0x0a2d258f, 0xf2225b96, 0x0a2d258f,
-		0x314c8bd2, 0xe4c10e08, 0x00000002,
-		0x07f9e42a, 0xf668315f, 0x07f9e42a,
-		0x30cf47d4, 0xe71e3418, 0x00000002,
-		0x0afd6fa9, 0xf68f867d, 0x0afd6fa9,
-		0x3049674d, 0xe9e0cf4b, 0x00000002,
-		0x06ebc830, 0xffaa9acd, 0x06ebc830,
-		0x2fcee1bf, 0xec81ee52, 0x00000002,
-		0x010de038, 0x01a27806, 0x010de038,
-		0x2f82d453, 0xee2ade9b, 0x00000002,
-		0x064f0462, 0xf68a0d30, 0x064f0462,
-		0x32c81742, 0xe07f3a37, 0x00000002,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_256_to_48] = {
-		0x02b72fb4, 0xfb7c5152, 0x02b72fb4,
-		0x374ab8ef, 0xe039095c, 0x00000002,
-		0x05ca62de, 0xf673171b, 0x05ca62de,
-		0x1b94186a, 0xf05c2de7, 0x00000003,
-		0x09a9656a, 0xf05ffe29, 0x09a9656a,
-		0x37394e81, 0xe1611f87, 0x00000002,
-		0x06e86c29, 0xf54bf713, 0x06e86c29,
-		0x37797f41, 0xe24ce1f6, 0x00000002,
-		0x07a6b7c2, 0xf5491ea7, 0x07a6b7c2,
-		0x37e40444, 0xe3856d91, 0x00000002,
-		0x02bf8a3e, 0xfd2f5fa6, 0x02bf8a3e,
-		0x38673190, 0xe4ea5a4d, 0x00000002,
-		0x007e1bd5, 0x000e76ca, 0x007e1bd5,
-		0x38da5414, 0xe61afd77, 0x00000002,
-		0x00000000, 0x2038247b, 0x2038247b,
-		0x07212644, 0x00000000, 0x00000004,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_352_to_64] = {
-		0x05c89f29, 0xf6443184, 0x05c89f29,
-		0x1bbe0f00, 0xf034bf19, 0x00000003,
-		0x05e47be3, 0xf6284bfe, 0x05e47be3,
-		0x1b73d610, 0xf0a9a268, 0x00000003,
-		0x09eb6c29, 0xefbc8df5, 0x09eb6c29,
-		0x365264ff, 0xe286ce76, 0x00000002,
-		0x0741f28e, 0xf492d155, 0x0741f28e,
-		0x35a08621, 0xe4320cfe, 0x00000002,
-		0x087cdc22, 0xf3daa1c7, 0x087cdc22,
-		0x34c55ef0, 0xe6664705, 0x00000002,
-		0x038022af, 0xfc43da62, 0x038022af,
-		0x33d2b188, 0xe8e92eb8, 0x00000002,
-		0x001de8ed, 0x0001bd74, 0x001de8ed,
-		0x33061aa8, 0xeb0d6ae7, 0x00000002,
-		0x00000000, 0x3abd8743, 0x3abd8743,
-		0x032b3f7f, 0x00000000, 0x00000005,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_64] = {
-		0x05690759, 0xf69bdff3, 0x05690759,
-		0x392fbdf5, 0xe032c3cc, 0x00000002,
-		0x05c3ff7a, 0xf60d6b05, 0x05c3ff7a,
-		0x1c831a72, 0xf052119a, 0x00000003,
-		0x0999efb9, 0xefae71b0, 0x0999efb9,
-		0x3900fd02, 0xe13a60b9, 0x00000002,
-		0x06d5aa46, 0xf4c1d0ea, 0x06d5aa46,
-		0x39199f34, 0xe20c15e1, 0x00000002,
-		0x077f7d1d, 0xf49411e4, 0x077f7d1d,
-		0x394b3591, 0xe321be50, 0x00000002,
-		0x02a14b6b, 0xfcd3c8a5, 0x02a14b6b,
-		0x398b4c12, 0xe45e5473, 0x00000002,
-		0x00702155, 0xffef326c, 0x00702155,
-		0x39c46c90, 0xe56c1e59, 0x00000002,
-		0x00000000, 0x1c69d66c, 0x1c69d66c,
-		0x0e76f270, 0x00000000, 0x00000003,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_352_to_48] = {
-		0x05be8a21, 0xf589fb98, 0x05be8a21,
-		0x1d8de063, 0xf026c3d8, 0x00000003,
-		0x05ee4f4f, 0xf53df2e5, 0x05ee4f4f,
-		0x1d4d87e2, 0xf07d5518, 0x00000003,
-		0x0a015402, 0xee079bc7, 0x0a015402,
-		0x3a0a0c2b, 0xe1e16c40, 0x00000002,
-		0x07512c6a, 0xf322f651, 0x07512c6a,
-		0x394e82c2, 0xe326def2, 0x00000002,
-		0x087a5316, 0xf1d3ba1f, 0x087a5316,
-		0x385bbd4a, 0xe4dbe26b, 0x00000002,
-		0x035bd161, 0xfb2b7588, 0x035bd161,
-		0x37464782, 0xe6d6a034, 0x00000002,
-		0x00186dd8, 0xfff28830, 0x00186dd8,
-		0x365746b9, 0xe88d9a4a, 0x00000002,
-		0x00000000, 0x2cd02ed1, 0x2cd02ed1,
-		0x035f6308, 0x00000000, 0x00000005,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_48] = {
-		0x0c68c88c, 0xe9266466, 0x0c68c88c,
-		0x1db3d4c3, 0xf0739c07, 0x00000003,
-		0x05c69407, 0xf571a70a, 0x05c69407,
-		0x1d6f1d3b, 0xf0d89718, 0x00000003,
-		0x09e8d133, 0xee2a68df, 0x09e8d133,
-		0x3a32d61b, 0xe2c2246a, 0x00000002,
-		0x079233b7, 0xf2d17252, 0x079233b7,
-		0x3959a2c3, 0xe4295381, 0x00000002,
-		0x09c2822e, 0xf0613d7b, 0x09c2822e,
-		0x385c3c48, 0xe5d3476b, 0x00000002,
-		0x050e0b2c, 0xfa200d5d, 0x050e0b2c,
-		0x37688f21, 0xe76fc030, 0x00000002,
-		0x006ddb6e, 0x00523f01, 0x006ddb6e,
-		0x36cd234d, 0xe8779510, 0x00000002,
-		0x0635039f, 0xf488f773, 0x0635039f,
-		0x3be42508, 0xe0488e99, 0x00000002,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_44] = {
-		0x0c670696, 0xe8dc1ef2, 0x0c670696,
-		0x1e05c266, 0xf06a9f0d, 0x00000003,
-		0x05c60160, 0xf54b9f4a, 0x05c60160,
-		0x1dc3811d, 0xf0c7e4db, 0x00000003,
-		0x09e74455, 0xeddfc92a, 0x09e74455,
-		0x3adfddda, 0xe28c4ae3, 0x00000002,
-		0x078ea9ae, 0xf28c3ba7, 0x078ea9ae,
-		0x3a0a98e8, 0xe3d93541, 0x00000002,
-		0x09b32647, 0xefe954c5, 0x09b32647,
-		0x3910a244, 0xe564f781, 0x00000002,
-		0x04f0e9e4, 0xf9b7e8d5, 0x04f0e9e4,
-		0x381f6928, 0xe6e5316c, 0x00000002,
-		0x006303ee, 0x003ae836, 0x006303ee,
-		0x37852c0e, 0xe7db78c1, 0x00000002,
-		0x06337ac0, 0xf46665c5, 0x06337ac0,
-		0x3c818406, 0xe042df81, 0x00000002,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_352_to_32] = {
-		0x07d25973, 0xf0fd68ae, 0x07d25973,
-		0x3dd9d640, 0xe02aaf11, 0x00000002,
-		0x05a0521d, 0xf5390cc4, 0x05a0521d,
-		0x1ec7dff7, 0xf044be0d, 0x00000003,
-		0x04a961e1, 0xf71c730b, 0x04a961e1,
-		0x1e9edeee, 0xf082b378, 0x00000003,
-		0x06974728, 0xf38e3bf1, 0x06974728,
-		0x3cd69b60, 0xe1afd01c, 0x00000002,
-		0x072d4553, 0xf2c1e0e2, 0x072d4553,
-		0x3c54fdc3, 0xe28e96b6, 0x00000002,
-		0x02802de3, 0xfbb07dd5, 0x02802de3,
-		0x3bc4f40f, 0xe38a3256, 0x00000002,
-		0x000ce31b, 0xfff0d7a8, 0x000ce31b,
-		0x3b4bbb40, 0xe45f55d6, 0x00000002,
-		0x00000000, 0x1ea1b887, 0x1ea1b887,
-		0x03b1b27d, 0x00000000, 0x00000005,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_32] = {
-		0x0c5074a7, 0xe83ee090, 0x0c5074a7,
-		0x1edf8fe7, 0xf04ec5d0, 0x00000003,
-		0x05bbb01f, 0xf4fa20a7, 0x05bbb01f,
-		0x1ea87e16, 0xf093b881, 0x00000003,
-		0x04e8e57f, 0xf69fc31d, 0x04e8e57f,
-		0x1e614210, 0xf0f1139e, 0x00000003,
-		0x07756686, 0xf1f67c0b, 0x07756686,
-		0x3c0a3b55, 0xe2d8c5a6, 0x00000002,
-		0x097212e8, 0xeede0608, 0x097212e8,
-		0x3b305555, 0xe3ff02e3, 0x00000002,
-		0x0495d6c0, 0xf8bf1399, 0x0495d6c0,
-		0x3a5c93a1, 0xe51e0d14, 0x00000002,
-		0x00458b2d, 0xfffdc761, 0x00458b2d,
-		0x39d4793b, 0xe5d6d407, 0x00000002,
-		0x0609587b, 0xf456ed0f, 0x0609587b,
-		0x3e1d20e1, 0xe0315c96, 0x00000002,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_352_to_24] = {
-		0x062002ee, 0xf4075ac9, 0x062002ee,
-		0x1f577599, 0xf0166280, 0x00000003,
-		0x05cdb68c, 0xf4ab2e81, 0x05cdb68c,
-		0x1f2a7a17, 0xf0484eb7, 0x00000003,
-		0x04e3078b, 0xf67b954a, 0x04e3078b,
-		0x1ef25b71, 0xf08a5bcf, 0x00000003,
-		0x071fc81e, 0xf23391f6, 0x071fc81e,
-		0x3d4bc51b, 0xe1cdf67e, 0x00000002,
-		0x08359c1c, 0xf04d3910, 0x08359c1c,
-		0x3c80bf1e, 0xe2c6cf99, 0x00000002,
-		0x0331888d, 0xfa1ebde6, 0x0331888d,
-		0x3b94c153, 0xe3e96fad, 0x00000002,
-		0x00143063, 0xffe1d1af, 0x00143063,
-		0x3ac672e3, 0xe4e7f96f, 0x00000002,
-		0x00000000, 0x2d7cf831, 0x2d7cf831,
-		0x074e3a4f, 0x00000000, 0x00000004,
-	},
-	[MT8519_AFE_GASRC_IIR_COEFF_384_to_24] = {
-		0x0c513993, 0xe7dbde26, 0x0c513993,
-		0x1f4e3b98, 0xf03b6bee, 0x00000003,
-		0x05bd9980, 0xf4c4fb19, 0x05bd9980,
-		0x1f21aa2b, 0xf06fa0e5, 0x00000003,
-		0x04eb9c21, 0xf6692328, 0x04eb9c21,
-		0x1ee6fb2f, 0xf0b6982c, 0x00000003,
-		0x07795c9e, 0xf18d56cf, 0x07795c9e,
-		0x3d345c1a, 0xe229a2a1, 0x00000002,
-		0x096d3d11, 0xee265518, 0x096d3d11,
-		0x3c7d096a, 0xe30bee74, 0x00000002,
-		0x0478f0db, 0xf8270d5a, 0x0478f0db,
-		0x3bc96998, 0xe3ea3cf8, 0x00000002,
-		0x0037d4b8, 0xffdedcf0, 0x0037d4b8,
-		0x3b553ec9, 0xe47a2910, 0x00000002,
-		0x0607e296, 0xf42bc1d7, 0x0607e296,
-		0x3ee67cb9, 0xe0252e31, 0x00000002,
-	},
-};
-
-static bool mt8519_afe_gasrc_found_iir_coeff_table_id(int input_rate,
-	int output_rate, int *table_id)
-{
-	int i;
-	const struct mt8519_afe_gasrc_iir_coeff_table_id *table =
-		mt8519_afe_gasrc_iir_coeff_table_ids;
-
-	if (!table_id)
-		return false;
-
-	/* no need to apply iir for up-sample */
-	if (input_rate <= output_rate)
-		return false;
-
-	for (i = 0; i < ARRAY_SIZE(mt8519_afe_gasrc_iir_coeff_table_ids); i++) {
-		if ((table[i].input_rate == input_rate) &&
-			(table[i].output_rate == output_rate)) {
-			*table_id = table[i].table_id;
-			return true;
-		}
-	}
-
-	return false;
-}
-
-static bool mt8519_afe_gasrc_fill_iir_coeff_table(struct mtk_base_afe *afe,
-	int gasrc_id, int table_id)
-{
-	const unsigned int *table;
-	unsigned int ctrl_reg;
-	int i;
-
-	if ((table_id < 0) ||
-		(table_id >= MT8519_AFE_GASRC_IIR_TABLES))
-		return false;
-
-	if (gasrc_id < 0)
-		return false;
-
-	dev_dbg(afe->dev, "%s [%d] table_id %d\n",
-		__func__, gasrc_id, table_id);
-
-	table = &mt8519_afe_gasrc_iir_coeffs[table_id][0];
-
-	/* enable access for iir sram */
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con0;
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_COEFF_SRAM_CTRL,
-		GASRC_NEW_CON0_COEFF_SRAM_CTRL);
-
-	/* fill coeffs from addr 0 */
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con11;
-	regmap_write(afe->regmap, ctrl_reg, 0);
-
-	/* fill all coeffs */
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con10;
-	for (i = 0; i < IIR_NUMS; i++)
-		regmap_write(afe->regmap, ctrl_reg, table[i]);
-
-	/* disable access for iir sram */
-	ctrl_reg = gasrc_ctrl_reg[gasrc_id].con0;
-	regmap_update_bits(afe->regmap, ctrl_reg,
-		GASRC_NEW_CON0_COEFF_SRAM_CTRL, 0);
-
-	return true;
-}
-
-static bool mt8519_afe_load_gasrc_iir_coeff_table(struct mtk_base_afe *afe,
-	int gasrc_id, int input_rate, int output_rate)
-{
-	int table_id;
-
-	if (mt8519_afe_gasrc_found_iir_coeff_table_id(input_rate,
-			output_rate, &table_id)) {
-		return mt8519_afe_gasrc_fill_iir_coeff_table(afe,
-			gasrc_id, table_id);
-	}
-
-	return false;
-}
-
-static void mt8519_afe_adjust_gasrc_cali_cycles(struct mtk_base_afe *afe,
-	struct snd_soc_dai *dai, int fs_timing, unsigned int rate)
-{
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	unsigned int *cali_cycles;
-
-	if (gasrc_id < 0)
-		return;
-
-	cali_cycles = &(afe_priv->gasrc_data[gasrc_id].cali_cycles);
-
-	if (fs_timing == MT8519_FS_AMIC_1X_EN_ASYNC) {
-		switch (rate) {
-		case 8000:
-		case 16000:
-		case 32000:
-			*cali_cycles = 64;
-			break;
-		case 48000:
-			*cali_cycles = 48;
-			break;
-		default:
-			*cali_cycles = 64;
-			break;
-		}
-	}
-
-	dev_dbg(afe->dev, "%s [%d] cali_cycles %u\n",
-		__func__, gasrc_id, *cali_cycles);
-}
-
-static int mt8519_afe_configure_gasrc(struct mtk_base_afe *afe,
-	struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct snd_pcm_runtime * const runtime = substream->runtime;
-	unsigned int stream = substream->stream;
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	struct mt8519_gasrc_data *gasrc_data;
-	int mux;
-	int input_fs = 0, output_fs = 0;
-	int input_rate = 0, output_rate = 0;
-	int fix_input_rate = 0, fix_output_rate = 0;
-	unsigned int val = 0;
-	unsigned int mask = 0;
-	struct snd_soc_pcm_runtime *be = snd_soc_substream_to_rtd(substream);
-	struct snd_pcm_substream *paired_substream = NULL;
-	bool duplex;
-	bool *gasrc_op_freq_45m;
-	unsigned int *cali_cycles;
-
-	if (gasrc_id < 0)
-		return -EINVAL;
-
-	gasrc_data = &afe_priv->gasrc_data[gasrc_id];
-
-	mux = mt8519_afe_get_gasrc_mux_config(afe, gasrc_id, stream);
-	duplex = gasrc_data->duplex;
-	gasrc_op_freq_45m = &(gasrc_data->op_freq_45m);
-	cali_cycles = &(gasrc_data->cali_cycles);
-	fix_input_rate = gasrc_data->fix_input_rate;
-	fix_output_rate = gasrc_data->fix_output_rate;
-
-	dev_dbg(dai->dev, "%s [%d] %s fix_input_rate %d, fix_output_rate %d\n",
-		__func__, gasrc_id, PCM_STREAM_STR(substream->stream),
-		fix_input_rate, fix_output_rate);
-
-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		if (fix_input_rate) {
-			input_fs = mt8519_afe_fs_timing(fix_input_rate);
-			input_rate = fix_input_rate;
-		} else {
-			input_fs = mt8519_afe_fs_timing(runtime->rate);
-			input_rate = runtime->rate;
-		}
-		*gasrc_op_freq_45m = (input_rate % 8000);
-
-		if (fix_output_rate) {
-			output_fs = mt8519_afe_fs_timing(fix_output_rate);
-			output_rate = fix_output_rate;
-		} else {
-			if (duplex) {
-				paired_substream =
-					snd_soc_dpcm_get_substream(be,
-					SNDRV_PCM_STREAM_CAPTURE);
-				output_fs =
-					mt8519_afe_gasrc_get_output_fs(
-					paired_substream, dai->id,
-					paired_substream->runtime->rate);
-				output_rate =
-					mt8519_afe_gasrc_get_output_rate(
-					paired_substream, dai->id,
-					paired_substream->runtime->rate);
-			} else {
-				output_fs =
-					mt8519_afe_gasrc_get_output_fs(
-					substream, dai->id, runtime->rate);
-				output_rate =
-					mt8519_afe_gasrc_get_output_rate(
-					substream, dai->id, runtime->rate);
-			}
-		}
-	} else if (stream == SNDRV_PCM_STREAM_CAPTURE) {
-		if (fix_output_rate) {
-			output_fs = mt8519_afe_fs_timing(fix_output_rate);
-			output_rate = fix_output_rate;
-		} else {
-			output_fs = mt8519_afe_fs_timing(runtime->rate);
-			output_rate = runtime->rate;
-		}
-		*gasrc_op_freq_45m = (output_rate % 8000);
-
-		if (fix_input_rate) {
-			input_fs = mt8519_afe_fs_timing(fix_input_rate);
-			input_rate = fix_input_rate;
-		} else {
-			if (duplex) {
-				paired_substream =
-					snd_soc_dpcm_get_substream(be,
-					SNDRV_PCM_STREAM_PLAYBACK);
-				input_fs =
-					mt8519_afe_gasrc_get_input_fs(
-					paired_substream, dai->id,
-					paired_substream->runtime->rate);
-				input_rate =
-					mt8519_afe_gasrc_get_input_rate(
-					paired_substream, dai->id,
-					paired_substream->runtime->rate);
-			} else {
-				input_fs =
-					mt8519_afe_gasrc_get_input_fs(
-					substream, dai->id, runtime->rate);
-				input_rate =
-					mt8519_afe_gasrc_get_input_rate(
-					substream, dai->id, runtime->rate);
-			}
-		}
-	}
-
-	dev_dbg(dai->dev, "%s [%d] %s input_fs 0x%x, output_fs 0x%x\n",
-		__func__, gasrc_id, PCM_STREAM_STR(substream->stream),
-		input_fs, output_fs);
-	dev_dbg(dai->dev, "%s [%d] %s input_rate %d, output_rate %d\n",
-		__func__, gasrc_id, PCM_STREAM_STR(substream->stream),
-		input_rate, output_rate);
-	dev_dbg(dai->dev, "%s [%d] %s gasrc_op_freq_45m %d\n",
-		__func__, gasrc_id, PCM_STREAM_STR(substream->stream),
-		*gasrc_op_freq_45m);
-
-	if (mt8519_afe_load_gasrc_iir_coeff_table(afe, gasrc_id,
-			input_rate, output_rate)) {
-		mt8519_afe_gasrc_enable_iir(afe, gasrc_id);
-		gasrc_data->iir_on = true;
-	} else {
-		mt8519_afe_gasrc_disable_iir(afe, gasrc_id);
-		gasrc_data->iir_on = false;
-	}
-
-	/* INT_ADDA ADC (RX Tracking of 26m) */
-	if (stream == SNDRV_PCM_STREAM_CAPTURE)
-		mt8519_afe_adjust_gasrc_cali_cycles(afe, dai,
-			input_fs, output_rate);
-
-	mt8519_afe_gasrc_set_input_fs(afe, dai, input_fs);
-	mt8519_afe_gasrc_set_output_fs(afe, dai, output_fs);
-
-	gasrc_data->cali_tx = false;
-	gasrc_data->cali_rx = false;
-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		if (mt8519_afe_gasrc_is_tx_tracking(output_fs))
-			gasrc_data->cali_tx = true;
-		else
-			gasrc_data->cali_tx = false;
-	} else if (stream == SNDRV_PCM_STREAM_CAPTURE) {
-		if (mt8519_afe_gasrc_is_rx_tracking(input_fs))
-			gasrc_data->cali_rx = true;
-		else
-			gasrc_data->cali_rx = false;
-
-		gasrc_data->cali_tx = false;
-	}
-
-	dev_dbg(dai->dev, "%s [%d] %s cali_tx %d, cali_rx %d\n",
-		__func__, gasrc_id, PCM_STREAM_STR(substream->stream),
-		gasrc_data->cali_tx, gasrc_data->cali_rx);
-
-	switch (mux) {
-	case MUX_GASRC_8CH:
-	case MUX_GASRC_6CH:
-	case MUX_GASRC_4CH:
-		gasrc_data->one_heart = true;
-		break;
-	case MUX_GASRC_2CH:
-		gasrc_data->one_heart = false;
-		break;
-	default:
-		gasrc_data->one_heart = false;
-		break;
-	}
-
-	if (gasrc_data->one_heart && (gasrc_id != MT8519_GASRC0))
-		regmap_update_bits(afe->regmap, gasrc_ctrl_reg[gasrc_id].con0,
-			GASRC_NEW_CON0_ONE_HEART, GASRC_NEW_CON0_ONE_HEART);
-
-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		mt8519_afe_gasrc_set_tx_mode_fs(afe,
-			dai, input_rate, output_rate);
-		if (gasrc_data->cali_tx) {
-			mt8519_afe_gasrc_sel_cali_clk(afe,
-				dai, *gasrc_op_freq_45m);
-			mt8519_afe_gasrc_sel_lrck(afe, dai, output_fs);
-		}
-	} else if (stream == SNDRV_PCM_STREAM_CAPTURE) {
-		mt8519_afe_gasrc_set_rx_mode_fs(afe,
-			dai, input_rate, output_rate);
-		if (gasrc_data->cali_rx) {
-			mt8519_afe_gasrc_sel_cali_clk(afe,
-				dai, *gasrc_op_freq_45m);
-			mt8519_afe_gasrc_sel_lrck(afe, dai, input_fs);
-		}
-	}
-
-	if (gasrc_data->cali_tx || gasrc_data->cali_rx) {
-
-		val = (*gasrc_op_freq_45m) ?
-			GASRC_NEW_CON7_FREQ_CALC_DENOMINATOR_45M :
-			GASRC_NEW_CON7_FREQ_CALC_DENOMINATOR_49M;
-		mask = GASRC_NEW_CON7_FREQ_CALC_DENOMINATOR_MASK;
-		regmap_update_bits(afe->regmap, gasrc_ctrl_reg[gasrc_id].con7,
-			mask, val);
-
-		val = GASRC_NEW_CON6_FREQ_CALI_CYCLE(*cali_cycles) |
-				GASRC_NEW_CON6_COMP_FREQ_RES_EN |
-				GASRC_NEW_CON6_FREQ_CALI_BP_DGL |
-				GASRC_NEW_CON6_CALI_USE_FREQ_OUT |
-				GASRC_NEW_CON6_FREQ_CALI_AUTO_RESTART;
-		mask = GASRC_NEW_CON6_FREQ_CALI_CYCLE_MASK |
-				GASRC_NEW_CON6_COMP_FREQ_RES_EN |
-				GASRC_NEW_CON6_FREQ_CALI_BP_DGL |
-				GASRC_NEW_CON6_CALI_USE_FREQ_OUT |
-				GASRC_NEW_CON6_FREQ_CALI_AUTO_RESTART;
-
-		regmap_update_bits(afe->regmap, gasrc_ctrl_reg[gasrc_id].con6,
-			mask, val);
-	}
-
-	return 0;
-}
-
-static int mt8519_afe_enable_gasrc(struct snd_soc_dai *dai, int stream)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	struct mt8519_gasrc_data *gasrc_data;
-	unsigned int ctrl_reg = 0;
-	unsigned int val = 0;
-	int ret = 0, counter;
-	bool re_enable = false;
-
-	if (gasrc_id < 0)
-		return -EINVAL;
-
-	gasrc_data = &afe_priv->gasrc_data[gasrc_id];
-
-	if (gasrc_data->re_enable[stream]) {
-		re_enable = true;
-		gasrc_data->re_enable[stream] = false;
-	}
-
-	counter = atomic_add_return(1, &gasrc_data->ref_cnt);
-	if (counter != 1 && !re_enable)
-		return 0;
-
-	dev_dbg(dai->dev, "%s [%d] one_heart %d re_enable %d\n",
-		__func__, gasrc_id, gasrc_data->one_heart, re_enable);
-
-	if (gasrc_data->cali_tx || gasrc_data->cali_rx) {
-		if (gasrc_data->one_heart)
-			ctrl_reg = gasrc_ctrl_reg[MT8519_GASRC0].con6;
-		else
-			ctrl_reg = gasrc_ctrl_reg[gasrc_id].con6;
-
-		val = GASRC_NEW_CON6_CALI_EN;
-		regmap_update_bits(afe->regmap, ctrl_reg, val, val);
-
-		val = GASRC_NEW_CON6_AUTO_TUNE_FREQ2 |
-				GASRC_NEW_CON6_AUTO_TUNE_FREQ3;
-		regmap_update_bits(afe->regmap, ctrl_reg, val, val);
-	}
-
-	if (gasrc_data->one_heart)
-		ctrl_reg = gasrc_ctrl_reg[MT8519_GASRC0].con0;
-	else
-		ctrl_reg = gasrc_ctrl_reg[gasrc_id].con0;
-
-	val = GASRC_NEW_CON0_ASM_ON;
-	regmap_update_bits(afe->regmap, ctrl_reg, val, val);
-
-	return ret;
-}
-
-static int mt8519_afe_disable_gasrc(struct snd_soc_dai *dai, bool directly)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	struct mt8519_gasrc_data *gasrc_data;
-	unsigned int ctrl_reg = 0;
-	unsigned int val = 0;
-	int ret = 0, counter;
-
-	if (gasrc_id < 0)
-		return -EINVAL;
-
-	gasrc_data = &afe_priv->gasrc_data[gasrc_id];
-
-	if (!directly) {
-		counter = atomic_sub_return(1, &gasrc_data->ref_cnt);
-		if (counter < 0) {
-			atomic_add(1, &gasrc_data->ref_cnt);
-			return 0;
-		} else if (counter > 0)
-			return 0;
-	}
-
-	dev_dbg(dai->dev, "%s [%d] one_heart %d directly %d\n",
-		__func__, gasrc_id, gasrc_data->one_heart, directly);
-
-	if (gasrc_data->one_heart)
-		ctrl_reg = gasrc_ctrl_reg[MT8519_GASRC0].con0;
-	else
-		ctrl_reg = gasrc_ctrl_reg[gasrc_id].con0;
-
-	val = GASRC_NEW_CON0_ASM_ON;
-	regmap_update_bits(afe->regmap, ctrl_reg, val, 0);
-
-	if (gasrc_data->cali_tx || gasrc_data->cali_rx) {
-		if (gasrc_data->one_heart)
-			ctrl_reg = gasrc_ctrl_reg[MT8519_GASRC0].con6;
-		else
-			ctrl_reg = gasrc_ctrl_reg[gasrc_id].con6;
-
-		val = GASRC_NEW_CON6_CALI_EN;
-		regmap_update_bits(afe->regmap, ctrl_reg, val, 0);
-	}
-
-	if (gasrc_data->iir_on)
-		mt8519_afe_gasrc_disable_iir(afe, gasrc_id);
-
-	return ret;
-}
-
-static int mt8519_afe_gasrc_startup(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-
-	dev_info(dai->dev, "%s [%d] %s\n", __func__,
-		gasrc_id, PCM_STREAM_STR(substream->stream));
-
-	mt8519_afe_enable_main_clk(afe);
-
-	mt8519_afe_enable_clk(afe, afe_priv->clocks[MT8519_CLK_FASM_L]);
-	mt8519_afe_enable_clk(afe, afe_priv->clocks[MT8519_CLK_FASM_M]);
-	mt8519_afe_enable_clk(afe, afe_priv->clocks[MT8519_CLK_FASM_H]);
-
-	switch (gasrc_id) {
-	case MT8519_GASRC0:
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_GASRC0);
-		break;
-	case MT8519_GASRC1:
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_GASRC1);
-		break;
-	case MT8519_GASRC2:
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_GASRC2);
-		break;
-	case MT8519_GASRC3:
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_GASRC3);
-		break;
-	default:
-		break;
-	}
-
-	return 0;
-}
-
-static void mt8519_afe_gasrc_shutdown(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	struct mt8519_gasrc_data *gasrc_data;
-
-	if (gasrc_id < 0)
-		return;
-
-	gasrc_data = &afe_priv->gasrc_data[gasrc_id];
-
-	dev_info(dai->dev, "%s [%d] %s\n", __func__,
-		gasrc_id, PCM_STREAM_STR(substream->stream));
-
-	gasrc_data->re_enable[substream->stream] = false;
-
-	switch (gasrc_id) {
-	case MT8519_GASRC0:
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_GASRC0);
-		break;
-	case MT8519_GASRC1:
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_GASRC1);
-		break;
-	case MT8519_GASRC2:
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_GASRC2);
-		break;
-	case MT8519_GASRC3:
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_GASRC3);
-		break;
-	default:
-		break;
-	}
-
-	mt8519_afe_disable_clk(afe, afe_priv->clocks[MT8519_CLK_FASM_H]);
-	mt8519_afe_disable_clk(afe, afe_priv->clocks[MT8519_CLK_FASM_M]);
-	mt8519_afe_disable_clk(afe, afe_priv->clocks[MT8519_CLK_FASM_L]);
-
-	mt8519_afe_disable_main_clk(afe);
-}
-
-static int mt8519_afe_gasrc_prepare(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const int gasrc_id = mt8519_dai_num_to_gasrc(dai->id);
-	struct mt8519_gasrc_data *gasrc_data;
-	int counter;
-
-	if (gasrc_id < 0)
-		return -EINVAL;
-
-	gasrc_data = &afe_priv->gasrc_data[gasrc_id];
-
-	gasrc_data->duplex = false;
-	gasrc_data->op_freq_45m = false;
-	gasrc_data->cali_cycles = 64;
-	gasrc_data->re_enable[substream->stream] = false;
-
-	counter = atomic_read(&gasrc_data->ref_cnt);
-
-	if (snd_soc_dai_stream_active(dai, SNDRV_PCM_STREAM_CAPTURE) &&
-	    snd_soc_dai_stream_active(dai, SNDRV_PCM_STREAM_PLAYBACK))
-		gasrc_data->duplex = true;
-
-	dev_info(dai->dev, "%s [%d] %s duplex %d\n", __func__,
-		gasrc_id, PCM_STREAM_STR(substream->stream),
-		gasrc_data->duplex);
-
-	if (gasrc_data->duplex && counter > 0) {
-		mt8519_afe_disable_gasrc(dai, true);
-		gasrc_data->re_enable[substream->stream] = true;
-	}
-
-	mt8519_afe_reset_gasrc(afe, dai);
-	mt8519_afe_clear_gasrc(afe, dai);
-	mt8519_afe_gasrc_use_sel(afe, dai, true);
-	mt8519_afe_configure_gasrc(afe, substream, dai);
-
-	return 0;
-}
-
-static int mt8519_afe_gasrc_trigger(struct snd_pcm_substream *substream,
-	int cmd, struct snd_soc_dai *dai)
-{
-	int ret = 0;
-
-	dev_dbg(dai->dev, "%s [%d] %s cmd %d\n", __func__,
-		mt8519_dai_num_to_gasrc(dai->id),
-		PCM_STREAM_STR(substream->stream), cmd);
-
-	switch (cmd) {
-	case SNDRV_PCM_TRIGGER_START:
-	case SNDRV_PCM_TRIGGER_RESUME:
-		ret = mt8519_afe_enable_gasrc(dai, substream->stream);
-		break;
-	case SNDRV_PCM_TRIGGER_STOP:
-	case SNDRV_PCM_TRIGGER_SUSPEND:
-		ret = mt8519_afe_disable_gasrc(dai, false);
-		break;
-	default:
-		break;
-	}
-
-	return ret;
-}
-
-static int mt8519_afe_configure_multi_in(struct mtk_base_afe *afe,
-	unsigned int channels,
-	unsigned int bit_width,
-	unsigned int period_size,
-	bool spdif_input)
-{
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct mt8519_multi_in_data *multi_in = &afe_priv->multi_in_data;
-	unsigned int val;
-	unsigned int period_bytes;
-
-	val = AFE_MPHONE_MULTI_CON0_SDATA0_SEL(0) |
-	      AFE_MPHONE_MULTI_CON0_SDATA1_SEL(1) |
-	      AFE_MPHONE_MULTI_CON0_SDATA2_SEL(2) |
-	      AFE_MPHONE_MULTI_CON0_SDATA3_SEL(3);
-
-	if (spdif_input) {
-		if (bit_width == 32) {
-			val |= AFE_MPHONE_MULTI_CON0_24BIT_DATA;
-
-			period_bytes = period_size * 4 * channels;
-		} else if (bit_width == 24) {
-			val |= AFE_MPHONE_MULTI_CON0_24BIT_DATA;
-
-			period_bytes = period_size * 3 * channels;
-		} else {
-			val |= AFE_MPHONE_MULTI_CON0_16BIT_DATA |
-			       AFE_MPHONE_MULTI_CON0_16BIT_SWAP;
-
-			period_bytes = period_size * 4 * channels;
-		}
-	} else {
-		if (bit_width == 24) {
-			val |= AFE_MPHONE_MULTI_CON0_24BIT_DATA;
-
-			period_bytes = period_size * 3 * channels;
-		} else {
-			val |= AFE_MPHONE_MULTI_CON0_16BIT_DATA;
-
-			period_bytes = period_size * 4 * channels;
-		}
-	}
-
-	if (period_bytes >= 1024) {
-		val |= AFE_MPHONE_MULTI_CON0_256DWORD_PERIOD;
-
-		multi_in->period_update_bytes = 1024;
-	} else if (period_bytes >= 512) {
-		val |= AFE_MPHONE_MULTI_CON0_128DWORD_PERIOD;
-
-		multi_in->period_update_bytes = 512;
-	} else if (period_bytes >= 256) {
-		val |= AFE_MPHONE_MULTI_CON0_64DWORD_PERIOD;
-
-		multi_in->period_update_bytes = 256;
-	} else {
-		val |= AFE_MPHONE_MULTI_CON0_32DWORD_PERIOD;
-
-		multi_in->period_update_bytes = 128;
-	}
-
-	multi_in->notify_irq_count = period_bytes /
-		multi_in->period_update_bytes;
-
-	regmap_update_bits(afe->regmap, AFE_MPHONE_MULTI_CON0,
-			   AFE_MPHONE_MULTI_CON0_SET_MASK, val);
-
-	val = AFE_MPHONE_MULTI_CON1_CH_NUM(channels) |
-	      AFE_MPHONE_MULTI_CON1_BIT_NUM(bit_width) |
-	      AFE_MPHONE_MULTI_CON1_SYNC_ON;
-
-	if (spdif_input) {
-		if (bit_width == 32) {
-			val |= AFE_MPHONE_MULTI_CON1_NON_COMPACT_MODE |
-			       AFE_MPHONE_MULTI_CON1_24BIT_SWAP_BYPASS |
-			       AFE_MPHONE_MULTI_CON1_LRCK_32_CYCLE;
-		} else if (bit_width == 24) {
-			val |= AFE_MPHONE_MULTI_CON1_COMPACT_MODE |
-			       AFE_MPHONE_MULTI_CON1_24BIT_SWAP_BYPASS |
-			       AFE_MPHONE_MULTI_CON1_LRCK_32_CYCLE;
-		} else {
-			val |= AFE_MPHONE_MULTI_CON1_NON_COMPACT_MODE |
-			       AFE_MPHONE_MULTI_CON1_LRCK_32_CYCLE;
-		}
-	} else {
-		val |= AFE_MPHONE_MULTI_CON1_HBR_MODE;
-
-		if (bit_width == 32) {
-			val |= AFE_MPHONE_MULTI_CON1_NON_COMPACT_MODE |
-			       AFE_MPHONE_MULTI_CON1_LRCK_32_CYCLE;
-		} else if (bit_width == 24) {
-			val |= AFE_MPHONE_MULTI_CON1_COMPACT_MODE |
-			       AFE_MPHONE_MULTI_CON1_24BIT_SWAP_BYPASS |
-			       AFE_MPHONE_MULTI_CON1_LRCK_32_CYCLE;
-		} else {
-			val |= AFE_MPHONE_MULTI_CON1_NON_COMPACT_MODE |
-			       AFE_MPHONE_MULTI_CON1_LRCK_16_CYCLE;
-		}
-
-		if (multi_in->format == MT8519_MULTI_IN_FORMAT_I2S) {
-			val |= AFE_MPHONE_MULTI_CON1_DELAY_DATA |
-			       AFE_MPHONE_MULTI_CON1_LEFT_ALIGN;
-		} else if (multi_in->format == MT8519_MULTI_IN_FORMAT_LJ) {
-			val |= AFE_MPHONE_MULTI_CON1_LEFT_ALIGN |
-			       AFE_MPHONE_MULTI_CON1_LRCK_INV;
-		} else if (multi_in->format == MT8519_MULTI_IN_FORMAT_RJ) {
-			val |= AFE_MPHONE_MULTI_CON1_LRCK_INV;
-		}
-
-		if (multi_in->bck_inv)
-			val ^= AFE_MPHONE_MULTI_CON1_BCK_INV;
-
-		if (multi_in->lrck_inv)
-			val ^= AFE_MPHONE_MULTI_CON1_LRCK_INV;
-	}
-
-	regmap_update_bits(afe->regmap, AFE_MPHONE_MULTI_CON1,
-			   AFE_MPHONE_MULTI_CON1_SET_MASK, val);
-
-	multi_in->current_irq_count = 0;
-
-	return 0;
-}
-
-static int mt8519_afe_enable_multi_in(struct mtk_base_afe *afe)
-{
-	regmap_update_bits(afe->regmap, AFE_MPHONE_MULTI_CON0,
-			   AFE_MPHONE_MULTI_CON0_EN,
-			   AFE_MPHONE_MULTI_CON0_EN);
-
-	return 0;
-}
-
-static int mt8519_afe_disable_multi_in(struct mtk_base_afe *afe)
-{
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-
-	regmap_update_bits(afe->regmap, AFE_MPHONE_MULTI_CON0,
-			   AFE_MPHONE_MULTI_CON0_EN, 0x0);
-
-	afe_priv->multi_in_data.current_irq_count = 0;
-
-	return 0;
-}
-
-static int mt8519_afe_spdif_in_startup(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s\n", __func__);
-
-	mt8519_afe_enable_main_clk(afe);
-
-	return 0;
-}
-
-static void mt8519_afe_spdif_in_shutdown(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s\n", __func__);
-
-	mt8519_afe_disable_main_clk(afe);
-}
-
-static int mt8519_afe_spdif_in_prepare(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct snd_pcm_runtime * const runtime = substream->runtime;
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	int ret = 0;
-
-	dev_dbg(dai->dev, "%s ch:%d bits:%d period_size:%lu\n",
-		__func__, dai->symmetric_channels, dai->symmetric_sample_bits,
-		runtime->period_size);
-
-	ret = mt8519_afe_configure_multi_in(afe,
-					    dai->symmetric_channels,
-					    dai->symmetric_sample_bits,
-					    runtime->period_size,
-					    true);
-
-	return ret;
-}
-
-static int mt8519_afe_spdif_in_trigger(struct snd_pcm_substream *substream,
-	int cmd, struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s cmd %d\n", __func__, cmd);
-
-	switch (cmd) {
-	case SNDRV_PCM_TRIGGER_START:
-	case SNDRV_PCM_TRIGGER_RESUME:
-		mt8519_afe_enable_multi_in(afe);
-		break;
-	case SNDRV_PCM_TRIGGER_STOP:
-	case SNDRV_PCM_TRIGGER_SUSPEND:
-		mt8519_afe_disable_multi_in(afe);
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
-static int mt8519_afe_multi_in_startup(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s\n", __func__);
-
-	mt8519_afe_enable_main_clk(afe);
-
-	snd_pcm_hw_constraint_step(substream->runtime, 0,
-				   SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 128);
-
-	mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_MULTI_IN);
-
-	return 0;
-}
-
-static void mt8519_afe_multi_in_shutdown(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s\n", __func__);
-
-	mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_MULTI_IN);
-	mt8519_afe_disable_main_clk(afe);
-}
-
-static int mt8519_afe_multi_in_prepare(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
-{
-	struct snd_pcm_runtime * const runtime = substream->runtime;
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	int ret = 0;
-
-	dev_dbg(dai->dev, "%s ch:%d bits:%d period_size:%lu\n",
-		__func__, dai->symmetric_channels, dai->symmetric_sample_bits,
-		runtime->period_size);
-
-	ret = mt8519_afe_configure_multi_in(afe,
-					    dai->symmetric_channels,
-					    dai->symmetric_sample_bits,
-					    runtime->period_size,
-					    false);
-
-	return ret;
-}
-
-static int mt8519_afe_multi_in_set_fmt(struct snd_soc_dai *dai,
-	unsigned int fmt)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-
-	dev_dbg(dai->dev, "%s fmt 0x%x\n", __func__, fmt);
-
-	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
-	case SND_SOC_DAIFMT_I2S:
-		afe_priv->multi_in_data.format = MT8519_MULTI_IN_FORMAT_I2S;
-		break;
-	case SND_SOC_DAIFMT_LEFT_J:
-		afe_priv->multi_in_data.format = MT8519_MULTI_IN_FORMAT_LJ;
-		break;
-	case SND_SOC_DAIFMT_RIGHT_J:
-		afe_priv->multi_in_data.format = MT8519_MULTI_IN_FORMAT_RJ;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
-	case SND_SOC_DAIFMT_NB_NF:
-		afe_priv->multi_in_data.bck_inv = false;
-		afe_priv->multi_in_data.lrck_inv = false;
-		break;
-	case SND_SOC_DAIFMT_NB_IF:
-		afe_priv->multi_in_data.bck_inv = false;
-		afe_priv->multi_in_data.lrck_inv = true;
-		break;
-	case SND_SOC_DAIFMT_IB_NF:
-		afe_priv->multi_in_data.bck_inv = true;
-		afe_priv->multi_in_data.lrck_inv = false;
-		break;
-	case SND_SOC_DAIFMT_IB_IF:
-		afe_priv->multi_in_data.bck_inv = true;
-		afe_priv->multi_in_data.lrck_inv = true;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
-static int mt8519_afe_multi_in_trigger(struct snd_pcm_substream *substream,
-	int cmd, struct snd_soc_dai *dai)
-{
-	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-
-	dev_dbg(dai->dev, "%s cmd %d\n", __func__, cmd);
-
-	switch (cmd) {
-	case SNDRV_PCM_TRIGGER_START:
-	case SNDRV_PCM_TRIGGER_RESUME:
-		mt8519_afe_enable_multi_in(afe);
-		break;
-	case SNDRV_PCM_TRIGGER_STOP:
-	case SNDRV_PCM_TRIGGER_SUSPEND:
-		mt8519_afe_disable_multi_in(afe);
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
 static int mt8519_afe_handle_etdm_force_on(struct mtk_base_afe *afe,
 	bool probe);
 
@@ -5537,47 +2057,6 @@ static const struct snd_soc_dai_ops mt8519_afe_etdm2_ops = {
 	.set_fmt	= mt8519_afe_etdm_set_fmt,
 	.set_tdm_slot	= mt8519_afe_etdm_set_tdm_slot,
 	.set_sysclk	= mt8519_afe_etdm_set_sysclk,
-};
-
-static const struct snd_soc_dai_ops mt8519_afe_pcm1_ops = {
-	.startup	= mt8519_afe_pcm1_startup,
-	.shutdown	= mt8519_afe_pcm1_shutdown,
-	.prepare	= mt8519_afe_pcm1_prepare,
-	.set_fmt	= mt8519_afe_pcm1_set_fmt,
-};
-
-static const struct snd_soc_dai_ops mt8519_afe_dmic_ops = {
-	.startup	= mt8519_afe_dmic_startup,
-	.shutdown	= mt8519_afe_dmic_shutdown,
-	.prepare	= mt8519_afe_dmic_prepare,
-};
-
-static const struct snd_soc_dai_ops mt8519_afe_int_adda_ops = {
-	.startup	= mt8519_afe_int_adda_startup,
-	.shutdown	= mt8519_afe_int_adda_shutdown,
-	.prepare	= mt8519_afe_int_adda_prepare,
-};
-
-static const struct snd_soc_dai_ops mt8519_afe_gasrc_ops = {
-	.startup	= mt8519_afe_gasrc_startup,
-	.shutdown	= mt8519_afe_gasrc_shutdown,
-	.prepare	= mt8519_afe_gasrc_prepare,
-	.trigger	= mt8519_afe_gasrc_trigger,
-};
-
-static const struct snd_soc_dai_ops mt8519_afe_spdif_in_ops = {
-	.startup	= mt8519_afe_spdif_in_startup,
-	.shutdown	= mt8519_afe_spdif_in_shutdown,
-	.prepare	= mt8519_afe_spdif_in_prepare,
-	.trigger	= mt8519_afe_spdif_in_trigger,
-};
-
-static const struct snd_soc_dai_ops mt8519_afe_multi_in_ops = {
-	.startup	= mt8519_afe_multi_in_startup,
-	.shutdown	= mt8519_afe_multi_in_shutdown,
-	.prepare	= mt8519_afe_multi_in_prepare,
-	.set_fmt	= mt8519_afe_multi_in_set_fmt,
-	.trigger	= mt8519_afe_multi_in_trigger,
 };
 
 static struct snd_soc_dai_driver mt8519_afe_pcm_dais[] = {
@@ -5767,212 +2246,12 @@ static struct snd_soc_dai_driver mt8519_afe_pcm_dais[] = {
 		},
 		.ops = &mt8519_afe_etdm2_ops,
 	}, {
-	/* BE DAIs */
-		.name = "PCM1",
-		.id = MT8519_AFE_IO_PCM1,
-		.playback = {
-			.stream_name = "PCM1 Playback",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000 |
-				 SNDRV_PCM_RATE_16000 |
-				 SNDRV_PCM_RATE_32000 |
-				 SNDRV_PCM_RATE_48000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.capture = {
-			.stream_name = "PCM1 Capture",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000 |
-				 SNDRV_PCM_RATE_16000 |
-				 SNDRV_PCM_RATE_32000 |
-				 SNDRV_PCM_RATE_48000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.ops = &mt8519_afe_pcm1_ops,
-		.symmetric_rate = 1,
-		.symmetric_sample_bits = 1,
-	}, {
-	/* BE DAIs */
 		.name = "VIRTUAL_DL_SRC",
 		.id = MT8519_AFE_IO_VIRTUAL_DL_SRC,
 		.capture = {
 			.stream_name = "VIRTUAL_DL_SRC",
 			.channels_min = 1,
 			.channels_max = 16,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-	}, {
-	/* BE DAIs */
-		.name = "DMIC",
-		.id = MT8519_AFE_IO_DMIC,
-		.capture = {
-			.stream_name = "DMIC Capture",
-			.channels_min = 1,
-			.channels_max = 8,
-			.rates = SNDRV_PCM_RATE_8000 |
-				 SNDRV_PCM_RATE_16000 |
-				 SNDRV_PCM_RATE_32000 |
-				 SNDRV_PCM_RATE_48000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.ops = &mt8519_afe_dmic_ops,
-	}, {
-	/* BE DAIs */
-		.name = "INT ADDA",
-		.id = MT8519_AFE_IO_INT_ADDA,
-		.playback = {
-			.stream_name = "INT ADDA Playback",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000_48000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.capture = {
-			.stream_name = "INT ADDA Capture",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000 |
-				 SNDRV_PCM_RATE_16000 |
-				 SNDRV_PCM_RATE_32000 |
-				 SNDRV_PCM_RATE_48000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.ops = &mt8519_afe_int_adda_ops,
-	}, {
-	/* BE DAIs */
-		.name = "GASRC0",
-		.id = MT8519_AFE_IO_GASRC0,
-		.playback = {
-			.stream_name = "GASRC0 Playback",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.capture = {
-			.stream_name = "GASRC0 Capture",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.ops = &mt8519_afe_gasrc_ops,
-	}, {
-	/* BE DAIs */
-		.name = "GASRC1",
-		.id = MT8519_AFE_IO_GASRC1,
-		.playback = {
-			.stream_name = "GASRC1 Playback",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.capture = {
-			.stream_name = "GASRC1 Capture",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.ops = &mt8519_afe_gasrc_ops,
-	}, {
-	/* BE DAIs */
-		.name = "GASRC2",
-		.id = MT8519_AFE_IO_GASRC2,
-		.playback = {
-			.stream_name = "GASRC2 Playback",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.capture = {
-			.stream_name = "GASRC2 Capture",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.ops = &mt8519_afe_gasrc_ops,
-	}, {
-	/* BE DAIs */
-		.name = "GASRC3",
-		.id = MT8519_AFE_IO_GASRC3,
-		.playback = {
-			.stream_name = "GASRC3 Playback",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.capture = {
-			.stream_name = "GASRC3 Capture",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.ops = &mt8519_afe_gasrc_ops,
-	}, {
-	/* BE DAIs */
-		.name = "SPDIF_IN",
-		.id = MT8519_AFE_IO_SPDIF_IN,
-		.capture = {
-			.stream_name = "SPDIF Capture",
-			.channels_min = 1,
-			.channels_max = 2,
-			.rates = SNDRV_PCM_RATE_32000 |
-				 SNDRV_PCM_RATE_44100 |
-				 SNDRV_PCM_RATE_48000 |
-				 SNDRV_PCM_RATE_88200 |
-				 SNDRV_PCM_RATE_96000 |
-				 SNDRV_PCM_RATE_176400 |
-				 SNDRV_PCM_RATE_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S24_3LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.ops = &mt8519_afe_spdif_in_ops,
-	}, {
-	/* BE DAIs */
-		.name = "MULTI_IN",
-		.id = MT8519_AFE_IO_MULTI_IN,
-		.capture = {
-			.stream_name = "MULTI Capture",
-			.channels_min = 1,
-			.channels_max = 8,
-			.rates = SNDRV_PCM_RATE_8000_192000,
-			.formats = SNDRV_PCM_FMTBIT_S16_LE |
-				   SNDRV_PCM_FMTBIT_S24_3LE |
-				   SNDRV_PCM_FMTBIT_S32_LE,
-		},
-		.ops = &mt8519_afe_multi_in_ops,
-	}, {
-	/* BE DAIs */
-		.name = "GASRC2_VIRTUAL",
-		.id = MT8519_AFE_IO_VIRTUAL_GASRC2,
-		.capture = {
-			.stream_name = "GASRC2_VIRTUAL",
-			.channels_min = 1,
-			.channels_max = 2,
 			.rates = SNDRV_PCM_RATE_8000_192000,
 			.formats = SNDRV_PCM_FMTBIT_S16_LE |
 				   SNDRV_PCM_FMTBIT_S32_LE,
@@ -6016,30 +2295,12 @@ static int mt8519_snd_soc_dapm_put_enum_double(struct snd_kcontrol *kcontrol,
 	return ret;
 }
 
-static const struct snd_kcontrol_new mt8519_afe_o00_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I00 Switch", AFE_CONN0, 0, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o01_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I01 Switch", AFE_CONN1, 1, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o02_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I02 Switch", AFE_CONN2, 2, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o03_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I03 Switch", AFE_CONN3, 3, 1, 0),
-};
-
 static const struct snd_kcontrol_new mt8519_afe_o04_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("I20 Switch", AFE_CONN4, 20, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN4, 22, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I24 Switch", AFE_CONN4, 24, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I26 Switch", AFE_CONN4, 26, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I28 Switch", AFE_CONN4, 28, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN4_1, 0, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I36 Switch", AFE_CONN4_1, 4, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN4_1, 8, 1, 0),
 };
 
@@ -6049,183 +2310,96 @@ static const struct snd_kcontrol_new mt8519_afe_o05_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("I25 Switch", AFE_CONN5, 25, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I27 Switch", AFE_CONN5, 27, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I29 Switch", AFE_CONN5, 29, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN5_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I37 Switch", AFE_CONN5_1, 5, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I41 Switch", AFE_CONN5_1, 9, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o06_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("I24 Switch", AFE_CONN6, 24, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I34 Switch", AFE_CONN6_1, 2, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o07_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("I25 Switch", AFE_CONN7, 25, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I35 Switch", AFE_CONN7_1, 3, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o08_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("I26 Switch", AFE_CONN8, 26, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I36 Switch", AFE_CONN8_1, 4, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o09_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("I27 Switch", AFE_CONN9, 27, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I37 Switch", AFE_CONN9_1, 5, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o10_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("I28 Switch", AFE_CONN10, 28, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN10_1, 6, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o11_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("I29 Switch", AFE_CONN11, 29, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN11_1, 7, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o12_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I10 Switch", AFE_CONN12, 10, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I18 Switch", AFE_CONN12, 18, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I20 Switch", AFE_CONN12, 20, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN12, 22, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN12_1, 0, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I60 Switch", AFE_CONN12_1, 28, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o13_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I11 Switch", AFE_CONN13, 11, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I19 Switch", AFE_CONN13, 19, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I21 Switch", AFE_CONN13, 21, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN13, 23, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN13_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I61 Switch", AFE_CONN13_1, 29, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o14_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN14, 4, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN14, 12, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN14_1, 0, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN14_1, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I60 Switch", AFE_CONN14_1, 28, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o15_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN15, 5, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN15, 13, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN15_1, 1, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN15_1, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I61 Switch", AFE_CONN15_1, 29, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o16_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN16, 4, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN16, 12, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN16_1, 0, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN16_1, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I60 Switch", AFE_CONN16_1, 28, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o17_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN17, 5, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN17, 13, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN17_1, 1, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN17_1, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I61 Switch", AFE_CONN17_1, 29, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o18_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN18, 4, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN18, 12, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN18_1, 6, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN18_1, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I60 Switch", AFE_CONN18_1, 28, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o19_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN19, 5, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN19, 13, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN19_1, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN19_1, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I61 Switch", AFE_CONN19_1, 29, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o20_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I20 Switch", AFE_CONN20, 20, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I21 Switch", AFE_CONN20, 21, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN20, 22, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN20, 23, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I24 Switch", AFE_CONN20, 24, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I26 Switch", AFE_CONN20, 26, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I28 Switch", AFE_CONN20, 28, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I36 Switch", AFE_CONN20_1, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN20_1, 6, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN20_1, 8, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I41 Switch", AFE_CONN20_1, 9, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o21_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I20 Switch", AFE_CONN21, 20, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I21 Switch", AFE_CONN21, 21, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN21, 22, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN21, 23, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I25 Switch", AFE_CONN21, 25, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I27 Switch", AFE_CONN21, 27, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I29 Switch", AFE_CONN21, 29, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I37 Switch", AFE_CONN21_1, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN21_1, 7, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN21_1, 8, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I41 Switch", AFE_CONN21_1, 9, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o26_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN26, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN26, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I06 Switch", AFE_CONN26, 6, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I07 Switch", AFE_CONN26, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN26, 12, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN26_1, 0, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN26_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I34 Switch", AFE_CONN26_1, 2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I35 Switch", AFE_CONN26_1, 3, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN26_1, 8, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN26_1, 10, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN26_1, 11, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I44 Switch", AFE_CONN26_1, 12, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I45 Switch", AFE_CONN26_1, 13, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I60 Switch", AFE_CONN26_1, 28, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o27_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN27, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN27, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I06 Switch", AFE_CONN27, 6, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I07 Switch", AFE_CONN27, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN27, 13, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN27_1, 0, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN27_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I34 Switch", AFE_CONN27_1, 2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I35 Switch", AFE_CONN27_1, 3, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I41 Switch", AFE_CONN27_1, 9, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN27_1, 10, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN27_1, 11, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I44 Switch", AFE_CONN27_1, 12, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I45 Switch", AFE_CONN27_1, 13, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I61 Switch", AFE_CONN27_1, 29, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o28_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN28, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN28, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I06 Switch", AFE_CONN28, 6, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I07 Switch", AFE_CONN28, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I14 Switch", AFE_CONN28, 14, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN28, 22, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN28_1, 0, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN28_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I34 Switch", AFE_CONN28_1, 2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I35 Switch", AFE_CONN28_1, 3, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN28_1, 6, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN28_1, 8, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN28_1, 10, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN28_1, 11, 1, 0),
@@ -6234,18 +2408,8 @@ static const struct snd_kcontrol_new mt8519_afe_o28_mix[] = {
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o29_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN29, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN29, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I06 Switch", AFE_CONN29, 6, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I07 Switch", AFE_CONN29, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I15 Switch", AFE_CONN29, 15, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN29, 23, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN29_1, 0, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN29_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I34 Switch", AFE_CONN29_1, 2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I35 Switch", AFE_CONN29_1, 3, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I36 Switch", AFE_CONN29_1, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN29_1, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN29_1, 8, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN29_1, 10, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN29_1, 11, 1, 0),
@@ -6255,63 +2419,40 @@ static const struct snd_kcontrol_new mt8519_afe_o29_mix[] = {
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o30_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I08 Switch", AFE_CONN30, 8, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I16 Switch", AFE_CONN30, 16, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN30, 22, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I26 Switch", AFE_CONN30, 26, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I27 Switch", AFE_CONN30, 27, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN30_1, 0, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN30_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I36 Switch", AFE_CONN30_1, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I37 Switch", AFE_CONN30_1, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN30_1, 6, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN30_1, 8, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I41 Switch", AFE_CONN30_1, 9, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I46 Switch", AFE_CONN30_1, 14, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o31_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I09 Switch", AFE_CONN31, 9, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I17 Switch", AFE_CONN31, 17, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN31, 23, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I27 Switch", AFE_CONN31, 27, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I28 Switch", AFE_CONN31, 28, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN31_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I34 Switch", AFE_CONN31_1, 2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I37 Switch", AFE_CONN31_1, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN31_1, 6, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN31_1, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I41 Switch", AFE_CONN31_1, 9, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I47 Switch", AFE_CONN31_1, 15, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o32_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I10 Switch", AFE_CONN32, 10, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I18 Switch", AFE_CONN32, 18, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN32, 22, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I26 Switch", AFE_CONN32, 26, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I28 Switch", AFE_CONN32, 28, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I29 Switch", AFE_CONN32, 29, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN32_1, 0, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I34 Switch", AFE_CONN32_1, 2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I35 Switch", AFE_CONN32_1, 3, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN32_1, 6, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN32_1, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN32_1, 8, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN32_1, 10, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I48 Switch", AFE_CONN32_1, 16, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o33_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I11 Switch", AFE_CONN33, 11, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I19 Switch", AFE_CONN33, 19, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN33, 23, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I27 Switch", AFE_CONN33, 27, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I29 Switch", AFE_CONN33, 29, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN33_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I35 Switch", AFE_CONN33_1, 3, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I36 Switch", AFE_CONN33_1, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN33_1, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I41 Switch", AFE_CONN33_1, 9, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN33_1, 11, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I49 Switch", AFE_CONN33_1, 17, 1, 0),
@@ -6319,191 +2460,73 @@ static const struct snd_kcontrol_new mt8519_afe_o33_mix[] = {
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o34_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN34, 4, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN34, 12, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN34, 22, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I24 Switch", AFE_CONN34, 24, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I28 Switch", AFE_CONN34, 28, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I32 Switch", AFE_CONN34_1, 0, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I36 Switch", AFE_CONN34_1, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I37 Switch", AFE_CONN34_1, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN34_1, 6, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I44 Switch", AFE_CONN34_1, 12, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I50 Switch", AFE_CONN34_1, 18, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I59 Switch", AFE_CONN34_1, 27, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o35_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN35, 5, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN35, 12, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN35, 13, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN35, 23, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I25 Switch", AFE_CONN35, 25, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I29 Switch", AFE_CONN35, 29, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I33 Switch", AFE_CONN35_1, 1, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I37 Switch", AFE_CONN35_1, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN35_1, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I45 Switch", AFE_CONN35_1, 13, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I51 Switch", AFE_CONN35_1, 19, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o36_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I06 Switch", AFE_CONN36, 6, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN36, 12, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN36, 13, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I14 Switch", AFE_CONN36, 14, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I24 Switch", AFE_CONN36, 24, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I34 Switch", AFE_CONN36_1, 2, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN36_1, 6, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I52 Switch", AFE_CONN36_1, 20, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I58 Switch", AFE_CONN36_1, 26, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o37_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I07 Switch", AFE_CONN37, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN37, 13, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I14 Switch", AFE_CONN37, 14, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I15 Switch", AFE_CONN37, 15, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I25 Switch", AFE_CONN37, 25, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I35 Switch", AFE_CONN37_1, 3, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN37_1, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I53 Switch", AFE_CONN37_1, 21, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I59 Switch", AFE_CONN37_1, 27, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o38_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I08 Switch", AFE_CONN38, 8, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN38, 12, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I14 Switch", AFE_CONN38, 14, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I15 Switch", AFE_CONN38, 15, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I16 Switch", AFE_CONN38, 16, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I36 Switch", AFE_CONN38_1, 4, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I54 Switch", AFE_CONN38_1, 22, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I26 Switch", AFE_CONN38, 26, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o39_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I09 Switch", AFE_CONN39, 9, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN39, 13, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I15 Switch", AFE_CONN39, 15, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I16 Switch", AFE_CONN39, 16, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I17 Switch", AFE_CONN39, 17, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I37 Switch", AFE_CONN39_1, 5, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I55 Switch", AFE_CONN39_1, 23, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I27 Switch", AFE_CONN39, 27, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o40_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I10 Switch", AFE_CONN40, 10, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I14 Switch", AFE_CONN40, 14, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I18 Switch", AFE_CONN40, 18, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I38 Switch", AFE_CONN40_1, 6, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I56 Switch", AFE_CONN40_1, 24, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I28 Switch", AFE_CONN40, 28, 1, 0),
 };
 
 static const struct snd_kcontrol_new mt8519_afe_o41_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I11 Switch", AFE_CONN41, 11, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I15 Switch", AFE_CONN41, 15, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I19 Switch", AFE_CONN41, 19, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I39 Switch", AFE_CONN41_1, 7, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I57 Switch", AFE_CONN41_1, 25, 1, 0),
 	SOC_DAPM_SINGLE_AUTODISABLE("I29 Switch", AFE_CONN41, 29, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o42_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I04 Switch", AFE_CONN42, 4, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I10 Switch", AFE_CONN42, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN42, 12, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I18 Switch", AFE_CONN42, 18, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I20 Switch", AFE_CONN42, 20, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN42, 22, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN42_1, 8, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN42_1, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN42_1, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I44 Switch", AFE_CONN42_1, 12, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I45 Switch", AFE_CONN42_1, 13, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o43_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN43, 5, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I11 Switch", AFE_CONN43, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN43, 13, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I19 Switch", AFE_CONN43, 19, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I21 Switch", AFE_CONN43, 21, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN43, 23, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I41 Switch", AFE_CONN43_1, 9, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN43_1, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN43_1, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I44 Switch", AFE_CONN43_1, 12, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I45 Switch", AFE_CONN43_1, 13, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o44_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I06 Switch", AFE_CONN44, 6, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I10 Switch", AFE_CONN44, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I14 Switch", AFE_CONN44, 14, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I18 Switch", AFE_CONN44, 18, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I24 Switch", AFE_CONN44, 24, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I42 Switch", AFE_CONN44_1, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I43 Switch", AFE_CONN44_1, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I44 Switch", AFE_CONN44_1, 12, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I45 Switch", AFE_CONN44_1, 13, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o45_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I07 Switch", AFE_CONN45, 7, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I11 Switch", AFE_CONN45, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I15 Switch", AFE_CONN45, 15, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I19 Switch", AFE_CONN45, 19, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I25 Switch", AFE_CONN45, 25, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I45 Switch", AFE_CONN45_1, 13, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o46_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I08 Switch", AFE_CONN46, 8, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I10 Switch", AFE_CONN46, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I16 Switch", AFE_CONN46, 16, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I18 Switch", AFE_CONN46, 18, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I20 Switch", AFE_CONN46, 20, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN46, 22, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I26 Switch", AFE_CONN46, 26, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I46 Switch", AFE_CONN46_1, 14, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o47_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I09 Switch", AFE_CONN47, 9, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I11 Switch", AFE_CONN47, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I17 Switch", AFE_CONN47, 17, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I19 Switch", AFE_CONN47, 19, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I21 Switch", AFE_CONN47, 21, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN47, 23, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I27 Switch", AFE_CONN47, 27, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I47 Switch", AFE_CONN47_1, 15, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o48_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I10 Switch", AFE_CONN48, 10, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I12 Switch", AFE_CONN48, 12, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I18 Switch", AFE_CONN48, 18, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I20 Switch", AFE_CONN48, 20, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I22 Switch", AFE_CONN48, 22, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I24 Switch", AFE_CONN48, 24, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I28 Switch", AFE_CONN48, 28, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I40 Switch", AFE_CONN48_1, 8, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I48 Switch", AFE_CONN48_1, 16, 1, 0),
-};
-
-static const struct snd_kcontrol_new mt8519_afe_o49_mix[] = {
-	SOC_DAPM_SINGLE_AUTODISABLE("I11 Switch", AFE_CONN49, 11, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I13 Switch", AFE_CONN49, 13, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I19 Switch", AFE_CONN49, 19, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I21 Switch", AFE_CONN49, 21, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I23 Switch", AFE_CONN49, 23, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I25 Switch", AFE_CONN49, 25, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I29 Switch", AFE_CONN49, 29, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I41 Switch", AFE_CONN49_1, 9, 1, 0),
-	SOC_DAPM_SINGLE_AUTODISABLE("I49 Switch", AFE_CONN49_1, 17, 1, 0),
 };
 
 static const char * const ul3_mux_text[] = {
@@ -6518,261 +2541,7 @@ static const struct snd_kcontrol_new ul3_mux =
 		mt8519_snd_soc_dapm_get_enum_double,
 		mt8519_snd_soc_dapm_put_enum_double);
 
-static const char * const ul1_mux_text[] = {
-	"Spdif_In", "Multi_In",
-};
-
-static SOC_ENUM_SINGLE_VIRT_DECL(ul1_mux_enum, ul1_mux_text);
-
-static const struct snd_kcontrol_new ul1_mux =
-	SOC_DAPM_ENUM("UL1 Source", ul1_mux_enum);
-
-static const char * const mt8519_afe_gasrc_text_1[] = {
-	"Gasrc_8ch", "Gasrc_6ch", "Gasrc_4ch", "Gasrc_2ch",
-};
-
-static const char * const mt8519_afe_gasrc_text_2[] = {
-	"Gasrc_8ch", "Gasrc_6ch", "Gasrc_2ch",
-};
-
-static const char * const mt8519_afe_gasrc_text_3[] = {
-	"Gasrc_8ch", "Gasrc_2ch",
-};
-
-static SOC_ENUM_SINGLE_VIRT_DECL(mt8519_afe_gasrc0_input_enum,
-	mt8519_afe_gasrc_text_1);
-static SOC_ENUM_SINGLE_VIRT_DECL(mt8519_afe_gasrc1_input_enum,
-	mt8519_afe_gasrc_text_1);
-static SOC_ENUM_SINGLE_VIRT_DECL(mt8519_afe_gasrc2_input_enum,
-	mt8519_afe_gasrc_text_2);
-static SOC_ENUM_SINGLE_VIRT_DECL(mt8519_afe_gasrc3_input_enum,
-	mt8519_afe_gasrc_text_3);
-
-static SOC_ENUM_SINGLE_VIRT_DECL(mt8519_afe_gasrc0_output_enum,
-	mt8519_afe_gasrc_text_1);
-static SOC_ENUM_SINGLE_VIRT_DECL(mt8519_afe_gasrc1_output_enum,
-	mt8519_afe_gasrc_text_1);
-static SOC_ENUM_SINGLE_VIRT_DECL(mt8519_afe_gasrc2_output_enum,
-	mt8519_afe_gasrc_text_2);
-static SOC_ENUM_SINGLE_VIRT_DECL(mt8519_afe_gasrc3_output_enum,
-	mt8519_afe_gasrc_text_3);
-
-static int mt8519_afe_gasrc_string_to_id(const char *name)
-{
-	int gasrc_id = -1;
-
-	if (strstr(name, "GASRC0"))
-		gasrc_id = MT8519_GASRC0;
-	else if (strstr(name, "GASRC1"))
-		gasrc_id = MT8519_GASRC1;
-	else if (strstr(name, "GASRC2"))
-		gasrc_id = MT8519_GASRC2;
-	else if (strstr(name, "GASRC3"))
-		gasrc_id = MT8519_GASRC3;
-
-	return gasrc_id;
-}
-
-static int mt8519_afe_gasrc_source_mux_get(struct snd_kcontrol *kcontrol,
-	struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_dapm_context *dapm =
-		snd_soc_dapm_kcontrol_dapm(kcontrol);
-	struct snd_soc_component *comp = snd_soc_dapm_to_component(dapm);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(comp);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const char *name = kcontrol->id.name;
-	int gasrc_id = mt8519_afe_gasrc_string_to_id(name);
-
-	if (gasrc_id < 0)
-		return -EINVAL;
-
-	ucontrol->value.enumerated.item[0] =
-		afe_priv->gasrc_data[gasrc_id].input_mux;
-
-	return 0;
-}
-
-static int mt8519_afe_gasrc_source_mux_put(struct snd_kcontrol *kcontrol,
-	struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_dapm_context *dapm =
-		snd_soc_dapm_kcontrol_dapm(kcontrol);
-	struct snd_soc_component *comp = snd_soc_dapm_to_component(dapm);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(comp);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
-	const char *name = kcontrol->id.name;
-	int gasrc_id = mt8519_afe_gasrc_string_to_id(name);
-
-	if (gasrc_id < 0)
-		return -EINVAL;
-
-	if (ucontrol->value.enumerated.item[0] >= e->items)
-		return -EINVAL;
-
-	afe_priv->gasrc_data[gasrc_id].input_mux =
-		ucontrol->value.enumerated.item[0];
-
-	return 0;
-}
-
-static int mt8519_afe_gasrc_sink_mux_get(struct snd_kcontrol *kcontrol,
-	struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_dapm_context *dapm =
-		snd_soc_dapm_kcontrol_dapm(kcontrol);
-	struct snd_soc_component *comp = snd_soc_dapm_to_component(dapm);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(comp);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	const char *name = kcontrol->id.name;
-	int gasrc_id = mt8519_afe_gasrc_string_to_id(name);
-
-	if (gasrc_id < 0)
-		return -EINVAL;
-
-	ucontrol->value.enumerated.item[0] =
-		afe_priv->gasrc_data[gasrc_id].output_mux;
-
-	return 0;
-}
-
-static int mt8519_afe_gasrc_sink_mux_put(struct snd_kcontrol *kcontrol,
-	struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_dapm_context *dapm =
-		snd_soc_dapm_kcontrol_dapm(kcontrol);
-	struct snd_soc_component *comp = snd_soc_dapm_to_component(dapm);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(comp);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
-	const char *name = kcontrol->id.name;
-	int gasrc_id = mt8519_afe_gasrc_string_to_id(name);
-
-	if (gasrc_id < 0)
-		return -EINVAL;
-
-	if (ucontrol->value.enumerated.item[0] >= e->items)
-		return -EINVAL;
-
-	afe_priv->gasrc_data[gasrc_id].output_mux =
-		ucontrol->value.enumerated.item[0];
-
-	return 0;
-}
-
-static const struct snd_kcontrol_new mt8519_afe_gasrc0_input_mux =
-	SOC_DAPM_ENUM_EXT("GASRC0 Source", mt8519_afe_gasrc0_input_enum,
-		mt8519_afe_gasrc_source_mux_get,
-		mt8519_afe_gasrc_source_mux_put);
-static const struct snd_kcontrol_new mt8519_afe_gasrc1_input_mux =
-	SOC_DAPM_ENUM_EXT("GASRC1 Source", mt8519_afe_gasrc1_input_enum,
-		mt8519_afe_gasrc_source_mux_get,
-		mt8519_afe_gasrc_source_mux_put);
-static const struct snd_kcontrol_new mt8519_afe_gasrc2_input_mux =
-	SOC_DAPM_ENUM_EXT("GASRC2 Source", mt8519_afe_gasrc2_input_enum,
-		mt8519_afe_gasrc_source_mux_get,
-		mt8519_afe_gasrc_source_mux_put);
-static const struct snd_kcontrol_new mt8519_afe_gasrc3_input_mux =
-	SOC_DAPM_ENUM_EXT("GASRC3 Source", mt8519_afe_gasrc3_input_enum,
-		mt8519_afe_gasrc_source_mux_get,
-		mt8519_afe_gasrc_source_mux_put);
-
-static const struct snd_kcontrol_new mt8519_afe_gasrc0_output_mux =
-	SOC_DAPM_ENUM_EXT("GASRC0 Sink", mt8519_afe_gasrc0_output_enum,
-		mt8519_afe_gasrc_sink_mux_get,
-		mt8519_afe_gasrc_sink_mux_put);
-static const struct snd_kcontrol_new mt8519_afe_gasrc1_output_mux =
-	SOC_DAPM_ENUM_EXT("GASRC1 Sink", mt8519_afe_gasrc1_output_enum,
-		mt8519_afe_gasrc_sink_mux_get,
-		mt8519_afe_gasrc_sink_mux_put);
-static const struct snd_kcontrol_new mt8519_afe_gasrc2_output_mux =
-	SOC_DAPM_ENUM_EXT("GASRC2 Sink", mt8519_afe_gasrc2_output_enum,
-		mt8519_afe_gasrc_sink_mux_get,
-		mt8519_afe_gasrc_sink_mux_put);
-static const struct snd_kcontrol_new mt8519_afe_gasrc3_output_mux =
-	SOC_DAPM_ENUM_EXT("GASRC3 Sink", mt8519_afe_gasrc3_output_enum,
-		mt8519_afe_gasrc_sink_mux_get,
-		mt8519_afe_gasrc_sink_mux_put);
-
-/* AFE_DAC_CLK */
-static int mt8519_afe_dac_clk_event(struct snd_soc_dapm_widget *w,
-	struct snd_kcontrol *kcontrol, int event)
-{
-	struct snd_soc_component *component =
-		snd_soc_dapm_to_component(w->dapm);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-
-	dev_dbg(afe->dev, "%s, event %d\n", __func__, event);
-
-	switch (event) {
-	case SND_SOC_DAPM_PRE_PMU:
-		mt8519_afe_enable_main_clk(afe);
-		mt8519_afe_enable_clk(afe,
-			afe_priv->clocks[MT8519_CLK_TOP_AUD_26M]);
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_DAC);
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_DAC_PREDIS);
-		break;
-	case SND_SOC_DAPM_POST_PMD:
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DAC_PREDIS);
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_DAC);
-		mt8519_afe_disable_clk(afe,
-			afe_priv->clocks[MT8519_CLK_TOP_AUD_26M]);
-		mt8519_afe_disable_main_clk(afe);
-		break;
-	default:
-		break;
-	}
-
-	return 0;
-}
-
-/* AFE_ADC_CLK */
-static int mt8519_afe_adc_clk_event(struct snd_soc_dapm_widget *w,
-	struct snd_kcontrol *kcontrol, int event)
-{
-	struct snd_soc_component *component =
-		snd_soc_dapm_to_component(w->dapm);
-	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-
-	dev_dbg(afe->dev, "%s, event %d\n", __func__, event);
-
-	switch (event) {
-	case SND_SOC_DAPM_PRE_PMU:
-		mt8519_afe_enable_main_clk(afe);
-		mt8519_afe_enable_clk(afe,
-			afe_priv->clocks[MT8519_CLK_TOP_AUD_26M]);
-		mt8519_afe_enable_top_cg(afe, MT8519_TOP_CG_ADC);
-		break;
-	case SND_SOC_DAPM_POST_PMD:
-		mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_ADC);
-		mt8519_afe_disable_clk(afe,
-			afe_priv->clocks[MT8519_CLK_TOP_AUD_26M]);
-		mt8519_afe_disable_main_clk(afe);
-		break;
-	default:
-		break;
-	}
-
-	return 0;
-}
-
 static const struct snd_soc_dapm_widget mt8519_afe_pcm_widgets[] = {
-	/* inter-connections */
-	SND_SOC_DAPM_MIXER("I00", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I01", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I02", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I03", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I04", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I05", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I06", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I07", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I08", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I09", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I10", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I11", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I12", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I13", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I14", SND_SOC_NOPM, 0, 0, NULL, 0),
@@ -6791,14 +2560,6 @@ static const struct snd_soc_dapm_widget mt8519_afe_pcm_widgets[] = {
 	SND_SOC_DAPM_MIXER("I27", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I28", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I29", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I32", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I33", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I34", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I35", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I36", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I37", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I38", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I39", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I40", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I41", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I42", SND_SOC_NOPM, 0, 0, NULL, 0),
@@ -6819,10 +2580,6 @@ static const struct snd_soc_dapm_widget mt8519_afe_pcm_widgets[] = {
 	SND_SOC_DAPM_MIXER("I57", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I58", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I59", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I60", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I61", SND_SOC_NOPM, 0, 0, NULL, 0),
-
-	// virtual mixer
 	SND_SOC_DAPM_MIXER("I20V", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I21V", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I22V", SND_SOC_NOPM, 0, 0, NULL, 0),
@@ -6837,19 +2594,7 @@ static const struct snd_soc_dapm_widget mt8519_afe_pcm_widgets[] = {
 	SND_SOC_DAPM_MIXER("I59V", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I40V", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I41V", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I36V", SND_SOC_NOPM, 0, 0, NULL, 0),
-	SND_SOC_DAPM_MIXER("I37V", SND_SOC_NOPM, 0, 0, NULL, 0),
-
 	SND_SOC_DAPM_MIXER("O14_O15", SND_SOC_NOPM, 0, 0, NULL, 0),
-
-	SND_SOC_DAPM_MIXER("O00", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o00_mix, ARRAY_SIZE(mt8519_afe_o00_mix)),
-	SND_SOC_DAPM_MIXER("O01", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o01_mix, ARRAY_SIZE(mt8519_afe_o01_mix)),
-	SND_SOC_DAPM_MIXER("O02", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o02_mix, ARRAY_SIZE(mt8519_afe_o02_mix)),
-	SND_SOC_DAPM_MIXER("O03", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o03_mix, ARRAY_SIZE(mt8519_afe_o03_mix)),
 	SND_SOC_DAPM_MIXER("O04", SND_SOC_NOPM, 0, 0,
 			   mt8519_afe_o04_mix, ARRAY_SIZE(mt8519_afe_o04_mix)),
 	SND_SOC_DAPM_MIXER("O05", SND_SOC_NOPM, 0, 0,
@@ -6882,10 +2627,6 @@ static const struct snd_soc_dapm_widget mt8519_afe_pcm_widgets[] = {
 			   mt8519_afe_o18_mix, ARRAY_SIZE(mt8519_afe_o18_mix)),
 	SND_SOC_DAPM_MIXER("O19", SND_SOC_NOPM, 0, 0,
 			   mt8519_afe_o19_mix, ARRAY_SIZE(mt8519_afe_o19_mix)),
-	SND_SOC_DAPM_MIXER("O20", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o20_mix, ARRAY_SIZE(mt8519_afe_o20_mix)),
-	SND_SOC_DAPM_MIXER("O21", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o21_mix, ARRAY_SIZE(mt8519_afe_o21_mix)),
 	SND_SOC_DAPM_MIXER("O26", SND_SOC_NOPM, 0, 0,
 			   mt8519_afe_o26_mix, ARRAY_SIZE(mt8519_afe_o26_mix)),
 	SND_SOC_DAPM_MIXER("O27", SND_SOC_NOPM, 0, 0,
@@ -6918,55 +2659,11 @@ static const struct snd_soc_dapm_widget mt8519_afe_pcm_widgets[] = {
 			   mt8519_afe_o40_mix, ARRAY_SIZE(mt8519_afe_o40_mix)),
 	SND_SOC_DAPM_MIXER("O41", SND_SOC_NOPM, 0, 0,
 			   mt8519_afe_o41_mix, ARRAY_SIZE(mt8519_afe_o41_mix)),
-	SND_SOC_DAPM_MIXER("O42", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o42_mix, ARRAY_SIZE(mt8519_afe_o42_mix)),
-	SND_SOC_DAPM_MIXER("O43", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o43_mix, ARRAY_SIZE(mt8519_afe_o43_mix)),
-	SND_SOC_DAPM_MIXER("O44", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o44_mix, ARRAY_SIZE(mt8519_afe_o44_mix)),
-	SND_SOC_DAPM_MIXER("O45", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o45_mix, ARRAY_SIZE(mt8519_afe_o45_mix)),
-	SND_SOC_DAPM_MIXER("O46", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o46_mix, ARRAY_SIZE(mt8519_afe_o46_mix)),
-	SND_SOC_DAPM_MIXER("O47", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o47_mix, ARRAY_SIZE(mt8519_afe_o47_mix)),
-	SND_SOC_DAPM_MIXER("O48", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o48_mix, ARRAY_SIZE(mt8519_afe_o48_mix)),
-	SND_SOC_DAPM_MIXER("O49", SND_SOC_NOPM, 0, 0,
-			   mt8519_afe_o49_mix, ARRAY_SIZE(mt8519_afe_o49_mix)),
-
 	SND_SOC_DAPM_INPUT("Virtual_DL_Input"),
-	SND_SOC_DAPM_INPUT("DMIC In"),
 	SND_SOC_DAPM_INPUT("ETDM1 In"),
 	SND_SOC_DAPM_OUTPUT("ETDM2 Out"),
 	SND_SOC_DAPM_INPUT("ETDM2 In"),
-	SND_SOC_DAPM_INPUT("Virtual_GASRC2_Input"),
-
-	SND_SOC_DAPM_MUX("GASRC0 Input Mux", SND_SOC_NOPM, 0, 0,
-			   &mt8519_afe_gasrc0_input_mux),
-	SND_SOC_DAPM_MUX("GASRC1 Input Mux", SND_SOC_NOPM, 0, 0,
-			   &mt8519_afe_gasrc1_input_mux),
-	SND_SOC_DAPM_MUX("GASRC2 Input Mux", SND_SOC_NOPM, 0, 0,
-			   &mt8519_afe_gasrc2_input_mux),
-	SND_SOC_DAPM_MUX("GASRC3 Input Mux", SND_SOC_NOPM, 0, 0,
-			   &mt8519_afe_gasrc3_input_mux),
-	SND_SOC_DAPM_MUX("GASRC0 Output Mux", SND_SOC_NOPM, 0, 0,
-			   &mt8519_afe_gasrc0_output_mux),
-	SND_SOC_DAPM_MUX("GASRC1 Output Mux", SND_SOC_NOPM, 0, 0,
-			   &mt8519_afe_gasrc1_output_mux),
-	SND_SOC_DAPM_MUX("GASRC2 Output Mux", SND_SOC_NOPM, 0, 0,
-			   &mt8519_afe_gasrc2_output_mux),
-	SND_SOC_DAPM_MUX("GASRC3 Output Mux", SND_SOC_NOPM, 0, 0,
-			   &mt8519_afe_gasrc3_output_mux),
 	SND_SOC_DAPM_MUX("UL3 Mux", SND_SOC_NOPM, 0, 0, &ul3_mux),
-	SND_SOC_DAPM_MUX("UL1 Mux", SND_SOC_NOPM, 0, 0, &ul1_mux),
-
-	SND_SOC_DAPM_SUPPLY_S("AFE_DAC_CLK", 2, SND_SOC_NOPM, 0, 0,
-			mt8519_afe_dac_clk_event,
-			SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_SUPPLY_S("AFE_ADC_CLK", 2, SND_SOC_NOPM, 0, 0,
-			mt8519_afe_adc_clk_event,
-			SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 };
 
 static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
@@ -6978,7 +2675,6 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"I27", NULL, "DLM"},
 	{"I28", NULL, "DLM"},
 	{"I29", NULL, "DLM"},
-
 	{"O04", "I22 Switch", "I22"},
 	{"O04", "I24 Switch", "I24"},
 	{"O04", "I26 Switch", "I26"},
@@ -6993,7 +2689,6 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"O09", "I27 Switch", "I27"},
 	{"O10", "I28 Switch", "I28"},
 	{"O11", "I29 Switch", "I29"},
-
 	{"ETDM2 Playback", NULL, "O04"},
 	{"ETDM2 Playback", NULL, "O05"},
 	{"ETDM2 Playback", NULL, "O06"},
@@ -7003,32 +2698,14 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"ETDM2 Playback", NULL, "O10"},
 	{"ETDM2 Playback", NULL, "O11"},
 	{"ETDM2 Out", NULL, "ETDM2 Playback"},
-
 	{"I40", NULL, "DL2"},
 	{"I41", NULL, "DL2"},
-
 	{"O04", "I40 Switch", "I40"},
 	{"O05", "I41 Switch", "I41"},
-
 	{"I20", NULL, "DL3"},
 	{"I21", NULL, "DL3"},
-
 	{"O04", "I20 Switch", "I20"},
 	{"O05", "I21 Switch", "I21"},
-
-	{"I00", NULL, "DL6"},
-	{"I01", NULL, "DL6"},
-
-	{"O00", "I00 Switch", "I00"},
-	{"O01", "I01 Switch", "I01"},
-
-	{"PCM1 Playback", NULL, "O00"},
-	{"PCM1 Playback", NULL, "O01"},
-
-	{"UL1 Mux", "Spdif_In", "SPDIF Capture"},
-	{"UL1 Mux", "Multi_In", "MULTI Capture"},
-	{"UL1", NULL, "UL1 Mux"},
-
 	{"UL9", NULL, "O26"},
 	{"UL9", NULL, "O27"},
 	{"UL9", NULL, "O28"},
@@ -7045,7 +2722,6 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"UL9", NULL, "O39"},
 	{"UL9", NULL, "O40"},
 	{"UL9", NULL, "O41"},
-
 	{"UL2", NULL, "O34"},
 	{"UL2", NULL, "O35"},
 	{"UL2", NULL, "O36"},
@@ -7054,10 +2730,8 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"UL2", NULL, "O39"},
 	{"UL2", NULL, "O40"},
 	{"UL2", NULL, "O41"},
-
 	{"UL2", NULL, "O18"},
 	{"UL2", NULL, "O19"},
-
 	{"O26", "I12 Switch", "I12"},
 	{"O27", "I13 Switch", "I13"},
 	{"O28", "I14 Switch", "I14"},
@@ -7074,14 +2748,10 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"O39", "I17 Switch", "I17"},
 	{"O40", "I18 Switch", "I18"},
 	{"O41", "I19 Switch", "I19"},
-
-	{"O18", "I04 Switch", "I04"},
-	{"O19", "I05 Switch", "I05"},
 	{"O18", "I12 Switch", "I12"},
 	{"O19", "I13 Switch", "I13"},
 	{"O18", "I42 Switch", "I42"},
 	{"O19", "I43 Switch", "I43"},
-
 	{"I12", NULL, "ETDM2 Capture"},
 	{"I13", NULL, "ETDM2 Capture"},
 	{"I14", NULL, "ETDM2 Capture"},
@@ -7091,41 +2761,6 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"I18", NULL, "ETDM2 Capture"},
 	{"I19", NULL, "ETDM2 Capture"},
 	{"ETDM2 Capture", NULL, "ETDM2 In"},
-
-	{"I60", NULL, "INT ADDA Capture"},
-	{"I61", NULL, "INT ADDA Capture"},
-	{"O26", "I60 Switch", "I60"},
-	{"O27", "I61 Switch", "I61"},
-	{"O18", "I60 Switch", "I60"},
-	{"O19", "I61 Switch", "I61"},
-	{"O12", "I60 Switch", "I60"},
-	{"O13", "I61 Switch", "I61"},
-	{"O14", "I60 Switch", "I60"},
-	{"O15", "I61 Switch", "I61"},
-	{"O16", "I60 Switch", "I60"},
-	{"O17", "I61 Switch", "I61"},
-
-	{"INT ADDA Playback", NULL, "O20"},
-	{"INT ADDA Playback", NULL, "O21"},
-	{"O20", "I22 Switch", "I22"},
-	{"O20", "I23 Switch", "I23"},
-	{"O20", "I24 Switch", "I24"},
-	{"O20", "I26 Switch", "I26"},
-	{"O20", "I28 Switch", "I28"},
-	{"O21", "I22 Switch", "I22"},
-	{"O21", "I23 Switch", "I23"},
-	{"O21", "I25 Switch", "I25"},
-	{"O21", "I27 Switch", "I27"},
-	{"O21", "I29 Switch", "I29"},
-	{"O20", "I40 Switch", "I40"},
-	{"O20", "I41 Switch", "I41"},
-	{"O21", "I40 Switch", "I40"},
-	{"O21", "I41 Switch", "I41"},
-	{"O20", "I20 Switch", "I20"},
-	{"O20", "I21 Switch", "I21"},
-	{"O21", "I20 Switch", "I20"},
-	{"O21", "I21 Switch", "I21"},
-
 	{"O26", "I42 Switch", "I42"},
 	{"O27", "I43 Switch", "I43"},
 	{"O28", "I44 Switch", "I44"},
@@ -7145,7 +2780,6 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"O39", "I55 Switch", "I55"},
 	{"O40", "I56 Switch", "I56"},
 	{"O41", "I57 Switch", "I57"},
-
 	{"O26", "I43 Switch", "I43"},
 	{"O26", "I44 Switch", "I44"},
 	{"O26", "I45 Switch", "I45"},
@@ -7153,7 +2787,6 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"O27", "I45 Switch", "I45"},
 	{"O28", "I42 Switch", "I42"},
 	{"O28", "I43 Switch", "I43"},
-
 	{"I42", NULL, "ETDM1 Capture"},
 	{"I43", NULL, "ETDM1 Capture"},
 	{"I44", NULL, "ETDM1 Capture"},
@@ -7171,287 +2804,33 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"I56", NULL, "ETDM1 Capture"},
 	{"I57", NULL, "ETDM1 Capture"},
 	{"ETDM1 Capture", NULL, "ETDM1 In"},
-
-	{"O26", "I04 Switch", "I04"},
-	{"O27", "I05 Switch", "I05"},
-	{"O28", "I06 Switch", "I06"},
-	{"O29", "I07 Switch", "I07"},
-	{"O30", "I08 Switch", "I08"},
-	{"O31", "I09 Switch", "I09"},
-	{"O32", "I10 Switch", "I10"},
-	{"O33", "I11 Switch", "I11"},
-	{"O34", "I04 Switch", "I04"},
-	{"O35", "I05 Switch", "I05"},
-	{"O36", "I06 Switch", "I06"},
-	{"O37", "I07 Switch", "I07"},
-	{"O38", "I08 Switch", "I08"},
-	{"O39", "I09 Switch", "I09"},
-	{"O40", "I10 Switch", "I10"},
-	{"O41", "I11 Switch", "I11"},
-
-	{"O42", "I22 Switch", "I22"},
-	{"O43", "I23 Switch", "I23"},
-	{"O48", "I22 Switch", "I22"},
-	{"O49", "I23 Switch", "I23"},
-	{"O44", "I24 Switch", "I24"},
-	{"O45", "I25 Switch", "I25"},
-	{"O46", "I26 Switch", "I26"},
-	{"O47", "I27 Switch", "I27"},
-	{"O48", "I28 Switch", "I28"},
-	{"O49", "I29 Switch", "I29"},
-
-	{"O42", "I40 Switch", "I40"},
-	{"O43", "I41 Switch", "I41"},
-	{"O48", "I40 Switch", "I40"},
-	{"O49", "I41 Switch", "I41"},
-
-	{"O42", "I20 Switch", "I20"},
-	{"O43", "I21 Switch", "I21"},
-	{"O46", "I20 Switch", "I20"},
-	{"O47", "I21 Switch", "I21"},
-	{"O48", "I20 Switch", "I20"},
-	{"O49", "I21 Switch", "I21"},
-
-	{"GASRC0 Input Mux", "Gasrc_8ch", "O42"},
-	{"GASRC0 Input Mux", "Gasrc_8ch", "O43"},
-	{"GASRC0 Input Mux", "Gasrc_6ch", "O42"},
-	{"GASRC0 Input Mux", "Gasrc_6ch", "O43"},
-	{"GASRC0 Input Mux", "Gasrc_4ch", "O42"},
-	{"GASRC0 Input Mux", "Gasrc_4ch", "O43"},
-	{"GASRC0 Input Mux", "Gasrc_2ch", "O42"},
-	{"GASRC0 Input Mux", "Gasrc_2ch", "O43"},
-	{"GASRC0 Playback", NULL, "GASRC0 Input Mux"},
-	{"GASRC0 Capture", NULL, "GASRC0 Input Mux"},
-
-	{"GASRC1 Input Mux", "Gasrc_8ch", "O44"},
-	{"GASRC1 Input Mux", "Gasrc_8ch", "O45"},
-	{"GASRC1 Input Mux", "Gasrc_6ch", "O44"},
-	{"GASRC1 Input Mux", "Gasrc_6ch", "O45"},
-	{"GASRC1 Input Mux", "Gasrc_4ch", "O44"},
-	{"GASRC1 Input Mux", "Gasrc_4ch", "O45"},
-	{"GASRC1 Input Mux", "Gasrc_2ch", "O44"},
-	{"GASRC1 Input Mux", "Gasrc_2ch", "O45"},
-	{"GASRC1 Playback", NULL, "GASRC1 Input Mux"},
-	{"GASRC1 Capture", NULL, "GASRC1 Input Mux"},
-
-	{"GASRC2 Input Mux", "Gasrc_8ch", "O46"},
-	{"GASRC2 Input Mux", "Gasrc_8ch", "O47"},
-	{"GASRC2 Input Mux", "Gasrc_6ch", "O46"},
-	{"GASRC2 Input Mux", "Gasrc_6ch", "O47"},
-	{"GASRC2 Input Mux", "Gasrc_2ch", "O46"},
-	{"GASRC2 Input Mux", "Gasrc_2ch", "O47"},
-	{"GASRC2 Playback", NULL, "GASRC2 Input Mux"},
-	{"GASRC2 Capture", NULL, "GASRC2 Input Mux"},
-
-	{"GASRC3 Input Mux", "Gasrc_8ch", "O48"},
-	{"GASRC3 Input Mux", "Gasrc_8ch", "O49"},
-	{"GASRC3 Input Mux", "Gasrc_2ch", "O48"},
-	{"GASRC3 Input Mux", "Gasrc_2ch", "O49"},
-	{"GASRC3 Playback", NULL, "GASRC3 Input Mux"},
-	{"GASRC3 Capture", NULL, "GASRC3 Input Mux"},
-
-	{"GASRC0 Output Mux", "Gasrc_8ch", "GASRC0 Capture"},
-	{"GASRC0 Output Mux", "Gasrc_8ch", "GASRC0 Playback"},
-	{"GASRC0 Output Mux", "Gasrc_6ch", "GASRC0 Capture"},
-	{"GASRC0 Output Mux", "Gasrc_6ch", "GASRC0 Playback"},
-	{"GASRC0 Output Mux", "Gasrc_4ch", "GASRC0 Capture"},
-	{"GASRC0 Output Mux", "Gasrc_4ch", "GASRC0 Playback"},
-	{"GASRC0 Output Mux", "Gasrc_2ch", "GASRC0 Capture"},
-	{"GASRC0 Output Mux", "Gasrc_2ch", "GASRC0 Playback"},
-
-	{"GASRC1 Output Mux", "Gasrc_8ch", "GASRC1 Capture"},
-	{"GASRC1 Output Mux", "Gasrc_8ch", "GASRC1 Playback"},
-	{"GASRC1 Output Mux", "Gasrc_6ch", "GASRC1 Capture"},
-	{"GASRC1 Output Mux", "Gasrc_6ch", "GASRC1 Playback"},
-	{"GASRC1 Output Mux", "Gasrc_4ch", "GASRC1 Capture"},
-	{"GASRC1 Output Mux", "Gasrc_4ch", "GASRC1 Playback"},
-	{"GASRC1 Output Mux", "Gasrc_2ch", "GASRC1 Capture"},
-	{"GASRC1 Output Mux", "Gasrc_2ch", "GASRC1 Playback"},
-
-	{"GASRC2 Output Mux", "Gasrc_8ch", "GASRC2 Capture"},
-	{"GASRC2 Output Mux", "Gasrc_8ch", "GASRC2 Playback"},
-	{"GASRC2 Output Mux", "Gasrc_6ch", "GASRC2 Capture"},
-	{"GASRC2 Output Mux", "Gasrc_6ch", "GASRC2 Playback"},
-	{"GASRC2 Output Mux", "Gasrc_2ch", "GASRC2 Capture"},
-	{"GASRC2 Output Mux", "Gasrc_2ch", "GASRC2 Playback"},
-
-	{"GASRC3 Output Mux", "Gasrc_8ch", "GASRC3 Capture"},
-	{"GASRC3 Output Mux", "Gasrc_8ch", "GASRC3 Playback"},
-	{"GASRC3 Output Mux", "Gasrc_2ch", "GASRC3 Capture"},
-	{"GASRC3 Output Mux", "Gasrc_2ch", "GASRC3 Playback"},
-
-	{"I32", NULL, "GASRC0 Output Mux"},
-	{"I33", NULL, "GASRC0 Output Mux"},
-	{"I34", NULL, "GASRC1 Output Mux"},
-	{"I35", NULL, "GASRC1 Output Mux"},
-	{"I36", NULL, "GASRC2 Output Mux"},
-	{"I37", NULL, "GASRC2 Output Mux"},
-	{"I38", NULL, "GASRC3 Output Mux"},
-	{"I39", NULL, "GASRC3 Output Mux"},
-
-	{"O42", "I04 Switch", "I04"},
-	{"O43", "I05 Switch", "I05"},
-	{"O44", "I06 Switch", "I06"},
-	{"O45", "I07 Switch", "I07"},
-	{"O46", "I08 Switch", "I08"},
-	{"O47", "I09 Switch", "I09"},
-	{"O48", "I10 Switch", "I10"},
-	{"O49", "I11 Switch", "I11"},
-	{"O48", "I12 Switch", "I12"},
-	{"O49", "I13 Switch", "I13"},
-
-	{"O42", "I42 Switch", "I42"},
-	{"O43", "I43 Switch", "I43"},
-	{"O44", "I44 Switch", "I44"},
-	{"O45", "I45 Switch", "I45"},
-	{"O46", "I46 Switch", "I46"},
-	{"O47", "I47 Switch", "I47"},
-	{"O48", "I48 Switch", "I48"},
-	{"O49", "I49 Switch", "I49"},
-
 	{"O32", "I42 Switch", "I42"},
 	{"O33", "I43 Switch", "I43"},
 	{"O34", "I44 Switch", "I44"},
 	{"O35", "I45 Switch", "I45"},
-
-	{"O42", "I10 Switch", "I10"},
-	{"O43", "I11 Switch", "I11"},
-	{"O44", "I10 Switch", "I10"},
-	{"O45", "I11 Switch", "I11"},
-	{"O46", "I10 Switch", "I10"},
-	{"O47", "I11 Switch", "I11"},
-
-	{"O42", "I12 Switch", "I12"},
-	{"O43", "I13 Switch", "I13"},
-	{"O44", "I14 Switch", "I14"},
-	{"O45", "I15 Switch", "I15"},
-	{"O46", "I16 Switch", "I16"},
-	{"O47", "I17 Switch", "I17"},
-	{"O48", "I18 Switch", "I18"},
-	{"O49", "I19 Switch", "I19"},
-
-	{"O42", "I18 Switch", "I18"},
-	{"O43", "I19 Switch", "I19"},
-	{"O44", "I18 Switch", "I18"},
-	{"O45", "I19 Switch", "I19"},
-	{"O46", "I18 Switch", "I18"},
-	{"O47", "I19 Switch", "I19"},
-
-	{"O04", "I32 Switch", "I32"},
-	{"O05", "I33 Switch", "I33"},
-	{"O06", "I34 Switch", "I34"},
-	{"O07", "I35 Switch", "I35"},
-	{"O08", "I36 Switch", "I36"},
-	{"O09", "I37 Switch", "I37"},
-	{"O10", "I38 Switch", "I38"},
-	{"O11", "I39 Switch", "I39"},
-
-	{"O26", "I32 Switch", "I32"},
-	{"O27", "I33 Switch", "I33"},
-	{"O28", "I34 Switch", "I34"},
-	{"O29", "I35 Switch", "I35"},
-	{"O30", "I36 Switch", "I36"},
-	{"O31", "I37 Switch", "I37"},
-	{"O32", "I38 Switch", "I38"},
-	{"O33", "I39 Switch", "I39"},
-
-	{"O28", "I32 Switch", "I32"},
-	{"O29", "I33 Switch", "I33"},
-	{"O30", "I32 Switch", "I32"},
-	{"O31", "I33 Switch", "I33"},
-	{"O32", "I32 Switch", "I32"},
-	{"O33", "I33 Switch", "I33"},
-
-	{"O28", "I38 Switch", "I38"},
-	{"O29", "I39 Switch", "I39"},
-	{"O30", "I38 Switch", "I38"},
-	{"O31", "I39 Switch", "I39"},
-	{"O34", "I38 Switch", "I38"},
-	{"O35", "I39 Switch", "I39"},
-
-	{"O26", "I33 Switch", "I33"},
-	{"O26", "I34 Switch", "I34"},
-	{"O26", "I35 Switch", "I35"},
-	{"O27", "I32 Switch", "I32"},
-	{"O27", "I34 Switch", "I34"},
-	{"O27", "I35 Switch", "I35"},
-	{"O28", "I33 Switch", "I33"},
-	{"O28", "I35 Switch", "I35"},
-	{"O29", "I34 Switch", "I34"},
-
 	{"O30", "I26 Switch", "I26V"},
 	{"O31", "I27 Switch", "I27V"},
 	{"O32", "I28 Switch", "I28V"},
 	{"O33", "I29 Switch", "I29V"},
 	{"O30", "I40 Switch", "I40V"},
 	{"O31", "I41 Switch", "I41V"},
-
 	{"O30", "I27 Switch", "I27V"},
 	{"O31", "I28 Switch", "I28V"},
 	{"O32", "I29 Switch", "I29V"},
 	{"O33", "I58 Switch", "I58V"},
 	{"O34", "I59 Switch", "I59V"},
-
 	{"O35", "I12 Switch", "I12"},
 	{"O36", "I13 Switch", "I13"},
 	{"O37", "I14 Switch", "I14"},
 	{"O38", "I15 Switch", "I15"},
 	{"O39", "I16 Switch", "I16"},
-
 	{"O36", "I12 Switch", "I12"},
 	{"O37", "I13 Switch", "I13"},
 	{"O38", "I14 Switch", "I14"},
 	{"O39", "I15 Switch", "I15"},
-
-	{"O32", "I34 Switch", "I34"},
-	{"O33", "I35 Switch", "I35"},
-	{"O34", "I36 Switch", "I36"},
-	{"O35", "I37 Switch", "I37"},
-	{"O34", "I32 Switch", "I32"},
-	{"O35", "I33 Switch", "I33"},
-	{"O36", "I34 Switch", "I34"},
-	{"O37", "I35 Switch", "I35"},
-	{"O38", "I36 Switch", "I36"},
-	{"O39", "I37 Switch", "I37"},
-	{"O40", "I38 Switch", "I38"},
-	{"O41", "I39 Switch", "I39"},
-	{"O36", "I38 Switch", "I38"},
-	{"O37", "I39 Switch", "I39"},
-
-	{"O12", "I32 Switch", "I32"},
-	{"O13", "I33 Switch", "I33"},
-	{"O14", "I32 Switch", "I32"},
-	{"O15", "I33 Switch", "I33"},
-	{"O16", "I32 Switch", "I32"},
-	{"O17", "I33 Switch", "I33"},
-
-	{"O12", "I10 Switch", "I10"},
-	{"O13", "I11 Switch", "I11"},
-
 	{"O12", "I18 Switch", "I18"},
 	{"O13", "I19 Switch", "I19"},
-
-	{"I04", NULL, "DMIC Capture"},
-	{"I05", NULL, "DMIC Capture"},
-	{"I06", NULL, "DMIC Capture"},
-	{"I07", NULL, "DMIC Capture"},
-	{"I08", NULL, "DMIC Capture"},
-	{"I09", NULL, "DMIC Capture"},
-	{"I10", NULL, "DMIC Capture"},
-	{"I11", NULL, "DMIC Capture"},
-	{"DMIC Capture", NULL, "DMIC In"},
-
-	{"UL5", NULL, "O02"},
-	{"UL5", NULL, "O03"},
-
-	{"O02", "I02 Switch", "I02"},
-	{"O03", "I03 Switch", "I03"},
-
-	{"I02", NULL, "PCM1 Capture"},
-	{"I03", NULL, "PCM1 Capture"},
-
 	{"UL8", NULL, "ETDM1 Capture"},
-
 	{"O14", "I12 Switch", "I12"},
 	{"O15", "I13 Switch", "I13"},
 	{"O16", "I12 Switch", "I12"},
@@ -7460,25 +2839,16 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"O15", "I43 Switch", "I43"},
 	{"O16", "I42 Switch", "I42"},
 	{"O17", "I43 Switch", "I43"},
-	{"O14", "I04 Switch", "I04"},
-	{"O15", "I05 Switch", "I05"},
-	{"O16", "I04 Switch", "I04"},
-	{"O17", "I05 Switch", "I05"},
-
 	{"UL10", NULL, "O12"},
 	{"UL10", NULL, "O13"},
-
 	{"O14_O15", NULL, "O14"},
 	{"O14_O15", NULL, "O15"},
 	{"UL3 Mux", "Interconn", "O14_O15"},
 	{"UL3 Mux", "Direct", "ETDM2 Capture"},
 	{"UL3", NULL, "UL3 Mux"},
-
 	{"UL4", NULL, "O16"},
 	{"UL4", NULL, "O17"},
-
 	{"VIRTUAL_DL_SRC", NULL, "Virtual_DL_Input"},
-
 	{"I20V", NULL, "VIRTUAL_DL_SRC"},
 	{"I21V", NULL, "VIRTUAL_DL_SRC"},
 	{"I22V", NULL, "VIRTUAL_DL_SRC"},
@@ -7491,15 +2861,12 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"I29V", NULL, "VIRTUAL_DL_SRC"},
 	{"I58V", NULL, "VIRTUAL_DL_SRC"},
 	{"I59V", NULL, "VIRTUAL_DL_SRC"},
-
 	{"I40V", NULL, "VIRTUAL_DL_SRC"},
 	{"I41V", NULL, "VIRTUAL_DL_SRC"},
-
 	{"O12", "I20 Switch", "I20V"},
 	{"O13", "I21 Switch", "I21V"},
 	{"O12", "I22 Switch", "I22V"},
 	{"O13", "I23 Switch", "I23V"},
-
 	{"O28", "I22 Switch", "I22V"},
 	{"O29", "I23 Switch", "I23V"},
 	{"O30", "I22 Switch", "I22V"},
@@ -7514,84 +2881,26 @@ static const struct snd_soc_dapm_route mt8519_afe_pcm_routes[] = {
 	{"O39", "I27 Switch", "I27V"},
 	{"O40", "I28 Switch", "I28V"},
 	{"O41", "I29 Switch", "I29V"},
-
 	{"O32", "I26 Switch", "I26V"},
 	{"O33", "I27 Switch", "I27V"},
 	{"O34", "I28 Switch", "I28V"},
 	{"O35", "I29 Switch", "I29V"},
-
 	{"O38", "I12 Switch", "I12"},
 	{"O39", "I13 Switch", "I13"},
 	{"O40", "I14 Switch", "I14"},
 	{"O41", "I15 Switch", "I15"},
-
 	{"O32", "I40 Switch", "I40V"},
 	{"O33", "I41 Switch", "I41V"},
 	{"O26", "I40 Switch", "I40V"},
 	{"O27", "I41 Switch", "I41V"},
-
 	{"O36", "I58 Switch", "I58V"},
 	{"O37", "I59 Switch", "I59V"},
-
 	{"O34", "I24 Switch", "I24V"},
 	{"O35", "I25 Switch", "I25V"},
-	{"O48", "I24 Switch", "I24"},
-	{"O49", "I25 Switch", "I25"},
-	{"O20", "I38 Switch", "I38"},
-	{"O21", "I39 Switch", "I39"},
-	{"O20", "I36 Switch", "I36"},
-	{"O21", "I37 Switch", "I37"},
-
-	{"O18", "I38 Switch", "I38"},
-	{"O19", "I39 Switch", "I39"},
-
-	{"O29", "I32 Switch", "I32"},
-	{"O30", "I33 Switch", "I33"},
 	{"O29", "I40 Switch", "I40"},
 	{"O30", "I41 Switch", "I41"},
-	{"O31", "I34 Switch", "I34"},
-	{"O32", "I35 Switch", "I35"},
-	{"O33", "I36 Switch", "I36"},
-	{"O34", "I37 Switch", "I37"},
 	{"O27", "I44 Switch", "I44"},
 	{"O28", "I45 Switch", "I45"},
-
-	{"O46", "I22 Switch", "I22"},
-	{"O47", "I23 Switch", "I23"},
-
-	{"O31", "I38 Switch", "I38"},
-	{"O32", "I39 Switch", "I39"},
-	{"O04", "I36 Switch", "I36"},
-	{"O05", "I37 Switch", "I37"},
-
-	{"O42", "I43 Switch", "I43"},
-	{"O42", "I44 Switch", "I44"},
-	{"O42", "I45 Switch", "I45"},
-	{"O43", "I42 Switch", "I42"},
-	{"O43", "I44 Switch", "I44"},
-	{"O43", "I45 Switch", "I45"},
-	{"O44", "I42 Switch", "I42"},
-	{"O44", "I43 Switch", "I43"},
-	{"O44", "I45 Switch", "I45"},
-
-	{"GASRC2_VIRTUAL", NULL, "Virtual_GASRC2_Input"},
-	{"I36V", NULL, "GASRC2_VIRTUAL"},
-	{"I37V", NULL, "GASRC2_VIRTUAL"},
-	{"O29", "I36 Switch", "I36V"},
-	{"O30", "I37 Switch", "I37V"},
-
-	{"O26", "I05 Switch", "I05"},
-	{"O26", "I06 Switch", "I06"},
-	{"O26", "I07 Switch", "I07"},
-	{"O27", "I04 Switch", "I04"},
-	{"O27", "I06 Switch", "I06"},
-	{"O27", "I07 Switch", "I07"},
-	{"O28", "I04 Switch", "I04"},
-	{"O28", "I05 Switch", "I05"},
-	{"O28", "I07 Switch", "I07"},
-	{"O29", "I06 Switch", "I06"},
-	{"O29", "I04 Switch", "I04"},
-	{"O29", "I05 Switch", "I05"},
 };
 
 static const struct mtk_base_memif_data memif_data[] = {
@@ -7897,164 +3206,6 @@ static const struct mtk_base_memif_data memif_data[] = {
 		.int_odd_flag_shift = 0,
 	},
 };
-
-static int spdif_in_irq_handler(int irq, void *dev_id)
-{
-	struct mtk_base_afe *afe = dev_id;
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct mtk_base_afe_memif *memif = &afe->memif[MT8519_AFE_MEMIF_UL1];
-	struct mt8519_multi_in_data *multi_in = &afe_priv->multi_in_data;
-
-	multi_in->current_irq_count++;
-	if (multi_in->current_irq_count >= multi_in->notify_irq_count) {
-		snd_pcm_period_elapsed(memif->substream);
-		multi_in->current_irq_count = 0;
-	}
-
-	return 0;
-}
-
-static unsigned int get_spdif_in_clear_bits(unsigned int v)
-{
-	unsigned int bits = 0;
-
-	if (v & AFE_SPDIFIN_DEBUG3_PRE_ERR_NON_STS)
-		bits |= AFE_SPDIFIN_EC_PRE_ERR_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG3_PRE_ERR_B_STS)
-		bits |= AFE_SPDIFIN_EC_PRE_ERR_B_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG3_PRE_ERR_M_STS)
-		bits |= AFE_SPDIFIN_EC_PRE_ERR_M_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG3_PRE_ERR_W_STS)
-		bits |= AFE_SPDIFIN_EC_PRE_ERR_W_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG3_PRE_ERR_BITCNT_STS)
-		bits |= AFE_SPDIFIN_EC_PRE_ERR_BITCNT_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG3_PRE_ERR_PARITY_STS)
-		bits |= AFE_SPDIFIN_EC_PRE_ERR_PARITY_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG3_TIMEOUT_ERR_STS)
-		bits |= AFE_SPDIFIN_EC_TIMEOUT_INT_CLEAR;
-	if (v & AFE_SPDIFIN_INT_EXT2_LRCK_CHANGE)
-		bits |= AFE_SPDIFIN_EC_DATA_LRCK_CHANGE_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG1_DATALAT_ERR)
-		bits |= AFE_SPDIFIN_EC_DATA_LATCH_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG3_CHSTS_PREAMPHASIS_STS)
-		bits |= AFE_SPDIFIN_EC_CHSTS_PREAMPHASIS_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG2_FIFO_ERR)
-		bits |= AFE_SPDIFIN_EC_FIFO_ERR_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG2_CHSTS_INT_FLAG)
-		bits |= AFE_SPDIFIN_EC_CHSTS_COLLECTION_CLEAR;
-	if (v & AFE_SPDIFIN_DEBUG2_PERR_9TIMES_FLAG)
-		bits |= AFE_SPDIFIN_EC_USECODE_COLLECTION_CLEAR;
-
-	return bits;
-}
-
-static unsigned int get_spdif_in_sample_rate(struct mtk_base_afe *afe)
-{
-	unsigned int val, fs;
-
-	regmap_read(afe->regmap, AFE_SPDIFIN_INT_EXT2, &val);
-
-	val &= AFE_SPDIFIN_INT_EXT2_ROUGH_FS_MASK;
-
-	switch (val) {
-	case AFE_SPDIFIN_INT_EXT2_FS_32K:
-		fs = 32000;
-		break;
-	case AFE_SPDIFIN_INT_EXT2_FS_44D1K:
-		fs = 44100;
-		break;
-	case AFE_SPDIFIN_INT_EXT2_FS_48K:
-		fs = 48000;
-		break;
-	case AFE_SPDIFIN_INT_EXT2_FS_88D2K:
-		fs = 88200;
-		break;
-	case AFE_SPDIFIN_INT_EXT2_FS_96K:
-		fs = 96000;
-		break;
-	case AFE_SPDIFIN_INT_EXT2_FS_176D4K:
-		fs = 176400;
-		break;
-	case AFE_SPDIFIN_INT_EXT2_FS_192K:
-		fs = 192000;
-		break;
-	default:
-		fs = 0;
-		break;
-	}
-
-	return fs;
-}
-
-static void spdif_in_reset_and_clear_error(struct mtk_base_afe *afe,
-	unsigned int err_bits)
-{
-	regmap_update_bits(afe->regmap,
-			   AFE_SPDIFIN_CFG0,
-			   AFE_SPDIFIN_CFG0_INT_EN |
-			   AFE_SPDIFIN_CFG0_EN,
-			   0x0);
-
-	regmap_write(afe->regmap, AFE_SPDIFIN_EC, err_bits);
-
-	regmap_update_bits(afe->regmap,
-			   AFE_SPDIFIN_CFG0,
-			   AFE_SPDIFIN_CFG0_INT_EN |
-			   AFE_SPDIFIN_CFG0_EN,
-			   AFE_SPDIFIN_CFG0_INT_EN |
-			   AFE_SPDIFIN_CFG0_EN);
-}
-
-static int spdif_in_detect_irq_handler(int irq, void *dev_id)
-{
-	struct mtk_base_afe *afe = dev_id;
-	struct mt8519_afe_private *afe_priv = afe->platform_priv;
-	struct mt8519_spdif_in_data *spdif_in = &afe_priv->spdif_in_data;
-	unsigned int debug1, debug2, debug3, int_ext2;
-	unsigned int err;
-	unsigned int rate;
-
-	regmap_read(afe->regmap, AFE_SPDIFIN_INT_EXT2, &int_ext2);
-	regmap_read(afe->regmap, AFE_SPDIFIN_DEBUG1, &debug1);
-	regmap_read(afe->regmap, AFE_SPDIFIN_DEBUG2, &debug2);
-	regmap_read(afe->regmap, AFE_SPDIFIN_DEBUG3, &debug3);
-
-	err = (int_ext2 & AFE_SPDIFIN_INT_EXT2_LRCK_CHANGE) |
-	      (debug1 & AFE_SPDIFIN_DEBUG1_DATALAT_ERR) |
-	      (debug2 & AFE_SPDIFIN_DEBUG2_FIFO_ERR) |
-	      (debug3 & AFE_SPDIFIN_DEBUG3_ALL_ERR);
-
-	dev_dbg(afe->dev,
-		"%s int_ext2(0x%x) debug(0x%x,0x%x,0x%x) err(0x%x)\n",
-		__func__, int_ext2, debug1, debug2, debug3, err);
-
-	if (err != 0) {
-		spdif_in_reset_and_clear_error(afe,
-			get_spdif_in_clear_bits(err));
-
-		spdif_in->rate = 0;
-
-		return 0;
-	}
-
-	rate = get_spdif_in_sample_rate(afe);
-	if (rate == 0) {
-		spdif_in_reset_and_clear_error(afe, AFE_SPDIFIN_EC_CLEAR_ALL);
-
-		spdif_in->rate = 0;
-
-		return 0;
-	}
-
-	spdif_in->rate = rate;
-
-	/* clear all interrupt bits */
-	regmap_write(afe->regmap,
-		     AFE_SPDIFIN_EC,
-		     AFE_SPDIFIN_EC_CLEAR_ALL);
-
-	return 0;
-}
 
 static const struct mtk_base_irq_data irq_data[MT8519_AFE_IRQ_NUM] = {
 	{
@@ -8390,7 +3541,7 @@ static const int memif_specified_irqs[MT8519_AFE_MEMIF_NUM] = {
 	[MT8519_AFE_MEMIF_DL2] = MT8519_AFE_IRQ11,
 	[MT8519_AFE_MEMIF_DL3] = MT8519_AFE_IRQ12,
 	[MT8519_AFE_MEMIF_DL6] = MT8519_AFE_IRQ13,
-	[MT8519_AFE_MEMIF_UL1] = MT8519_AFE_IRQ3,
+	[MT8519_AFE_MEMIF_UL1] = MT8519_AFE_IRQ14,
 	[MT8519_AFE_MEMIF_UL2] = MT8519_AFE_IRQ15,
 	[MT8519_AFE_MEMIF_UL3] = MT8519_AFE_IRQ16,
 	[MT8519_AFE_MEMIF_UL4] = MT8519_AFE_IRQ17,
@@ -8399,25 +3550,6 @@ static const int memif_specified_irqs[MT8519_AFE_MEMIF_NUM] = {
 	[MT8519_AFE_MEMIF_UL9] = MT8519_AFE_IRQ20,
 	[MT8519_AFE_MEMIF_UL10] = MT8519_AFE_IRQ21,
 };
-
-static const int aux_irqs[] = {
-	MT8519_AFE_IRQ2,
-};
-
-/* irqs whose status is handled by a driver routine, not period_elapsed */
-static bool mt8519_afe_irq_custom_handler(int irq_id, int irq, void *dev_id)
-{
-	switch (irq_id) {
-	case MT8519_AFE_IRQ2:
-		spdif_in_detect_irq_handler(irq, dev_id);
-		return true;
-	case MT8519_AFE_IRQ3:
-		spdif_in_irq_handler(irq, dev_id);
-		return true;
-	default:
-		return false;
-	}
-}
 
 static const struct regmap_config mt8519_afe_regmap_config = {
 	.reg_bits = 32,
@@ -8477,29 +3609,9 @@ static irqreturn_t mt8519_afe_irq_handler(int irq, void *dev_id)
 		else
 			afe_irq_clr_bits |= irq_clr_bits;
 
-		if (!mt8519_afe_irq_custom_handler(memif->irq_usage, irq, dev_id))
-			snd_pcm_period_elapsed(memif->substream);
+		snd_pcm_period_elapsed(memif->substream);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(aux_irqs); i++) {
-		struct mtk_base_irq_data const *irq_data;
-		unsigned int irq_id = aux_irqs[i];
-
-		irq_data = afe->irqs[irq_id].irq_data;
-
-		irq_status_bits = BIT(irq_data->irq_status_shift);
-		irq_clr_bits = BIT(irq_data->irq_clr_shift);
-
-		if (!(val & irq_status_bits))
-			continue;
-
-		if (irq_data->irq_clr_reg == ASYS_IRQ_CLR)
-			asys_irq_clr_bits |= irq_clr_bits;
-		else
-			afe_irq_clr_bits |= irq_clr_bits;
-
-		mt8519_afe_irq_custom_handler(irq_id, irq, dev_id);
-	}
 
 err_irq:
 	/* clear irq */
@@ -8840,7 +3952,6 @@ static void mt8519_afe_parse_of(struct mtk_base_afe *afe,
 	char prop[128];
 	unsigned int val[2];
 	struct mt8519_etdm_data *etdm_data;
-	struct mt8519_gasrc_data *gasrc_data;
 	struct {
 		char *name;
 		unsigned int val;
@@ -8866,15 +3977,6 @@ static void mt8519_afe_parse_of(struct mtk_base_afe *afe,
 		{"etdm1-in", MT8519_ETDM1, SNDRV_PCM_STREAM_CAPTURE},
 		{"etdm2-out", MT8519_ETDM2, SNDRV_PCM_STREAM_PLAYBACK},
 		{"etdm2-in", MT8519_ETDM2, SNDRV_PCM_STREAM_CAPTURE},
-	};
-	struct {
-		char *name;
-		unsigned int set;
-	} of_afe_gasrcs[] = {
-		{"gasrc0", MT8519_GASRC0},
-		{"gasrc1", MT8519_GASRC1},
-		{"gasrc2", MT8519_GASRC2},
-		{"gasrc3", MT8519_GASRC3},
 	};
 
 	ret = of_property_read_u32_array(np, "mediatek,etdm-clock-modes",
@@ -9017,50 +4119,6 @@ static void mt8519_afe_parse_of(struct mtk_base_afe *afe,
 		}
 	}
 
-	ret = of_property_read_u32_array(np, "mediatek,dmic-two-wire-mode",
-					 &temps[0],
-					 1);
-	if (ret == 0)
-		afe_priv->dmic_data.two_wire_mode = temps[0];
-
-	ret = of_property_read_u32_array(np, "mediatek,dmic-clk-phases",
-					 &temps[0],
-					 2);
-	if (ret == 0) {
-		afe_priv->dmic_data.clk_phase_sel_ch1 = temps[0];
-		afe_priv->dmic_data.clk_phase_sel_ch2 = temps[1];
-	} else if (!afe_priv->dmic_data.two_wire_mode) {
-		afe_priv->dmic_data.clk_phase_sel_ch1 = 0;
-		afe_priv->dmic_data.clk_phase_sel_ch2 = 4;
-	}
-
-	ret = of_property_read_u32_array(np, "mediatek,dmic-src-sels",
-					 &afe_priv->dmic_data.dmic_src_sel[0],
-					 DMIC_MAX_CH);
-	if (ret != 0) {
-		if (afe_priv->dmic_data.two_wire_mode) {
-			afe_priv->dmic_data.dmic_src_sel[0] = 0;
-			afe_priv->dmic_data.dmic_src_sel[1] = 1;
-			afe_priv->dmic_data.dmic_src_sel[2] = 2;
-			afe_priv->dmic_data.dmic_src_sel[3] = 3;
-			afe_priv->dmic_data.dmic_src_sel[4] = 4;
-			afe_priv->dmic_data.dmic_src_sel[5] = 5;
-			afe_priv->dmic_data.dmic_src_sel[6] = 6;
-			afe_priv->dmic_data.dmic_src_sel[7] = 7;
-		} else {
-			afe_priv->dmic_data.dmic_src_sel[0] = 0;
-			afe_priv->dmic_data.dmic_src_sel[2] = 1;
-			afe_priv->dmic_data.dmic_src_sel[4] = 2;
-			afe_priv->dmic_data.dmic_src_sel[6] = 3;
-		}
-	}
-
-	afe_priv->dmic_data.iir_on = of_property_read_bool(np,
-		"mediatek,dmic-iir-on");
-
-	of_property_read_u32(np,
-		"mediatek,dmic-setup-time-us",
-		&afe_priv->dmic_data.setup_time_us);
 
 	for (i = 0; i < ARRAY_SIZE(of_fe_table); i++) {
 		bool valid_sram;
@@ -9092,31 +4150,6 @@ static void mt8519_afe_parse_of(struct mtk_base_afe *afe,
 
 	afe_priv->use_bypass_afe_pinmux = of_property_read_bool(np,
 		"mediatek,use-bypass-afe-pinmux");
-
-	of_property_read_u32(np,
-		"mediatek,spdif-in-opt-mux",
-		&afe_priv->spdif_in_data.ports_mux[SPDIF_IN_PORT_OPT]);
-
-	of_property_read_u32(np,
-		"mediatek,spdif-in-coa-mux",
-		&afe_priv->spdif_in_data.ports_mux[SPDIF_IN_PORT_COAXIAL]);
-
-	of_property_read_u32(np,
-		"mediatek,spdif-in-arc-mux",
-		&afe_priv->spdif_in_data.ports_mux[SPDIF_IN_PORT_ARC]);
-
-	for (i = 0; i < ARRAY_SIZE(of_afe_gasrcs); i++) {
-		memset(val, 0, sizeof(val));
-		gasrc_data = &afe_priv->gasrc_data[of_afe_gasrcs[i].set];
-
-		snprintf(prop, sizeof(prop), "mediatek,%s-fix-rate",
-			of_afe_gasrcs[i].name);
-		ret = of_property_read_u32_array(np, prop, &val[0], 2);
-		if (ret)
-			continue;
-		gasrc_data->fix_input_rate = val[0];
-		gasrc_data->fix_output_rate = val[1];
-	}
 }
 
 static int mt8519_afe_component_probe(struct snd_soc_component *component)
@@ -9126,9 +4159,6 @@ static int mt8519_afe_component_probe(struct snd_soc_component *component)
 
 	snd_soc_component_init_regmap(component, afe->regmap);
 
-	ret = mt8519_afe_add_controls(component);
-	if (ret)
-		return ret;
 
 	ret = mt8519_afe_handle_etdm_force_on(afe, true);
 	if (ret)
@@ -9328,7 +4358,6 @@ static int mt8519_afe_pcm_dev_probe(struct platform_device *pdev)
 
 	mt8519_afe_init_registers(afe);
 
-	mt8519_afe_init_debugfs(afe);
 
 	return 0;
 
@@ -9352,7 +4381,6 @@ static void mt8519_afe_pcm_dev_remove(struct platform_device *pdev)
 	/* DAPM may still write registers while unregistering: clocks on */
 	snd_soc_unregister_component(&pdev->dev);
 
-	mt8519_afe_cleanup_debugfs(afe);
 
 	mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_AFE_CONN);
 	mt8519_afe_disable_top_cg(afe, MT8519_TOP_CG_AFE);
@@ -9391,4 +4419,4 @@ module_platform_driver(mt8519_afe_pcm_driver);
 
 MODULE_DESCRIPTION("Mediatek ALSA SoC AFE platform driver");
 MODULE_AUTHOR("Jia Zeng <jia.zeng@mediatek.com>");
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

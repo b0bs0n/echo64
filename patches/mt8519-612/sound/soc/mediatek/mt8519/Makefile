@@ -4,9 +4,7 @@
 # platform driver
 snd-soc-mt8519-afe-y := \
 	mt8519-afe-pcm.o \
-	mt8519-afe-utils.o \
-	mt8519-afe-controls.o \
-	mt8519-afe-debug.o
+	mt8519-afe-utils.o
 
 obj-$(CONFIG_SND_SOC_MT8519) += snd-soc-mt8519-afe.o
 

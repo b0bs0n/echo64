@@ -4,10 +4,9 @@
  *
  * Copyright (c) 2021 MediaTek Inc.
  *
- * Direct AFE topology only: memif front ends routed through DPCM to the
- * ETDM, PCM, DMIC, GASRC, SPDIF-in and multi-in back ends. The speaker amp
- * (max98396/tas2764) sits on ETDM2_OUT and the microphone ADC
- * (ak5704/tlv320adcx140) on ETDM1_IN; both are bound from the device tree.
+ * Direct AFE DPCM topology: memif front ends (preserving stable PCM indices
+ * DL2 = hw:0,1 and UL9 = hw:0,9) routed through the AFE interconnect to the
+ * ETDM1_IN, ETDM2_OUT, ETDM2_IN, and VIRTUAL_DL_SRC back ends.
  */
 
 #include <linux/module.h>
@@ -20,14 +19,13 @@
 
 #define PREFIX "mediatek,"
 
-/* AFE ETDM sets; must match the CPU DAI layout of mt8519-afe-pcm */
 enum {
 	MENDOCINO_ETDM1 = 0,
 	MENDOCINO_ETDM2,
 	MENDOCINO_ETDM_SETS,
 };
 
-/* the TI ADC needs at least this MCLK whatever the sample rate */
+/* TI ADCs require at least 12.288 MHz MCLK across sample rates */
 #define MENDOCINO_MIN_ADC_MCLK 12288000
 
 struct mendocino_etdm_data {
@@ -43,21 +41,13 @@ struct mendocino_etdm_data {
 	unsigned int fix_channels_out;
 };
 
-struct mendocino_fix_data {
-	unsigned int fix_rate;
-	unsigned int fix_channels;
-	unsigned int fix_bit_width;
-};
-
 struct mendocino_priv {
 	struct mendocino_etdm_data etdm_data[MENDOCINO_ETDM_SETS];
-	struct mendocino_fix_data dmic_data;
-	struct mendocino_fix_data multi_in_data;
 	struct device_node *platform_node;
 };
 
 enum {
-	/* FE: order fixes the PCM device numbers (DL2 = 1, UL9 = 9) */
+	/* FE order fixes ALSA PCM device numbers (DL2 = 1, UL9 = 9) */
 	DAI_LINK_DLM_PLAYBACK = 0,
 	DAI_LINK_DL2_PLAYBACK,
 	DAI_LINK_DL3_PLAYBACK,
@@ -74,34 +64,11 @@ enum {
 	DAI_LINK_ETDM1_IN,
 	DAI_LINK_ETDM2_OUT,
 	DAI_LINK_ETDM2_IN,
-	DAI_LINK_PCM_INTF,
 	DAI_LINK_VIRTUAL_DL_SOURCE,
-	DAI_LINK_DMIC,
-	DAI_LINK_INT_ADDA,
-	DAI_LINK_GASRC0,
-	DAI_LINK_GASRC1,
-	DAI_LINK_GASRC2,
-	DAI_LINK_VIRTUAL_GASRC2,
-	DAI_LINK_GASRC3,
-	DAI_LINK_SPDIF_IN,
-	DAI_LINK_MULTI_IN,
 	DAI_LINK_NUM
 };
 
-static const struct snd_soc_dapm_widget mendocino_widgets[] = {
-	SND_SOC_DAPM_OUTPUT("HFP Out"),
-	SND_SOC_DAPM_INPUT("HFP In"),
-};
-
-static const struct snd_soc_dapm_route mendocino_routes[] = {
-	{ "HFP Out", NULL, "PCM1 Playback" },
-	{ "PCM1 Capture", NULL, "HFP In" },
-};
-
-/*
- * Codec DAI names used by the stock device tree, mapped to the names the
- * mainline drivers register.
- */
+/* Stock device-tree codec DAI names mapped to mainline codec DAI names */
 static const struct {
 	const char *stock;
 	const char *mainline;
@@ -203,11 +170,6 @@ static int mendocino_etdm_hw_params(struct snd_pcm_substream *substream,
 		}
 	}
 
-	/*
-	 * Mainline tlv320adcx140 inverts BCLK once internally for DSP_A/DSP_B
-	 * formats and again for IB_NF (cancelling to BCLKINV=0), matching the
-	 * stock hardware edge, so ASoC's link dai_fmt is used directly.
-	 */
 	return 0;
 }
 
@@ -240,14 +202,6 @@ static int mendocino_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		fix_rate = etdm->fix_rate_in;
 		fix_bit_width = etdm->fix_bit_width_in;
 		fix_channels = etdm->fix_channels_in;
-		break;
-	case DAI_LINK_DMIC:
-		fix_rate = priv->dmic_data.fix_rate;
-		fix_bit_width = priv->dmic_data.fix_bit_width;
-		fix_channels = priv->dmic_data.fix_channels;
-		break;
-	case DAI_LINK_MULTI_IN:
-		fix_bit_width = priv->multi_in_data.fix_bit_width;
 		break;
 	default:
 		break;
@@ -282,7 +236,6 @@ static int mendocino_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	return 0;
 }
 
-/* FE: memory interfaces, platform filled in from "mediatek,platform" */
 #define MENDOCINO_FE_DEFS(_name, _cpu)					\
 	SND_SOC_DAILINK_DEFS(_name,					\
 			     DAILINK_COMP_ARRAY(COMP_CPU(_cpu)),	\
@@ -302,7 +255,6 @@ MENDOCINO_FE_DEFS(ul9_capture, "UL9");
 MENDOCINO_FE_DEFS(ul10_capture, "UL10");
 MENDOCINO_FE_DEFS(ul1_capture, "UL1");
 
-/* BE whose codec may be replaced from the device tree: one real slot */
 #define MENDOCINO_BE_CODEC_DEFS(_name, _cpu)				\
 	SND_SOC_DAILINK_DEFS(_name,					\
 		DAILINK_COMP_ARRAY(COMP_CPU(_cpu)),			\
@@ -310,23 +262,10 @@ MENDOCINO_FE_DEFS(ul1_capture, "UL1");
 					      "snd-soc-dummy-dai")),	\
 		DAILINK_COMP_ARRAY(COMP_EMPTY()))
 
-/* BE without an external codec */
-#define MENDOCINO_BE_DEFS(_name, _cpu) MENDOCINO_FE_DEFS(_name, _cpu)
-
 MENDOCINO_BE_CODEC_DEFS(etdm1_in, "ETDM1_IN");
 MENDOCINO_BE_CODEC_DEFS(etdm2_out, "ETDM2_OUT");
 MENDOCINO_BE_CODEC_DEFS(etdm2_in, "ETDM2_IN");
-MENDOCINO_BE_DEFS(pcm1, "PCM1");
-MENDOCINO_BE_DEFS(virtual_dl_src, "VIRTUAL_DL_SRC");
-MENDOCINO_BE_DEFS(dmic, "DMIC");
-MENDOCINO_BE_DEFS(adda, "INT ADDA");
-MENDOCINO_BE_DEFS(gasrc0, "GASRC0");
-MENDOCINO_BE_DEFS(gasrc1, "GASRC1");
-MENDOCINO_BE_DEFS(gasrc2, "GASRC2");
-MENDOCINO_BE_DEFS(gasrc2_virtual, "GASRC2_VIRTUAL");
-MENDOCINO_BE_DEFS(gasrc3, "GASRC3");
-MENDOCINO_BE_DEFS(spdif_in, "SPDIF_IN");
-MENDOCINO_BE_DEFS(multi_in, "MULTI_IN");
+MENDOCINO_FE_DEFS(virtual_dl_src, "VIRTUAL_DL_SRC");
 
 #define MENDOCINO_FE_LINK(_id, _name, _stream, _dir, _defs)		\
 	[_id] = {							\
@@ -340,18 +279,6 @@ MENDOCINO_BE_DEFS(multi_in, "MULTI_IN");
 		SND_SOC_DAILINK_REG(_defs),				\
 	}
 
-#define MENDOCINO_BE_LINK(_id, _name, _defs)				\
-	[_id] = {							\
-		.name = _name,						\
-		.id = _id,						\
-		.no_pcm = 1,						\
-		SND_SOC_DAILINK_REG(_defs),				\
-	}
-
-/*
- * dai_fmt is from the codec's point of view (CBC_CFC: AFE drives BCLK and
- * LRCK); the core hands the CPU DAI the flipped, direct spec.
- */
 #define MENDOCINO_ETDM_LINK(_id, _name, _dir, _defs)			\
 	[_id] = {							\
 		.name = _name,						\
@@ -397,33 +324,11 @@ static struct snd_soc_dai_link mendocino_dai_links[DAI_LINK_NUM] = {
 			    playback_only, etdm2_out),
 	MENDOCINO_ETDM_LINK(DAI_LINK_ETDM2_IN, "ETDM2_IN BE",
 			    capture_only, etdm2_in),
-	[DAI_LINK_PCM_INTF] = {
-		.name = "PCM1 BE",
-		.id = DAI_LINK_PCM_INTF,
+	[DAI_LINK_VIRTUAL_DL_SOURCE] = {
+		.name = "VIRTUAL_DL_SRC BE",
+		.id = DAI_LINK_VIRTUAL_DL_SOURCE,
 		.no_pcm = 1,
-		.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
-			   SND_SOC_DAIFMT_CBC_CFC,
-		SND_SOC_DAILINK_REG(pcm1),
-	},
-	MENDOCINO_BE_LINK(DAI_LINK_VIRTUAL_DL_SOURCE, "VIRTUAL_DL_SRC BE",
-			  virtual_dl_src),
-	MENDOCINO_BE_LINK(DAI_LINK_DMIC, "DMIC BE", dmic),
-	MENDOCINO_BE_LINK(DAI_LINK_INT_ADDA, "MTK Codec", adda),
-	MENDOCINO_BE_LINK(DAI_LINK_GASRC0, "GASRC0 BE", gasrc0),
-	MENDOCINO_BE_LINK(DAI_LINK_GASRC1, "GASRC1 BE", gasrc1),
-	MENDOCINO_BE_LINK(DAI_LINK_GASRC2, "GASRC2 BE", gasrc2),
-	MENDOCINO_BE_LINK(DAI_LINK_VIRTUAL_GASRC2, "GASRC2_VIRTUAL BE",
-			  gasrc2_virtual),
-	MENDOCINO_BE_LINK(DAI_LINK_GASRC3, "GASRC3 BE", gasrc3),
-	MENDOCINO_BE_LINK(DAI_LINK_SPDIF_IN, "SPDIF_IN BE", spdif_in),
-	[DAI_LINK_MULTI_IN] = {
-		.name = "MULTI_IN BE",
-		.id = DAI_LINK_MULTI_IN,
-		.no_pcm = 1,
-		/* the external source drives the multi-in clocks */
-		.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
-			   SND_SOC_DAIFMT_CBP_CFP,
-		SND_SOC_DAILINK_REG(multi_in),
+		SND_SOC_DAILINK_REG(virtual_dl_src),
 	},
 };
 
@@ -455,8 +360,6 @@ static void mendocino_parse_of_codec(struct device *dev,
 			if (!codec_node)
 				continue;
 			if (!of_device_is_available(codec_node)) {
-				dev_info(dev, "%s: codec%u %pOF disabled, skipping\n",
-					 name, i, codec_node);
 				of_node_put(codec_node);
 				continue;
 			}
@@ -481,8 +384,6 @@ static void mendocino_parse_of_codec(struct device *dev,
 		return;
 
 	if (!of_device_is_available(codec_node)) {
-		dev_info(dev, "%s: codec %pOF disabled, using dummy\n",
-			 name, codec_node);
 		of_node_put(codec_node);
 		return;
 	}
@@ -496,35 +397,10 @@ static void mendocino_parse_of_codec(struct device *dev,
 		codec->dai_name = mendocino_map_dai_name(dai_name);
 }
 
-static bool mendocino_rate_ok(unsigned int rate)
-{
-	return rate >= 8000 && rate <= 384000;
-}
-
-static bool mendocino_channels_ok(unsigned int channels)
-{
-	return channels >= 1 && channels <= 16;
-}
-
-static bool mendocino_bit_width_ok(unsigned int width)
-{
-	return width == 16 || width == 32;
-}
-
 static void mendocino_parse_of(struct snd_soc_card *card,
 			       struct device_node *np)
 {
 	struct mendocino_priv *priv = snd_soc_card_get_drvdata(card);
-	static const struct {
-		const char *name;
-		unsigned int link_id;
-	} fmt_links[] = {
-		{ "etdm1-in", DAI_LINK_ETDM1_IN },
-		{ "etdm2-out", DAI_LINK_ETDM2_OUT },
-		{ "etdm2-in", DAI_LINK_ETDM2_IN },
-		{ "pcm-intf", DAI_LINK_PCM_INTF },
-		{ "multi-in", DAI_LINK_MULTI_IN },
-	};
 	static const struct {
 		const char *name;
 		unsigned int val;
@@ -554,14 +430,17 @@ static void mendocino_parse_of(struct snd_soc_card *card,
 
 	snd_soc_of_parse_card_name(card, PREFIX "card-name");
 
-	for (i = 0; i < ARRAY_SIZE(fmt_links); i++) {
+	for (i = 0; i < ARRAY_SIZE(etdm_links); i++) {
+		struct mendocino_etdm_data *etdm =
+			&priv->etdm_data[etdm_links[i].set];
+		const char *name = etdm_links[i].name;
+		bool out = etdm_links[i].out;
 		unsigned int bck_inverse = 0;
 		bool lrck_inverse;
 
-		dai_link = &mendocino_dai_links[fmt_links[i].link_id];
+		dai_link = &mendocino_dai_links[etdm_links[i].link_id];
 
-		snprintf(prop, sizeof(prop), PREFIX "%s-format",
-			 fmt_links[i].name);
+		snprintf(prop, sizeof(prop), PREFIX "%s-format", name);
 		if (!of_property_read_string(np, prop, &str)) {
 			for (j = 0; j < ARRAY_SIZE(fmt_table); j++) {
 				if (strcmp(str, fmt_table[j].name))
@@ -572,21 +451,18 @@ static void mendocino_parse_of(struct snd_soc_card *card,
 			}
 		}
 
-		/* 1: the AFE drives the clocks, 0: the codec does */
-		snprintf(prop, sizeof(prop), PREFIX "%s-master-clock",
-			 fmt_links[i].name);
+		/* 1: AFE drives clocks; 0: codec drives clocks */
+		snprintf(prop, sizeof(prop), PREFIX "%s-master-clock", name);
 		if (!of_property_read_u32(np, prop, &val)) {
 			dai_link->dai_fmt &= ~SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK;
 			dai_link->dai_fmt |= val ? SND_SOC_DAIFMT_CBC_CFC :
 						   SND_SOC_DAIFMT_CBP_CFP;
 		}
 
-		snprintf(prop, sizeof(prop), PREFIX "%s-lrck-inverse",
-			 fmt_links[i].name);
+		snprintf(prop, sizeof(prop), PREFIX "%s-lrck-inverse", name);
 		lrck_inverse = of_property_read_bool(np, prop);
 
-		snprintf(prop, sizeof(prop), PREFIX "%s-bck-inverse",
-			 fmt_links[i].name);
+		snprintf(prop, sizeof(prop), PREFIX "%s-bck-inverse", name);
 		of_property_read_u32(np, prop, &bck_inverse);
 
 		dai_link->dai_fmt &= ~SND_SOC_DAIFMT_INV_MASK;
@@ -598,15 +474,6 @@ static void mendocino_parse_of(struct snd_soc_card *card,
 			dai_link->dai_fmt |= SND_SOC_DAIFMT_IB_NF;
 		else
 			dai_link->dai_fmt |= SND_SOC_DAIFMT_NB_NF;
-	}
-
-	for (i = 0; i < ARRAY_SIZE(etdm_links); i++) {
-		struct mendocino_etdm_data *etdm =
-			&priv->etdm_data[etdm_links[i].set];
-		const char *name = etdm_links[i].name;
-		bool out = etdm_links[i].out;
-
-		dai_link = &mendocino_dai_links[etdm_links[i].link_id];
 
 		snprintf(prop, sizeof(prop), PREFIX "%s-mclk-multiplier", name);
 		if (!of_property_read_u32(np, prop, &val)) {
@@ -626,7 +493,7 @@ static void mendocino_parse_of(struct snd_soc_card *card,
 
 		snprintf(prop, sizeof(prop), PREFIX "%s-fix-rate", name);
 		if (!of_property_read_u32(np, prop, &val) &&
-		    mendocino_rate_ok(val)) {
+		    val >= 8000 && val <= 384000) {
 			if (out)
 				etdm->fix_rate_out = val;
 			else
@@ -637,7 +504,7 @@ static void mendocino_parse_of(struct snd_soc_card *card,
 
 		snprintf(prop, sizeof(prop), PREFIX "%s-fix-bit-width", name);
 		if (!of_property_read_u32(np, prop, &val) &&
-		    mendocino_bit_width_ok(val)) {
+		    (val == 16 || val == 32)) {
 			if (out)
 				etdm->fix_bit_width_out = val;
 			else
@@ -648,7 +515,7 @@ static void mendocino_parse_of(struct snd_soc_card *card,
 
 		snprintf(prop, sizeof(prop), PREFIX "%s-fix-channels", name);
 		if (!of_property_read_u32(np, prop, &val) &&
-		    mendocino_channels_ok(val)) {
+		    val >= 1 && val <= 16) {
 			if (out)
 				etdm->fix_channels_out = val;
 			else
@@ -668,30 +535,6 @@ static void mendocino_parse_of(struct snd_soc_card *card,
 		if (of_property_read_bool(np, prop))
 			dai_link->ignore_suspend = 1;
 	}
-
-	dai_link = &mendocino_dai_links[DAI_LINK_DMIC];
-	if (!of_property_read_u32(np, PREFIX "dmic-fix-rate", &val) &&
-	    val >= 8000 && val <= 48000) {
-		priv->dmic_data.fix_rate = val;
-		dai_link->be_hw_params_fixup = mendocino_be_hw_params_fixup;
-	}
-	if (!of_property_read_u32(np, PREFIX "dmic-fix-bit-width", &val) &&
-	    mendocino_bit_width_ok(val)) {
-		priv->dmic_data.fix_bit_width = val;
-		dai_link->be_hw_params_fixup = mendocino_be_hw_params_fixup;
-	}
-	if (!of_property_read_u32(np, PREFIX "dmic-fix-channels", &val) &&
-	    val >= 1 && val <= 8) {
-		priv->dmic_data.fix_channels = val;
-		dai_link->be_hw_params_fixup = mendocino_be_hw_params_fixup;
-	}
-
-	if (!of_property_read_u32(np, PREFIX "multi-in-fix-bit-width", &val) &&
-	    mendocino_bit_width_ok(val)) {
-		priv->multi_in_data.fix_bit_width = val;
-		mendocino_dai_links[DAI_LINK_MULTI_IN].be_hw_params_fixup =
-			mendocino_be_hw_params_fixup;
-	}
 }
 
 static struct snd_soc_card mendocino_card = {
@@ -699,10 +542,6 @@ static struct snd_soc_card mendocino_card = {
 	.owner = THIS_MODULE,
 	.dai_link = mendocino_dai_links,
 	.num_links = ARRAY_SIZE(mendocino_dai_links),
-	.dapm_widgets = mendocino_widgets,
-	.num_dapm_widgets = ARRAY_SIZE(mendocino_widgets),
-	.dapm_routes = mendocino_routes,
-	.num_dapm_routes = ARRAY_SIZE(mendocino_routes),
 };
 
 static void mendocino_put_of_nodes(void *data)
@@ -798,6 +637,5 @@ static struct platform_driver mendocino_driver = {
 };
 module_platform_driver(mendocino_driver);
 
-MODULE_DESCRIPTION("MT8519 mendocino ALSA SoC machine driver");
+MODULE_DESCRIPTION("MT8519 mendocino machine driver");
 MODULE_LICENSE("GPL");
-MODULE_ALIAS("platform:mt8519-mendocino");

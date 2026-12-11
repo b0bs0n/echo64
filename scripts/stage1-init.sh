@@ -108,7 +108,7 @@ if mount -t ubifs -o "$DATA_MODE" ubi0:userdata /newroot/data >/dev/kmsg 2>&1 ||
     cp /newroot/data/techo5-linux/wpa_supplicant.conf /newroot/etc/wpa_supplicant/wpa_supplicant.conf
     chmod 0600 /newroot/etc/wpa_supplicant/wpa_supplicant.conf
   fi
-  for k in /newroot/data/cannoli64/authorized_keys /newroot/data/techo5-linux/authorized_keys /newroot/data/misc/echolocal/ssh/authorized_keys; do
+  for k in /newroot/data/cannoli64/authorized_keys /newroot/data/techo5-linux/authorized_keys /newroot/data/misc/echolocal/ssh/authorized_keys /newroot/data/techo5-linux/ssh/authorized_keys /newroot/data/ssh/authorized_keys; do
     if [ -f "$k" ]; then
       cp "$k" /newroot/root/.ssh/authorized_keys
       chmod 0600 /newroot/root/.ssh/authorized_keys

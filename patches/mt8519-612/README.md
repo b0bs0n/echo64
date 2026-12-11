@@ -14,9 +14,9 @@ Drop-in files and unified patches for a mainline Linux 6.12 LTS tree (`src/linux
 | `drivers/gpio/gpio-amzncpld.c`, `include/dt-bindings/gpio/amzncpld-gpio.h` | board CPLD GPIO/IRQ expander (`0x08`), 6.12 `gpio_irq_chip` |
 | `drivers/leds/leds-aw210xx.c` | AW21018 multicolor LED driver on `led-class-multicolor` |
 | `drivers/leds/leds-is31fl3246.c` | IS31FL3246 LED driver on `led-class-multicolor` |
-| `drivers/misc/cannoli-board-probe.c` | Multi-SKU I2C hardware detector for Echo Dot 5th Gen and Echo Pop using mainline `of_changeset` |
+| `drivers/misc/cannoli-board-probe.c` | Table-driven multi-SKU I2C hardware detector for `cannoli` and `churro` using mainline `of_changeset` |
 | `drivers/regulator/mt6395-regulator.c` | MT6395 PMIC (i2c1) |
-| `sound/soc/mediatek/mt8519/*` | MT8519 AFE PCM/ETDM/controls/utils/debug + lean `mendocino` machine driver (ADSP-free, with `0x1068f000` ADSP-bus DRAM remap) |
+| `sound/soc/mediatek/mt8519/*` | Lean MT8519 AFE PCM/ETDM/utils + `mendocino` machine driver (ADSP-free, with `0x1068f000` ADSP-bus DRAM remap) |
 | `sound/soc/codecs/ak5704.{c,h}` | AKM AK5704 4-channel microphone ADC (`S16_LE \| S24_LE \| S32_LE`) |
 | `sound/soc/codecs/es7243l.{c,h}` | Everest ES7243L 2-channel microphone ADC (supports dual-chip 4-channel TDM DSP-A) |
 

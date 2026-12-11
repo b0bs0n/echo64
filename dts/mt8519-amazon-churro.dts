@@ -298,8 +298,4 @@
 	mediatek,etdm1-in-force-channels = <4>;
 	mediatek,etdm1-in-force-bit-width = <32>;
 	mediatek,etdm1-in-force-master-clock = <1>;
-	mediatek,gasrc0-fix-rate = <0 48000>;
-	mediatek,gasrc1-fix-rate = <0 48000>;
-	mediatek,gasrc2-fix-rate = <0 48000>;
-	mediatek,gasrc3-fix-rate = <0 48000>;
 };

@@ -255,33 +255,35 @@ for req in init bin/busybox usr/sbin/ubiattach usr/sbin/ubiblock lib/ld-musl-aar
 done
 echo "[boot] Stage-1 initramfs verified: $(ls -lh "${INITRD_OUT}" | awk '{print $5}')"
 
-# 4. Build per-board Kernel Image, DTB, safety pre-flight, and FIT .itb
+# 4. Build unified MT8519 Kernel Image once, then package per-board DTB + FIT .itb
+IMAGE_OUT="${BUILD_DIR}/fit/out/Image-alpine"
+if [ -n "${KERNEL_IMAGE}" ]; then
+	# arm64 Image header magic "ARM\x64" at offset 0x38
+	IMG_MAGIC="$(dd if="${KERNEL_IMAGE}" bs=1 skip=56 count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+	[ "${IMG_MAGIC}" = "41524d64" ] || { echo "ERROR: ${KERNEL_IMAGE} is not an arm64 Image" >&2; exit 1; }
+	echo "[boot] Using prebuilt kernel ${KERNEL_IMAGE} (Kconfig checks skipped)"
+	cp "${KERNEL_IMAGE}" "${IMAGE_OUT}"
+else
+	echo "[boot] === Building unified MT8519 Linux ${LINUX_VER} Image ==="
+	KBUILD="${BUILD_DIR}/kbuild"
+	mkdir -p "${KBUILD}"
+	cp "${WORK_ROOT}/configs/mt8519-612-base.config" "${KBUILD}/.config"
+	make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 olddefconfig >/dev/null
+	make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 -j"${JOBS}" Image
+
+	for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y \
+	           CONFIG_MTK_SOC_THERMAL=y CONFIG_TSL2540=y CONFIG_PWM_MEDIATEK=y CONFIG_LEDS_AW210XX=y; do
+		grep -q "^${cfg}$" "${KBUILD}/.config" || {
+			echo "ERROR: ${cfg} missing in unified MT8519 kernel .config!" >&2
+			exit 1
+		}
+	done
+	cp "${KBUILD}/arch/arm64/boot/Image" "${IMAGE_OUT}"
+fi
+
 MAX_FIT_BYTES=$((0xD0B000))
 for board in ${BOARDS}; do
-	echo "[boot] === Building Linux ${LINUX_VER} + FIT for ${board} ==="
-	IMAGE_OUT="${BUILD_DIR}/fit/out/Image-alpine"
-	if [ -n "${KERNEL_IMAGE}" ]; then
-		# arm64 Image header magic "ARM\x64" at offset 0x38
-		IMG_MAGIC="$(dd if="${KERNEL_IMAGE}" bs=1 skip=56 count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
-		[ "${IMG_MAGIC}" = "41524d64" ] || { echo "ERROR: ${KERNEL_IMAGE} is not an arm64 Image" >&2; exit 1; }
-		echo "[boot] Using prebuilt kernel ${KERNEL_IMAGE} (Kconfig checks skipped)"
-		cp "${KERNEL_IMAGE}" "${IMAGE_OUT}"
-	else
-		KBUILD="${BUILD_DIR}/kbuild-${board}"
-		mkdir -p "${KBUILD}"
-		cat "${WORK_ROOT}/configs/mt8519-612-base.config" \
-			"${WORK_ROOT}/configs/${board}-612.fragment" > "${KBUILD}/.config"
-		make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 olddefconfig >/dev/null
-		make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=arm64 -j"${JOBS}" Image
-
-		for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y CONFIG_MTK_SOC_THERMAL=y; do
-			grep -q "^${cfg}$" "${KBUILD}/.config" || {
-				echo "ERROR: ${cfg} missing in ${board} kernel .config!" >&2
-				exit 1
-			}
-		done
-		cp "${KBUILD}/arch/arm64/boot/Image" "${IMAGE_OUT}"
-	fi
+	echo "[boot] === Packaging DTB + FIT for ${board} ==="
 
 	DTB_OUT="${BUILD_DIR}/fit/out/mt8519-amazon-${board}-flash.dtb"
 	if [ -n "${DTB}" ]; then
