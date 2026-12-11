@@ -4,7 +4,7 @@ pkgver=0.1.0
 pkgrel=0
 # b0bs0n/techo5 commit CI builds and publishes. Single source of truth: apk-repo.yml reads it,
 # and changing it bumps this package's pkgrel (build-aports.sh counts commits to aports/techo5-echod).
-_techo5_commit="47b866ba3a7ae56388c5dfd3362ab68cb60f0e83"
+_techo5_commit="e74407d08b936a01ad32e9761b94ef795d57363f"
 pkgdesc="TECHO5 64-bit echod daemon for echo64 (board-selected via install_if)"
 url="https://github.com/HuskerMinion/techo5"
 arch="aarch64"
