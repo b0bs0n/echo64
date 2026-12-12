@@ -647,6 +647,8 @@ static void test_hot_swap_pipeline(const uint8_t *buf, size_t len, const char *n
     uint64_t t = 0;
     for (int it = 0; it < HOT_SWAPS; it++) {
         echo_mic_fl_load_model((uint32_t)it + 1u, dup_buf(buf, len), (uint32_t)len, 8);
+        CHECK(g_fl.ww.verifier[0].head == 0, "features survived model swap");
+        g_fl.ww.verifier[0].head = 1;
         fill_block(mics, ref, &t);
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
         CHECK(!(meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR), "%s: model error after swap %d", name,
@@ -654,6 +656,16 @@ static void test_hot_swap_pipeline(const uint8_t *buf, size_t len, const char *n
     }
     CHECK(g_fl.model && g_fl.model->valid && g_fl.loaded_gen == (uint32_t)HOT_SWAPS,
           "%s: last swap not applied", name);
+    CHECK(g_fl.ww.verify == fl_is_alexa_v2(buf, (uint32_t)len) &&
+              g_fl.ww.verify == g_fl.ref_ww.verify, "wrong verifier after model swap");
+    ctrl.enable_wake = 0;
+    echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+    CHECK(g_fl.ww.verifier[0].head == 0 && !g_fl.ww.prob_cnt[0], "stale wake after disable");
+    g_fl.ww.verifier[0].head = g_fl.ref_ww.verifier[0].head = 1;
+    echo_mic_fl_reset_queues();
+    CHECK(!g_fl.ww.verifier[0].head && !g_fl.ref_ww.verifier[0].head, "stale wake after reset");
+    echo_mic_fl_unload_model();
+    CHECK(!g_fl.ww.verify && !g_fl.ref_ww.verify, "verifier survived unload");
     echo_mic_fl_deinit();
     printf("hot-swap pipeline %s: %d swaps\n", name, HOT_SWAPS);
 }
@@ -842,9 +854,39 @@ static void test_echo_bg_huber_clamp(void) {
     echo_mic_fl_deinit();
 }
 
+static void test_wake_verifier(void) {
+    for (unsigned missing = 0; missing <= 3; missing++) {
+        FLVerifier v = {.head = UINT_MAX - 25u};
+        for (int age = 63; age >= 0; age--) {
+            uint16_t frame[MWW_CHANNELS] = {0};
+            for (int i = 9; i < 19; i++) {
+                if (missing != 1 && age >= 35 && age <= 45)
+                    frame[i] = 460;
+                if (missing != 3 && age < 7)
+                    frame[i] = 300;
+            }
+            if (missing != 2 && age >= 10 && age <= 18)
+                for (int i = 32; i < MWW_CHANNELS; i++)
+                    frame[i] = 220;
+            if (missing == 3 && age < 7)
+                for (int i = 0; i < 9; i++)
+                    frame[i] = 320;
+            fl_band_step(&v, frame);
+        }
+        CHECK(fl_verify(&v, 0.01) == 0, "features alone caused a wake");
+        if (!missing) {
+            double score = fl_verify(&v, 0.4);
+            CHECK(score > 0.9 && score <= 1, "weak candidate lost (%.3f)", score);
+        } else {
+            CHECK(fl_verify(&v, 0.99) == 0, "missing cue %u accepted", missing);
+        }
+    }
+}
+
 int main(void) {
     printf("sizeof: FLEngine=%zu MWWModel=%zu\n", sizeof(FLEngine), sizeof(MWWModel));
     CHECK(sizeof(MWWModel) < 256u * 1024u, "MWWModel is %zu bytes (>= 256 KB)", sizeof(MWWModel));
+    test_wake_verifier();
     test_dot4();
     test_counter_wrap();
     test_playback_and_focus_decay();

@@ -726,7 +726,75 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
 }
 
 /* ---- Stage 2: Streamlined Multi-Beam microWakeWord + FlushLock ---- */
+/* The pinned Alexa v2 model also scores short soundalikes highly. Check the
+ * vowel / sibilant / open vowel sequence on the same beam, using only
+ * features already computed by the streaming frontend. No lookahead. */
 typedef struct {
+    float low, mid, high;
+} FLBands;
+
+typedef struct {
+    FLBands history[64];
+    unsigned head;
+} FLVerifier;
+
+/* Match the checkpoint pinned in techo5-models. FNV-1a is a selector only.
+ * Other words and future frontend calibrations use the normal scorer. */
+static bool fl_is_alexa_v2(const uint8_t *model, uint32_t len) {
+    if (len != 55856)
+        return false;
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < len; i++)
+        hash = (hash ^ model[i]) * 16777619u;
+    return hash == 0x3d50a334u;
+}
+
+static void fl_band_step(FLVerifier *v, const uint16_t *f) {
+    unsigned low = 0, mid = 0, high = 0;
+    for (int i = 0; i < 9; i++)
+        low += f[i];
+    for (int i = 9; i < 19; i++)
+        mid += f[i];
+    for (int i = 32; i < 40; i++)
+        high += f[i];
+    v->history[v->head++ & 63] = (FLBands){low / 9.0f, mid / 10.0f, high / 8.0f};
+}
+
+/* Five-hop averages in raw microfrontend units. A final rise concentrated
+ * below the mid band suggests a rounded vowel. A weak model candidate
+ * needs a distinct earlier vowel as well as a strong final transition.
+ * Return a decision score, never a replacement for the live probability. */
+static double fl_verify(const FLVerifier *v, double p) {
+    if (p < 0.03)
+        return 0.0;
+    double vowel = 0, hiss = 0, dip = UINT16_MAX, onset = 0;
+    for (unsigned j = 0; j <= 55; j++) {
+        FLBands z = {0};
+        for (unsigned k = 1; k <= 5; k++) {
+            const FLBands *f = &v->history[(v->head - j - k) & 63];
+            z.mid += f->mid * 0.2f;
+            z.high += f->high * 0.2f;
+            z.low += f->low * 0.2f;
+        }
+        if (j <= 7)
+            vowel = fmax(vowel, 2 * z.mid - z.low);
+        if (j >= 7 && j <= 27) {
+            dip = fmin(dip, z.mid);
+            hiss = fmax(hiss, z.high - z.mid);
+        }
+        if (j >= 26)
+            onset = fmax(onset, z.mid);
+    }
+    double contrast = vowel - dip;
+    if (contrast < 105 || onset < 210 || hiss < 75 || (p < 0.85 && onset < 400))
+        return 0;
+    double support = fmin(contrast / 230, fmin(onset / 310, hiss / 130));
+    return p + (1 - p) * clamp_d(support, 0, 1) * 0.92;
+}
+
+typedef struct {
+    bool verify;
+    FLVerifier verifier[FL_WW_BEAMS];
     int n_beams;
     FLAGC agcs[FL_WW_BEAMS];
     MWWFrontend fe[FL_WW_BEAMS];
@@ -752,6 +820,7 @@ typedef struct {
 
 static void fl_ww_clear_stream(FLWakeBank *w) {
     for (int b = 0; b < w->n_beams; b++) {
+        memset(&w->verifier[b], 0, sizeof(FLVerifier));
         fl_agc_reset(&w->agcs[b]);
         mww_frontend_reset(&w->fe[b]);
         mww_instance_reset(&w->inst[b]);
@@ -873,6 +942,8 @@ static void fl_ww_step_beam(FLWakeBank *w, int b, const double pcm160[FL_HOP], d
     if (!mww_frontend_feed_160(&w->fe[b], pcm_s16, feat40))
         return;
 
+    if (w->verify)
+        fl_band_step(&w->verifier[b], feat40);
     uint32_t fsum = 0;
     for (int c = 0; c < MWW_CHANNELS; c++)
         fsum += feat40[c];
@@ -1017,6 +1088,7 @@ typedef struct {
     uint32_t err_gen;
     bool model_err;
     bool was_muted;
+    bool was_listening;
     bool initialized;
 } FLEngine;
 
@@ -1365,6 +1437,8 @@ static void fl_update_all_weights(FLEngine *e) {
 }
 
 static void fl_reset_transient(FLEngine *e) {
+    fl_ww_clear_stream(&e->ww);
+    fl_ww_clear_stream(&e->ref_ww);
     fl_hpf_reset(&e->hp_mics);
     fl_hpf_reset(&e->hp_ref);
     fl_hpf_reset(&e->hp_out);
@@ -1522,6 +1596,7 @@ void echo_mic_fl_unload_model(void) {
         free(g_fl.model);
         g_fl.model = NULL;
     }
+    g_fl.ww.verify = g_fl.ref_ww.verify = false;
     g_fl.loaded_gen = 0;
     g_fl.err_gen = 0;
     g_fl.model_err = false;
@@ -1546,6 +1621,8 @@ void echo_mic_fl_load_model(uint32_t model_gen, uint8_t *owned_buf, uint32_t len
         return;
     }
     int sw = (sliding_window >= 1u && sliding_window <= 32u) ? (int)sliding_window : 8;
+    g_fl.ww.verify = fl_is_alexa_v2(owned_buf, len);
+    g_fl.ref_ww.verify = g_fl.ww.verify;
     g_fl.ww.sw = sw;
     g_fl.ww.flush_sw = sw < 5 ? sw : 5;
     g_fl.ref_ww.sw = sw;
@@ -1959,7 +2036,9 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                 e->ref_ww_active = true;
             }
             fl_ww_step_beam(&e->ref_ww, 0, ref_hp, 0.65, 0.72, true);
-            if (e->ref_ww.last_p_eff[0] >= 0.65 || e->ref_ww.last_p_mean[0] >= 0.60)
+            double ref_p = e->ref_ww.last_p_eff[0];
+            if (ref_p >= 0.65 || e->ref_ww.last_p_mean[0] >= 0.60 ||
+                (e->ref_ww.verify && fl_verify(&e->ref_ww.verifier[0], ref_p) >= th))
                 e->last_ref_wake_sample = sample_cursor;
             if (e->ref_ww.last_p_eff[0] >= 0.45 || e->ref_ww.last_p_mean[0] >= 0.45)
                 e->last_ref_near_sample = sample_cursor;
@@ -1996,11 +2075,19 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         }
         *live_score_out = (float)live_pk;
 
+        double scores[FL_WW_BEAMS];
+        for (int b = 0; b < FL_WW_BEAMS; b++) {
+            double p = e->ww.last_p_eff[b];
+            /* Avoid weak retriggers during the request and loud self-playback. */
+            if (e->ww.verify && p < 0.25 && (e->freeze_hops > 220 || e->ref_rms_ema > 0.30))
+                p = 0;
+            scores[b] = e->ww.verify ? fl_verify(&e->ww.verifier[b], p) : p;
+        }
         int best_b = 0;
-        double best_s = e->ww.last_p_eff[0];
-        double best_scan_s = best_s;
+        double best_s = scores[0];
+        double best_scan_s = scores[0];
         for (int b = 1; b < FL_WW_BEAMS; b++) {
-            double s = e->ww.last_p_eff[b];
+            double s = scores[b];
             if (b < FL_BEAMS && s > best_scan_s)
                 best_scan_s = s;
             if (s > best_s) {
@@ -2031,9 +2118,15 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             double berr =
                 (best_b < FL_BEAMS) ? fabs(fl_ang_dist_deg(az, e->scan_az_deg[best_b])) : 0.0;
             bool echo_rescue = false;
+            bool verified = e->ww.verify;
+            double candidate = e->ww.last_p_eff[best_b];
+            /* On a cold start the unsteered channel can hear speech before a scan beam. */
+            if (verified && best_b == FL_BEAMS && e->wake_hold <= 0.35 && conf >= 0.40 &&
+                candidate >= 0.30)
+                ok = true;
             if (ok && best_b < FL_BEAMS) {
                 int on_axis_b = ((int)llround(az / 45.0)) & (FL_BEAMS - 1);
-                double on_s = e->ww.last_p_eff[on_axis_b];
+                double on_s = scores[on_axis_b];
                 if (conf < 0.14) {
                     ok = (e->wake_hold > 0.35 && best_s >= th + 0.04);
                     echo_rescue = ok;
@@ -2042,8 +2135,11 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                     double adj_r = e->ww.last_p_eff[(best_b + 1) & (FL_BEAMS - 1)];
                     double adj = adj_l > adj_r ? adj_l : adj_r;
                     bool near_prev = fabs(fl_ang_dist_deg(e->scan_az_deg[best_b], prev_az)) <= 55.0;
-                    if (e->wake_hold > 0.35 && conf >= 0.28 &&
-                        fabs(fl_ang_dist_deg(az, prev_az)) <= 25.0) {
+                    if (verified && e->wake_hold > 0.35 && ref_db > -38.0 && conf < 0.35 &&
+                        (adj > 0.08 || near_prev)) {
+                        echo_rescue = true;
+                    } else if (e->wake_hold > 0.35 && conf >= (verified ? 0.14 : 0.28) &&
+                               fabs(fl_ang_dist_deg(az, prev_az)) <= (verified ? 35.0 : 25.0)) {
                         ok = true;
                     } else if (e->wake_hold > 0.35 && ref_db > -38.0 &&
                                ((near_prev && best_s >= th + 0.04) ||
@@ -2056,6 +2152,14 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                 }
             }
 
+            /* Require directional evidence for weak candidates away from playback.
+             * Under playback the reference veto and previous focus protect the lock. */
+            if (verified && candidate < 0.25 && ref_db < -38.0 &&
+                conf < (candidate < 0.12 ? 0.45 : 0.22))
+                ok = false;
+            if (verified && candidate < 0.90 && ref_db >= -38.0 && berr > 95.0 &&
+                conf < 0.40 && !echo_rescue && fabs(fl_ang_dist_deg(az, prev_az)) > 35.0)
+                ok = false;
             if (ok) {
                 fired = true;
                 e->last_trig_sample = sample_cursor;
@@ -2074,7 +2178,8 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                 } else if (conf >= 0.14) {
                     bool keep_prev = (e->wake_hold > 0.35 && ref_db > -38.0 &&
                                       (berr > 75.0 ||
-                                       (conf < 0.26 && fabs(fl_ang_dist_deg(az, prev_az)) > 50.0)));
+                                       (conf < (verified ? 0.36 : 0.26) &&
+                                        fabs(fl_ang_dist_deg(az, prev_az)) > 50.0)));
                     e->wake_hold = 1.0;
                     e->freeze_hops = 520;
                     if (!keep_prev) {
@@ -2123,6 +2228,11 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
     double inv_mic_norm = 1.0 / mic_norm;
     bool wake_en =
         (ctrl->enable_wake != 0) && !want_muted && g_fl.loaded_gen > 0 && !g_fl.model_err;
+    if (!wake_en && g_fl.was_listening) {
+        fl_ww_clear_stream(&g_fl.ww);
+        fl_ww_clear_stream(&g_fl.ref_ww);
+    }
+    g_fl.was_listening = wake_en;
     double wake_th = (double)echo_mic_clamp_threshold(ctrl->wake_threshold);
 
     bool any_wake = false, any_flush = false, any_lbeam = false;

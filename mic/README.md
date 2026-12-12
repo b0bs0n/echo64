@@ -114,6 +114,15 @@ echo-mic-ctl load <model.tflite> [--window N] [--threshold F]  # hot-load microW
 echo-mic-ctl unload                                      # unload wake word model
 ```
 
+The pinned Alexa v2 model uses a second check on the existing 10 ms frontend
+frames. Each beam keeps 640 ms of three band averages. A candidate needs an
+earlier vowel, a sibilant, and a final rise in the mid band. The playback
+reference also checks for this sequence to veto self-triggers. The fired
+score combines acoustic evidence and model output. The live score still
+uses the original model probabilities. Other checkpoints keep their original
+scoring. Model swaps, capture discontinuities and disabling wake clear the
+detector history.
+
 ---
 
 ## Building & Testing
