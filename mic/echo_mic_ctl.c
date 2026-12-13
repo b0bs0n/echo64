@@ -326,6 +326,8 @@ static int cmd_load_model(const char *run_dir, int argc, char **argv)
 	size_t got = 0;
 	while (got < mlen) {
 		ssize_t r = read(fd, buf + sizeof(mh) + got, mlen - got);
+		if (r < 0 && errno == EINTR)
+			continue;
 		if (r <= 0) {
 			perror("read model");
 			free(buf);
@@ -345,8 +347,9 @@ static int cmd_load_model(const char *run_dir, int argc, char **argv)
 		memset(&en, 0, sizeof(en));
 		en.mask = ECHO_MIC_SET_ENABLE_WAKE;
 		en.values = ECHO_MIC_SET_ENABLE_WAKE;
-		(void)rpc(run_dir, ECHO_MIC_MSG_SET_CTL, &en, sizeof(en), NULL);
-		printf("model_gen=%u bytes=%u\n", rep.model_gen, mlen);
+		rc = rpc(run_dir, ECHO_MIC_MSG_SET_CTL, &en, sizeof(en), NULL);
+		if (rc == 0)
+			printf("model_gen=%u bytes=%u\n", rep.model_gen, mlen);
 	}
 	return rc;
 }

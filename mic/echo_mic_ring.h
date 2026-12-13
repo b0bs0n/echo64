@@ -306,7 +306,7 @@ static inline int echo_mic_ring_read_slice(const echo_mic_ring_reader_t *r, uint
 		return 0;
 	if (latest - block_id > (uint64_t)r->slot_count)
 		return -1;
-	if (frame_off + nframes > r->block_frames)
+	if (frame_off > r->block_frames || nframes > r->block_frames - frame_off)
 		return -1;
 
 	const uint8_t *slot_mem = echo_mic_ring_slot_ptr_ro(r, block_id);

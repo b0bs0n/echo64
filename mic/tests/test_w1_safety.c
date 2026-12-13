@@ -522,6 +522,14 @@ static void test_tflite_edges(void) {
     c = mini_default();
     c.in_dims[0] = 0x7FFFFFFF;
     expect_reject(&c, "huge dim");
+    c = mini_default();
+    c.op_builtin = TFL_OP_LOGISTIC;
+    c.op_in[0] = 2; /* INT32 bias tensor: invalid type for LOGISTIC */
+    expect_reject(&c, "LOGISTIC on non-q8 tensor");
+    c = mini_default();
+    c.op_builtin = TFL_OP_QUANTIZE;
+    c.op_in[0] = 2;
+    expect_reject(&c, "QUANTIZE on non-q8 tensor");
 }
 
 static void fuzz_buffer(const uint8_t *seed, size_t seed_len, int iters, const char *name) {

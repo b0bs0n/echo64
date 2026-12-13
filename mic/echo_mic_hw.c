@@ -395,10 +395,13 @@ echo_mic_hw_t *echo_mic_hw_open(const echo_mic_hw_cfg_t *cfg, char *err, size_t 
 		hw->sku = ECHO_MIC_SKU_MOCK;
 		hw->rate = cfg->mock_rate ? cfg->mock_rate
 					  : ((hw->board_id == ECHO_MIC_BOARD_CHURRO) ? 48000u : 96000u);
-		if (hw->rate > ECHO_MIC_RAW_MAX_BLOCK * 50u)
-			hw->rate = ECHO_MIC_RAW_MAX_BLOCK * 50u;
-		if (hw->rate < 16000u)
-			hw->rate = 16000u;
+		if (hw->rate != 96000u && hw->rate != 48000u && hw->rate != 16000u) {
+			if (err && err_sz)
+				snprintf(err, err_sz, "unsupported mock rate %u (use 96000, 48000, or 16000)",
+					 hw->rate);
+			echo_mic_hw_close(hw);
+			return NULL;
+		}
 		hw->block_frames = hw->rate / 50u; /* 20 ms */
 		hw->ref_valid = 1;
 		if (cfg->mock_file && cfg->mock_file[0]) {
@@ -595,7 +598,7 @@ int echo_mic_hw_read_block(echo_mic_hw_t *hw, int32_t *out_5ch, int *discont_out
 			}
 			(void)nanosleep(&rem, NULL);
 		}
-		if (stop_flag && *stop_flag)
+		if (stop_flag && __atomic_load_n(stop_flag, __ATOMIC_ACQUIRE))
 			return -1;
 
 		size_t need = (size_t)hw->block_frames * ECHO_MIC_RAW_CHANNELS * sizeof(int32_t);
@@ -616,7 +619,7 @@ int echo_mic_hw_read_block(echo_mic_hw_t *hw, int32_t *out_5ch, int *discont_out
 				}
 				if (r < 0) {
 					if (errno == EINTR) {
-						if (stop_flag && *stop_flag)
+						if (stop_flag && __atomic_load_n(stop_flag, __ATOMIC_ACQUIRE))
 							return -1;
 						continue;
 					}
@@ -643,7 +646,7 @@ int echo_mic_hw_read_block(echo_mic_hw_t *hw, int32_t *out_5ch, int *discont_out
 #ifdef ECHO_MIC_USE_ALSA
 	uint32_t got = 0;
 	while (got < hw->block_frames) {
-		if (stop_flag && *stop_flag)
+		if (stop_flag && __atomic_load_n(stop_flag, __ATOMIC_ACQUIRE))
 			return -1;
 		snd_pcm_sframes_t n = snd_pcm_readi(
 			hw->pcm, hw->raw6 + (size_t)got * UL9_HW_CHANNELS,

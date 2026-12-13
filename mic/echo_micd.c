@@ -148,17 +148,34 @@ typedef struct {
 
 static daemon_t *g_daemon = NULL;
 
+static void notify_fd_nb(int fd, const void *buf, size_t n)
+{
+	if (fd >= 0 && write(fd, buf, n) < 0)
+		(void)0;
+}
+
+static void notify_pipe_byte(int fd, uint8_t b)
+{
+	notify_fd_nb(fd, &b, 1);
+}
+
+static int stop_requested(const daemon_t *d)
+{
+	return __atomic_load_n(&d->stop, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void request_stop(daemon_t *d)
+{
+	__atomic_store_n(&d->stop, 1, __ATOMIC_RELEASE);
+	notify_pipe_byte(d->cap_to_proc[1], 'Q');
+	notify_pipe_byte(d->notify_ctl[1], 'Q');
+}
+
 static void on_sig(int sig)
 {
 	(void)sig;
-	if (g_daemon) {
-		g_daemon->stop = 1;
-		uint8_t b = 'Q';
-		if (g_daemon->cap_to_proc[1] >= 0)
-			(void)write(g_daemon->cap_to_proc[1], &b, 1);
-		if (g_daemon->notify_ctl[1] >= 0)
-			(void)write(g_daemon->notify_ctl[1], &b, 1);
-	}
+	if (g_daemon)
+		request_stop(g_daemon);
 }
 
 static uint64_t now_mono_ns(void)
@@ -298,18 +315,16 @@ static void *capture_thread_main(void *arg)
 	const size_t block_bytes = (size_t)block_frames * ECHO_MIC_RAW_CHANNELS * sizeof(int32_t);
 	int fail_streak = 0;
 
-	while (!d->stop) {
+	while (!stop_requested(d)) {
 		int discont = 0;
 		if (echo_mic_hw_read_block(d->hw, raw_buf, &discont, &d->stop) < 0) {
 			if (__atomic_exchange_n(&d->raw_scrub_req, 0, __ATOMIC_ACQ_REL))
 				echo_mic_ring_scrub(&d->raw_ring, ECHO_MIC_RAW_CUT);
-			if (d->stop)
+			if (stop_requested(d))
 				break;
 			if (++fail_streak >= 10) {
 				fprintf(stderr, "echo-micd: capture read failed %d times, exiting\n", fail_streak);
-				d->stop = 1;
-				uint8_t q = 'Q';
-				(void)write(d->notify_ctl[1], &q, 1);
+				request_stop(d);
 				break;
 			}
 			struct timespec ts = { 0, 10000000L };
@@ -339,9 +354,8 @@ static void *capture_thread_main(void *arg)
 
 		(void)echo_mic_ring_write(&d->raw_ring, raw_buf, rflags, 0, 0, 0.0f, 0.0f, 0.0f);
 
-		uint8_t sig = 'R';
-		(void)write(d->cap_to_proc[1], &sig, 1);
-		(void)write(d->notify_ctl[1], &sig, 1);
+		notify_pipe_byte(d->cap_to_proc[1], 'R');
+		notify_pipe_byte(d->notify_ctl[1], 'R');
 	}
 	return NULL;
 }
@@ -356,9 +370,7 @@ static void *proc_thread_main(void *arg)
 	if (dup_fd < 0 || echo_mic_ring_reader_map_fd(&raw_rd, dup_fd, ECHO_MIC_RING_RAW) < 0) {
 		if (dup_fd >= 0) close(dup_fd);
 		fprintf(stderr, "echo-micd: proc thread failed to map raw.ring, exiting\n");
-		d->stop = 1;
-		uint8_t q = 'Q';
-		(void)write(d->notify_ctl[1], &q, 1);
+		request_stop(d);
 		return NULL;
 	}
 
@@ -372,7 +384,7 @@ static void *proc_thread_main(void *arg)
 	uint64_t next_block = 0;
 	int pending_discont = 0;
 
-	while (!d->stop) {
+	while (!stop_requested(d)) {
 		uint64_t latest = echo_mic_ring_latest(&raw_rd);
 		if (next_block >= latest) {
 			struct pollfd pfd = { .fd = d->cap_to_proc[0], .events = POLLIN };
@@ -494,8 +506,7 @@ static void *proc_thread_main(void *arg)
 		pub.s.model_err_gen = fout.model_err_gen;
 		state_publish(d, &pub, ctl_pub);
 
-		uint8_t sig = 'C';
-		(void)write(d->notify_ctl[1], &sig, 1);
+		notify_pipe_byte(d->notify_ctl[1], 'C');
 	}
 
 	echo_mic_ring_reader_close(&raw_rd);
@@ -824,10 +835,9 @@ static void signal_ring_subscribers(client_t clients[MAX_CLIENTS], int kind)
 			continue;
 #ifdef __linux__
 		uint64_t one = 1;
-		(void)write(clients[i].notify_wr_fd, &one, sizeof(one));
+		notify_fd_nb(clients[i].notify_wr_fd, &one, sizeof(one));
 #else
-		uint8_t one = 1;
-		(void)write(clients[i].notify_wr_fd, &one, 1);
+		notify_pipe_byte(clients[i].notify_wr_fd, 1);
 #endif
 	}
 }
@@ -867,7 +877,7 @@ static void run_ctl_loop(daemon_t *d)
 
 	int evdev_fd = echo_mic_hw_evdev_fd(d->hw);
 
-	while (!d->stop) {
+	while (!stop_requested(d)) {
 		struct pollfd pfds[3 + MAX_CLIENTS];
 		int nfds = 0;
 
@@ -995,6 +1005,8 @@ static int preload_model_file(daemon_t *d, const char *path)
 	size_t got = 0;
 	while (got < need) {
 		ssize_t r = read(fd, mbuf + got, need - got);
+		if (r < 0 && errno == EINTR)
+			continue;
 		if (r <= 0) {
 			free(mbuf);
 			close(fd);
@@ -1233,15 +1245,17 @@ int main(int argc, char **argv)
 	pthread_attr_destroy(&th_attr);
 	if (rc_proc != 0 || rc_cap != 0) {
 		perror("pthread_create");
+		if (rc_proc == 0) {
+			request_stop(d);
+			pthread_join(th_proc, NULL);
+		}
 		return 1;
 	}
 
 	/* Main thread acts as Thread 1 (Control & Privacy). */
 	run_ctl_loop(d);
 
-	d->stop = 1;
-	uint8_t q = 'Q';
-	(void)write(d->cap_to_proc[1], &q, 1);
+	request_stop(d);
 	pthread_join(th_cap, NULL);
 	pthread_join(th_proc, NULL);
 

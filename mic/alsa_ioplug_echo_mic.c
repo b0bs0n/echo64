@@ -103,8 +103,12 @@ static int ring_unread(snd_pcm_ioplug_t *io, uint64_t *committed_out, uint64_t *
 	const uint64_t bf = p->ring.block_frames;
 	uint64_t latest_blk = echo_mic_ring_latest(&p->ring);
 	uint64_t committed = latest_blk * bf;
-	/* latest_block is monotonic and transfer only consumes published blocks: read_pos <= committed. */
+	/* latest_block is monotonic and transfer only consumes published blocks; guard desync. */
 	uint64_t read_pos = p->start_frame + p->consumed_frames;
+	if (read_pos > committed) {
+		snd_pcm_ioplug_set_state(io, SND_PCM_STATE_XRUN);
+		return -EPIPE;
+	}
 	uint64_t unread = committed - read_pos;
 	uint64_t read_blk = read_pos / bf;
 	if (unread > (uint64_t)io->buffer_size ||

@@ -572,7 +572,9 @@ static int tfl_validate_op(const MWWModel *m, const TFLSubgraph *sg, const TFLOp
             int out_c = tw->dims[0], in_c = tw->dims[1];
             if (out_c < 1 || out_c > MWW_MAX_Q_CH || in_c < 1) return -1;
             int64_t batch = tin->numel / in_c;
-            if (tfl_tensor_bytes(tout) < batch * out_c) return -1;
+            if (tfl_tensor_bytes(tw) < (int64_t)out_c * in_c ||
+                tfl_tensor_bytes(tin) < batch * in_c ||
+                tfl_tensor_bytes(tout) < batch * out_c) return -1;
             if (tout->n_scales < 1 || !tfl_scale_ok(tout->scales[0])) return -1;
             return tfl_acc_fits(tin, tw, tb, out_c, in_c) ? 0 : -1;
         }
@@ -580,13 +582,16 @@ static int tfl_validate_op(const MWWModel *m, const TFLSubgraph *sg, const TFLOp
         case TFL_OP_QUANTIZE: {
             if (od->n_in < 1 || od->n_out < 1 || od->ins[0] < 0 || od->outs[0] < 0) return -1;
             const TFLTensorDesc *tin = T(od->ins[0]), *tout = T(od->outs[0]);
-            if (tin->elem_size < 1 || tout->elem_size < 1) return -1;
+            if (!tfl_is_q8(tin) || !tfl_is_q8(tout)) return -1;
+            if (tin->n_scales < 1 || !tfl_scale_ok(tin->scales[0])) return -1;
+            if (tout->n_scales < 1 || !tfl_scale_ok(tout->scales[0])) return -1;
             return (tfl_tensor_bytes(tin) >= tin->numel && tfl_tensor_bytes(tout) >= tin->numel) ? 0 : -1;
         }
         case TFL_OP_RESHAPE: {
             if (od->n_in < 1 || od->n_out < 1 || od->ins[0] < 0 || od->outs[0] < 0) return -1;
             const TFLTensorDesc *tin = T(od->ins[0]), *tout = T(od->outs[0]);
-            return tfl_tensor_bytes(tout) >= (int64_t)tin->numel * tin->elem_size ? 0 : -1;
+            int64_t need = (int64_t)tin->numel * tin->elem_size;
+            return (tfl_tensor_bytes(tin) >= need && tfl_tensor_bytes(tout) >= need) ? 0 : -1;
         }
         case TFL_OP_CONCAT: {
             if (od->n_in < 1 || od->n_out < 1 || od->outs[0] < 0) return -1;
@@ -1851,6 +1856,16 @@ static int mww_run_subgraph(MWWInstance *inst, int sg_idx) {
     return mww_run_subgraph_ex(inst, sg_idx, 0);
 }
 
+static void mww_instance_free(MWWInstance *inst) {
+    if (inst->arena_heap && inst->arena) free(inst->arena);
+    if (inst->var_heap && inst->var_mem) free(inst->var_mem);
+    inst->model = NULL;
+    inst->arena = NULL;
+    inst->var_mem = NULL;
+    inst->arena_heap = false;
+    inst->var_heap = false;
+}
+
 static int mww_instance_init(MWWInstance *inst, const MWWModel *model) {
     memset(inst, 0, sizeof(*inst));
     if (!model || !model->valid) return -1;
@@ -1875,7 +1890,10 @@ static int mww_instance_init(MWWInstance *inst, const MWWModel *model) {
         inst->var_mem = (uint8_t *)calloc(1, model->total_var_bytes);
         inst->var_heap = true;
     }
-    if (!inst->arena || !inst->var_mem) return -1;
+    if (!inst->arena || !inst->var_mem) {
+        mww_instance_free(inst);
+        return -1;
+    }
     inst->initialized_once = 0;
     return 0;
 }
@@ -1886,15 +1904,6 @@ static void mww_instance_reset(MWWInstance *inst) {
     if (inst->var_mem && inst->model->total_var_bytes > 0) {
         memset(inst->var_mem, 0, inst->model->total_var_bytes);
     }
-}
-
-static void mww_instance_free(MWWInstance *inst) {
-    if (inst->arena_heap && inst->arena) free(inst->arena);
-    if (inst->var_heap && inst->var_mem) free(inst->var_mem);
-    inst->arena = NULL;
-    inst->var_mem = NULL;
-    inst->arena_heap = false;
-    inst->var_heap = false;
 }
 
 /* Dequantized SG0 output (wake probability) after a run. */

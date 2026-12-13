@@ -100,11 +100,13 @@ static void test_ring_wrap_and_torn_read(void)
 			assert(out[i] == (int16_t)((b * 320 + (uint64_t)i) & 0x7fff));
 	}
 
-	/* Partial slice read check */
+	/* Partial slice read check + uint32 addition overflow guard */
 	int16_t slice[100];
 	assert(echo_mic_ring_read_slice(&r, 19, 50, 100, slice, &sh) == 1);
 	for (int i = 0; i < 100; i++)
 		assert(slice[i] == (int16_t)((19 * 320 + 50 + i) & 0x7fff));
+	assert(echo_mic_ring_read_slice(&r, 19, UINT32_MAX - 10u, 20u, slice, &sh) == -1);
+	assert(echo_mic_ring_read_slice(&r, 19, 321u, 0u, slice, &sh) == -1);
 
 	/*
 	 * Explicit mid-overwrite torn-read test:

@@ -1620,14 +1620,6 @@ void echo_mic_fl_load_model(uint32_t model_gen, uint8_t *owned_buf, uint32_t len
         g_fl.err_gen = model_gen;
         return;
     }
-    int sw = (sliding_window >= 1u && sliding_window <= 32u) ? (int)sliding_window : 8;
-    g_fl.ww.verify = fl_is_alexa_v2(owned_buf, len);
-    g_fl.ref_ww.verify = g_fl.ww.verify;
-    g_fl.ww.sw = sw;
-    g_fl.ww.flush_sw = sw < 5 ? sw : 5;
-    g_fl.ref_ww.sw = sw;
-    g_fl.ref_ww.flush_sw = sw < 5 ? sw : 5;
-
     MWWInstance probe;
     memset(&probe, 0, sizeof(probe));
     if (mww_instance_init(&probe, nm) != 0) {
@@ -1638,6 +1630,14 @@ void echo_mic_fl_load_model(uint32_t model_gen, uint8_t *owned_buf, uint32_t len
         return;
     }
     mww_instance_free(&probe);
+
+    int sw = (sliding_window >= 1u && sliding_window <= 32u) ? (int)sliding_window : 8;
+    g_fl.ww.verify = fl_is_alexa_v2(owned_buf, len);
+    g_fl.ref_ww.verify = g_fl.ww.verify;
+    g_fl.ww.sw = sw;
+    g_fl.ww.flush_sw = sw < 5 ? sw : 5;
+    g_fl.ref_ww.sw = sw;
+    g_fl.ref_ww.flush_sw = sw < 5 ? sw : 5;
 
     fl_ww_bind_model(&g_fl.ww, nm);
     fl_ww_bind_model(&g_fl.ref_ww, nm);
@@ -2086,10 +2086,15 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         int best_b = 0;
         double best_s = scores[0];
         double best_scan_s = scores[0];
+        double best_scan_p = e->ww.last_p_eff[0];
         for (int b = 1; b < FL_WW_BEAMS; b++) {
             double s = scores[b];
-            if (b < FL_BEAMS && s > best_scan_s)
-                best_scan_s = s;
+            if (b < FL_BEAMS) {
+                if (s > best_scan_s)
+                    best_scan_s = s;
+                if (e->ww.last_p_eff[b] > best_scan_p)
+                    best_scan_p = e->ww.last_p_eff[b];
+            }
             if (s > best_s) {
                 best_s = s;
                 best_b = b;
@@ -2102,7 +2107,8 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
 
         if (!in_refr && !ref_veto && ref_db <= -3.0 && best_s >= th) {
             bool ok = true;
-            if (best_b == FL_BEAMS && ref_db > -52.0 && best_scan_s < 0.42)
+            if (best_b == FL_BEAMS && ref_db > -52.0 &&
+                (e->wake_hold <= 0.35 ? best_scan_p : best_scan_s) < 0.42)
                 ok = false;
 
             int doa_b = best_b;
