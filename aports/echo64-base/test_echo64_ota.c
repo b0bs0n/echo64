@@ -53,26 +53,26 @@ static void make_fit(uint32_t total, size_t file_len, uint8_t *out) {
 static void add_fake_vol(const char *td, int id, const char *name, const char *type, uint64_t ebs,
                          uint64_t eb_sz, uint64_t data_bytes, int upd, const void *content,
                          size_t clen) {
-    char vdir[PATH_MAX], p[PATH_MAX], num[64];
-    snprintf(vdir, sizeof(vdir), "%s/sys/ubi0/ubi0_%d", td, id);
+    char vdir[512], p[600], num[64];
+    ASSERT_TRUE(fmt_str(vdir, sizeof(vdir), "%s/sys/ubi0/ubi0_%d", td, id));
     ASSERT_TRUE(mkdir_p(vdir, 0755) == 0);
-    snprintf(p, sizeof(p), "%s/name", vdir);
+    ASSERT_TRUE(fmt_str(p, sizeof(p), "%s/name", vdir));
     ASSERT_TRUE(write_text_atomic(p, name, 0644));
-    snprintf(p, sizeof(p), "%s/type", vdir);
+    ASSERT_TRUE(fmt_str(p, sizeof(p), "%s/type", vdir));
     ASSERT_TRUE(write_text_atomic(p, type, 0644));
-    snprintf(p, sizeof(p), "%s/reserved_ebs", vdir);
+    ASSERT_TRUE(fmt_str(p, sizeof(p), "%s/reserved_ebs", vdir));
     snprintf(num, sizeof(num), "%" PRIu64 "\n", ebs);
     ASSERT_TRUE(write_text_atomic(p, num, 0644));
-    snprintf(p, sizeof(p), "%s/usable_eb_size", vdir);
+    ASSERT_TRUE(fmt_str(p, sizeof(p), "%s/usable_eb_size", vdir));
     snprintf(num, sizeof(num), "%" PRIu64 "\n", eb_sz);
     ASSERT_TRUE(write_text_atomic(p, num, 0644));
-    snprintf(p, sizeof(p), "%s/data_bytes", vdir);
+    ASSERT_TRUE(fmt_str(p, sizeof(p), "%s/data_bytes", vdir));
     snprintf(num, sizeof(num), "%" PRIu64 "\n", data_bytes);
     ASSERT_TRUE(write_text_atomic(p, num, 0644));
-    snprintf(p, sizeof(p), "%s/upd_marker", vdir);
+    ASSERT_TRUE(fmt_str(p, sizeof(p), "%s/upd_marker", vdir));
     snprintf(num, sizeof(num), "%d\n", upd);
     ASSERT_TRUE(write_text_atomic(p, num, 0644));
-    snprintf(p, sizeof(p), "%s/dev/ubi0_%d", td, id);
+    ASSERT_TRUE(fmt_str(p, sizeof(p), "%s/dev/ubi0_%d", td, id));
     write_bin(p, content, clen);
 }
 
@@ -81,11 +81,11 @@ int main(void) {
     ASSERT_TRUE(bin && *bin);
 
     /* 1. Direct C unit tests: APK DB parser, simulate parser, package token guards */
-    char td[256], p[PATH_MAX], cmd[2048];
+    char td[256], p[600], cmd[2048];
     snprintf(td, sizeof(td), "/tmp/e64-ota-ut-%d", (int)getpid());
     ASSERT_TRUE(mkdir_p(td, 0755) == 0);
 
-    snprintf(p, sizeof(p), "%s/installed", td);
+    ASSERT_TRUE(fmt_str(p, sizeof(p), "%s/installed", td));
     ASSERT_TRUE(write_text_atomic(p,
                                   "C:Q1abc\nP:echo64-base\nV:0.1.0-r2\nI:81920\n\n"
                                   "P:alpine-baselayout\nV:3.6.8-r0\nI:12288\n\n",
@@ -106,20 +106,27 @@ int main(void) {
     sv_free(&db_pkgs);
     sv_free(&sim_pkgs);
 
+    parse_apk_simulate("OK: 1.5 GiB in 100 packages\n", &sim_pkgs, &unp_mib);
+    ASSERT_TRUE(unp_mib == 1536);
+    sv_free(&sim_pkgs);
+    parse_apk_simulate("OK: 512 KiB in 1 packages\n", &sim_pkgs, &unp_mib);
+    ASSERT_TRUE(unp_mib == 1);
+    sv_free(&sim_pkgs);
+
     ASSERT_TRUE(validate_pkg_token("techo5-echod") && validate_pkg_token("!echo64-debug") &&
                 validate_pkg_token("so:libasound.so.2") && !validate_pkg_token("--root=/tmp") &&
                 !validate_pkg_token("bad;rm"));
     ASSERT_TRUE(is_protected_core_pkg("echo64-base") && !is_protected_core_pkg("echo64-debug"));
 
     /* 2. Multi-call symlinks: echo64-slot-ctl and lsubi */
-    char bindir[PATH_MAX], ota_ln[PATH_MAX], sc_ln[PATH_MAX], ls_ln[PATH_MAX];
-    snprintf(bindir, sizeof(bindir), "%s/bin", td);
+    char bindir[384], ota_ln[512], sc_ln[512], ls_ln[512];
+    ASSERT_TRUE(fmt_str(bindir, sizeof(bindir), "%s/bin", td));
     ASSERT_TRUE(mkdir_p(bindir, 0755) == 0);
     char abs_bin[PATH_MAX];
     ASSERT_TRUE(realpath(bin, abs_bin) != NULL);
-    snprintf(ota_ln, sizeof(ota_ln), "%s/echo64-ota", bindir);
-    snprintf(sc_ln, sizeof(sc_ln), "%s/echo64-slot-ctl", bindir);
-    snprintf(ls_ln, sizeof(ls_ln), "%s/lsubi", bindir);
+    ASSERT_TRUE(fmt_str(ota_ln, sizeof(ota_ln), "%s/echo64-ota", bindir));
+    ASSERT_TRUE(fmt_str(sc_ln, sizeof(sc_ln), "%s/echo64-slot-ctl", bindir));
+    ASSERT_TRUE(fmt_str(ls_ln, sizeof(ls_ln), "%s/lsubi", bindir));
     ASSERT_TRUE(symlink(abs_bin, ota_ln) == 0 && symlink(abs_bin, sc_ln) == 0 &&
                 symlink(abs_bin, ls_ln) == 0);
 
@@ -166,17 +173,17 @@ int main(void) {
     }
 
     /* 4. Fake UBI sysfs tests for status, lsubi, flash-slot, set-default, and flock */
-    char sys_d[PATH_MAX], dev_d[PATH_MAX], data_d[PATH_MAX], slot_f[PATH_MAX], board_f[PATH_MAX],
-         lock_f[PATH_MAX], log_f[PATH_MAX];
-    snprintf(sys_d, sizeof(sys_d), "%s/sys", td);
-    snprintf(dev_d, sizeof(dev_d), "%s/dev", td);
-    snprintf(data_d, sizeof(data_d), "%s/data", td);
-    snprintf(slot_f, sizeof(slot_f), "%s/echo64-slot", td);
-    snprintf(board_f, sizeof(board_f), "%s/echo64-board", td);
-    snprintf(lock_f, sizeof(lock_f), "%s/ota.lock", td);
-    snprintf(log_f, sizeof(log_f), "%s/ota.log", td);
+    char sys_d[384], dev_d[384], data_d[384], slot_f[384], board_f[384],
+         lock_f[384], log_f[384];
+    ASSERT_TRUE(fmt_str(sys_d, sizeof(sys_d), "%s/sys", td));
+    ASSERT_TRUE(fmt_str(dev_d, sizeof(dev_d), "%s/dev", td));
+    ASSERT_TRUE(fmt_str(data_d, sizeof(data_d), "%s/data", td));
+    ASSERT_TRUE(fmt_str(slot_f, sizeof(slot_f), "%s/echo64-slot", td));
+    ASSERT_TRUE(fmt_str(board_f, sizeof(board_f), "%s/echo64-board", td));
+    ASSERT_TRUE(fmt_str(lock_f, sizeof(lock_f), "%s/ota.lock", td));
+    ASSERT_TRUE(fmt_str(log_f, sizeof(log_f), "%s/ota.log", td));
     ASSERT_TRUE(mkdir_p(data_d, 0755) == 0);
-    snprintf(p, sizeof(p), "%s/ubi0/ro_mode", sys_d);
+    ASSERT_TRUE(fmt_str(p, sizeof(p), "%s/ubi0/ro_mode", sys_d));
     ASSERT_TRUE(write_text_atomic(p, "0\n", 0644));
     ASSERT_TRUE(write_text_atomic(board_f, "cannoli\n", 0644));
     ASSERT_TRUE(write_text_atomic(slot_f, "_a\n", 0644));
@@ -206,9 +213,9 @@ int main(void) {
     snprintf(cmd, sizeof(cmd), "'%s' status >/dev/null && '%s' >/dev/null", ota_ln, ls_ln);
     ASSERT_TRUE(system(cmd) == 0);
 
-    char new_fit_p[PATH_MAX], new_sqfs_p[PATH_MAX];
-    snprintf(new_fit_p, sizeof(new_fit_p), "%s/new.itb", td);
-    snprintf(new_sqfs_p, sizeof(new_sqfs_p), "%s/new.sqfs", td);
+    char new_fit_p[512], new_sqfs_p[512];
+    ASSERT_TRUE(fmt_str(new_fit_p, sizeof(new_fit_p), "%s/new.itb", td));
+    ASSERT_TRUE(fmt_str(new_sqfs_p, sizeof(new_sqfs_p), "%s/new.sqfs", td));
     fit_buf[100] = 0x77;
     sqfs_buf[100] = 0x88;
     write_bin(new_fit_p, fit_buf, 12288);

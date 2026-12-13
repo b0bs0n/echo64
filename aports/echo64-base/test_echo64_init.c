@@ -115,14 +115,29 @@ static void test_service_conf_and_logs(void)
 	fclose(fp);
 	assert(e64_parse_service_conf(bad_conf, &d) != 0);
 
-	/* Test 5 MB log rotation + 0600 permissions + banner */
-	char data_root[PATH_MAX], dlog[PATH_MAX], flog[PATH_MAX], chosen[PATH_MAX];
-	snprintf(data_root, sizeof(data_root), "%s/data", dir);
-	assert(e64_mkdir_p(data_root, 0755) == 0);
-	snprintf(dlog, sizeof(dlog), "%s/techo5-linux/echod.log", data_root);
-	snprintf(flog, sizeof(flog), "%s/fallback.log", dir);
+	/* Overlong field values must fail closed instead of silently truncating */
+	fp = fopen(bad_conf, "w");
+	assert(fp != NULL);
+	fputs("cmd=/bin/true\nwait_net=0123456789012345678901234567890123456789\n", fp);
+	fclose(fp);
+	assert(e64_parse_service_conf(bad_conf, &d) != 0);
 
-	int fd = e64_prepare_log_file(data_root, dlog, flog, "echod", true, chosen);
+	/* Test 5 MB log rotation + 0600 permissions + banner (including >buffer svc_name clamp) */
+	char data_root[PATH_MAX], dlog[PATH_MAX], flog[PATH_MAX], chosen[PATH_MAX];
+	assert(snprintf(data_root, sizeof(data_root), "%s/data", dir) < (int)sizeof(data_root));
+	assert(e64_mkdir_p(data_root, 0755) == 0);
+	assert(snprintf(dlog, sizeof(dlog), "%s/data/techo5-linux/echod.log", dir) < (int)sizeof(dlog));
+	assert(snprintf(flog, sizeof(flog), "%s/fallback.log", dir) < (int)sizeof(flog));
+
+	char long_svc[220];
+	memset(long_svc, 'x', sizeof(long_svc) - 1);
+	long_svc[sizeof(long_svc) - 1] = '\0';
+	int fd = e64_prepare_log_file(data_root, dlog, flog, long_svc, true, chosen);
+	assert(fd >= 0);
+	close(fd);
+	unlink(dlog);
+
+	fd = e64_prepare_log_file(data_root, dlog, flog, "echod", true, chosen);
 	assert(fd >= 0);
 	assert(strcmp(chosen, dlog) == 0);
 	assert(ftruncate(fd, E64_LOG_MAX_BYTES + 128) == 0);
@@ -133,7 +148,7 @@ static void test_service_conf_and_logs(void)
 	close(fd);
 
 	char rot[PATH_MAX];
-	snprintf(rot, sizeof(rot), "%s.1", dlog);
+	assert(snprintf(rot, sizeof(rot), "%s/data/techo5-linux/echod.log.1", dir) < (int)sizeof(rot));
 	struct stat st;
 	assert(stat(rot, &st) == 0 && st.st_size > E64_LOG_MAX_BYTES);
 	assert((st.st_mode & 0777) == 0600);
@@ -170,7 +185,7 @@ static void test_service_conf_and_logs(void)
 
 	char rm_cmd[PATH_MAX + 32];
 	snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", dir);
-	(void)system(rm_cmd);
+	assert(system(rm_cmd) == 0);
 }
 
 static void test_wpa_paths(void)
@@ -181,12 +196,12 @@ static void test_wpa_paths(void)
 
 	char run_dir[PATH_MAX], wpa_dir[PATH_MAX], alias[PATH_MAX];
 	char etc_dir[PATH_MAX], etc_conf[PATH_MAX], data_conf[PATH_MAX], link_buf[PATH_MAX];
-	snprintf(run_dir, sizeof(run_dir), "%s/run", dir);
-	snprintf(wpa_dir, sizeof(wpa_dir), "%s/wpa", run_dir);
-	snprintf(alias, sizeof(alias), "%s/wpa_supplicant", run_dir);
-	snprintf(etc_dir, sizeof(etc_dir), "%s/etc", dir);
-	snprintf(etc_conf, sizeof(etc_conf), "%s/wpa_supplicant.conf", etc_dir);
-	snprintf(data_conf, sizeof(data_conf), "%s/data_wpa.conf", dir);
+	assert(snprintf(run_dir, sizeof(run_dir), "%s/run", dir) < (int)sizeof(run_dir));
+	assert(snprintf(wpa_dir, sizeof(wpa_dir), "%s/run/wpa", dir) < (int)sizeof(wpa_dir));
+	assert(snprintf(alias, sizeof(alias), "%s/run/wpa_supplicant", dir) < (int)sizeof(alias));
+	assert(snprintf(etc_dir, sizeof(etc_dir), "%s/etc", dir) < (int)sizeof(etc_dir));
+	assert(snprintf(etc_conf, sizeof(etc_conf), "%s/etc/wpa_supplicant.conf", dir) < (int)sizeof(etc_conf));
+	assert(snprintf(data_conf, sizeof(data_conf), "%s/data_wpa.conf", dir) < (int)sizeof(data_conf));
 
 	assert(e64_mkdir_p(alias, 0755) == 0);
 	assert(e64_mkdir_p(etc_dir, 0755) == 0);
@@ -223,7 +238,7 @@ static void test_wpa_paths(void)
 
 	char rm_cmd[PATH_MAX + 32];
 	snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", dir);
-	(void)system(rm_cmd);
+	assert(system(rm_cmd) == 0);
 }
 
 int main(void)

@@ -13,10 +13,12 @@ case "$1" in
 			done
 		fi
 		if [ -n "$dns" ]; then
-			: > /etc/resolv.conf
+			tmp="/etc/resolv.conf.tmp.$$"
+			: > "$tmp"
 			for d in $dns; do
-				echo "nameserver $d" >> /etc/resolv.conf
+				echo "nameserver $d" >> "$tmp"
 			done
+			mv -f "$tmp" /etc/resolv.conf
 		fi
 		;;
 esac

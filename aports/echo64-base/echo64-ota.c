@@ -330,17 +330,29 @@ static bool write_full(int fd, const uint8_t *buf, size_t len) {
 }
 
 static bool read_text(const char *path, char *buf, size_t cap) {
+    if (!cap)
+        return false;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return false;
-    ssize_t n = read(fd, buf, cap - 1);
+    size_t off = 0;
+    while (off + 1 < cap) {
+        ssize_t n = read(fd, buf + off, cap - 1 - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return false;
+        }
+        if (n == 0)
+            break;
+        off += (size_t)n;
+    }
     close(fd);
-    if (n < 0)
-        return false;
-    buf[n] = '\0';
-    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' ||
-                     buf[n - 1] == '\t'))
-        buf[--n] = '\0';
+    buf[off] = '\0';
+    while (off > 0 && (buf[off - 1] == '\n' || buf[off - 1] == '\r' || buf[off - 1] == ' ' ||
+                       buf[off - 1] == '\t'))
+        buf[--off] = '\0';
     return true;
 }
 
@@ -651,7 +663,7 @@ static bool verify_uboot_fit_hash(const uint8_t *img, const ota_board_t *b) {
 
 static bool range_inside_leb(uint32_t off, uint32_t len, uint32_t leb_idx, uint32_t leb_sz) {
     uint32_t lo = leb_idx * leb_sz, hi = lo + leb_sz;
-    return off >= lo && off + len <= hi;
+    return off >= lo && off <= hi && len <= hi - off;
 }
 
 static bool save_uboot_backup_if_writable(const uint8_t *img) {
@@ -714,15 +726,13 @@ static int slot_ctl_run(const char *cmd, char target, const char *vol_name, cons
         is_dynamic = (strcmp(v.type, "dynamic") == 0);
     }
 
+    int rc = 1;
     uint8_t *orig = malloc(E64_UBOOT_SIZE);
     uint8_t *patched = malloc(E64_UBOOT_SIZE);
     uint8_t *verify = malloc(E64_UBOOT_SIZE);
     if (!orig || !patched || !verify) {
         ota_err("ERROR: out of memory");
-        free(orig);
-        free(patched);
-        free(verify);
-        return 1;
+        goto out;
     }
     int rfd = open(dev_path, O_RDONLY | O_CLOEXEC);
     if (rfd < 0 || !read_full(rfd, orig, E64_UBOOT_SIZE)) {
@@ -730,10 +740,7 @@ static int slot_ctl_run(const char *cmd, char target, const char *vol_name, cons
             ota_err("ERROR: failed to read %s: %s", dev_path, strerror(errno));
         if (rfd >= 0)
             close(rfd);
-        free(orig);
-        free(patched);
-        free(verify);
-        return 1;
+        goto out;
     }
     close(rfd);
 
@@ -752,70 +759,49 @@ static int slot_ctl_run(const char *cmd, char target, const char *vol_name, cons
                        orig[board->i2_off], orig[board->i2_off + 1], orig[board->i2_off + 2],
                        orig[board->i2_off + 3]);
         }
-        free(orig);
-        free(patched);
-        free(verify);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
     if (!test_file) {
         if (!ubi0_is_writable()) {
             ota_err("ERROR: ubi0 is read-only");
-            free(orig);
-            free(patched);
-            free(verify);
-            return 1;
+            goto out;
         }
         if (!is_dynamic && !allow_nonatomic) {
             ota_err("ERROR: %s has UBI volume type 'static' (not dynamic); atomic UBI_IOCEBCH is "
                     "unavailable (pass --allow-nonatomic to override)",
                     vol_name);
-            free(orig);
-            free(patched);
-            free(verify);
-            return 1;
+            goto out;
         }
     }
     if (!verify_uboot_fit_hash(orig, board)) {
         ota_err("ERROR: %s FIT hash-1 at 0x%x does not match payload; refusing to touch %s",
                 vol_name, board->hash_off, vol_name);
-        free(orig);
-        free(patched);
-        free(verify);
-        return 1;
+        goto out;
     }
     if (cur != 'a' && cur != 'b') {
         ota_err("ERROR: unrecognized %s branch pair; refusing to touch %s", vol_name, vol_name);
-        free(orig);
-        free(patched);
-        free(verify);
-        return 1;
+        goto out;
     }
     if (!range_inside_leb(board->i1_off, 4, E64_UBOOT_SLOT_LEB, leb_size) ||
         !range_inside_leb(board->i2_off, 4, E64_UBOOT_SLOT_LEB, leb_size) ||
         !range_inside_leb(board->hash_off, 32, E64_UBOOT_SLOT_LEB, leb_size)) {
         ota_err("ERROR: patch offsets fall outside LEB %u; refusing atomic change",
                 E64_UBOOT_SLOT_LEB);
-        free(orig);
-        free(patched);
-        free(verify);
-        return 1;
+        goto out;
     }
     if (strcmp(cmd, "check") == 0) {
         ota_log("[ota] Preflight OK: %s default=slot %c (board=%s, type=%s)",
                 test_file ? test_file : vol_name, cur, board->name,
                 test_file ? "file" : (is_dynamic ? "dynamic" : "static"));
-        free(orig);
-        free(patched);
-        free(verify);
-        return 0;
+        rc = 0;
+        goto out;
     }
     if (cur == target) {
         ota_log("[ota] %s already defaults to slot %c", test_file ? test_file : vol_name, target);
-        free(orig);
-        free(patched);
-        free(verify);
-        return 0;
+        rc = 0;
+        goto out;
     }
 
     memcpy(patched, orig, E64_UBOOT_SIZE);
@@ -829,10 +815,7 @@ static int slot_ctl_run(const char *cmd, char target, const char *vol_name, cons
         if (orig[i] != patched[i]) {
             if (i < leb_lo || i >= leb_hi) {
                 ota_err("ERROR: unexpected diff at 0x%x outside LEB %u", i, E64_UBOOT_SLOT_LEB);
-                free(orig);
-                free(patched);
-                free(verify);
-                return 1;
+                goto out;
             }
             diffs++;
         }
@@ -840,10 +823,7 @@ static int slot_ctl_run(const char *cmd, char target, const char *vol_name, cons
     if (!diffs || diffs > 40 || !verify_uboot_fit_hash(patched, board) ||
         classify_uboot_slot(patched, board) != target) {
         ota_err("ERROR: pre-write validation failed (diffs=%zu)", diffs);
-        free(orig);
-        free(patched);
-        free(verify);
-        return 1;
+        goto out;
     }
 
     uint8_t exp_full[32], got_full[32];
@@ -860,10 +840,7 @@ static int slot_ctl_run(const char *cmd, char target, const char *vol_name, cons
     int wfd = open(dev_path, O_RDWR | O_CLOEXEC);
     if (wfd < 0) {
         ota_err("ERROR: failed to open %s for write: %s", dev_path, strerror(errno));
-        free(orig);
-        free(patched);
-        free(verify);
-        return 1;
+        goto out;
     }
 
     if (file_mode) {
@@ -948,19 +925,19 @@ static int slot_ctl_run(const char *cmd, char target, const char *vol_name, cons
         (void)backup_saved;
         (void)used_volup;
 #endif
-        free(orig);
-        free(patched);
-        free(verify);
-        return 1;
+        goto out;
     }
 
     ota_log("[ota] %s updated and verified (%s)! Default boot is now: slot %c",
             test_file ? test_file : vol_name,
             used_volup ? "UBI_IOCVOLUP" : "atomic UBI_IOCEBCH", target);
+    rc = 0;
+
+out:
     free(orig);
     free(patched);
     free(verify);
-    return 0;
+    return rc;
 }
 
 static void slot_ctl_usage(void) {
@@ -1125,6 +1102,9 @@ static bool flash_vol_verified(const char *vname, const char *img_path, const ui
     int dfd = open(v.dev, (is_fake_ubi() ? (O_WRONLY | O_TRUNC) : O_RDWR) | O_CLOEXEC);
     uint8_t *buf = malloc(65536);
     bool ok = (sfd >= 0 && dfd >= 0 && buf != NULL);
+    if (!ok)
+        ota_err("ERROR: cannot prepare flash stream (%s -> %s): %s", img_path, v.dev,
+                strerror(errno));
     if (ok && !is_fake_ubi()) {
 #ifdef __linux__
         int64_t vb = (int64_t)sz;
@@ -1200,6 +1180,7 @@ static int run_argv(char *const argv[], char *out, size_t out_cap) {
         return -1;
     }
     if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
         if (pfd[1] >= 0) {
             close(pfd[0]);
             dup2(pfd[1], STDOUT_FILENO);
@@ -1256,7 +1237,10 @@ static int rm_rf(const char *path) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
             continue;
         char ch[PATH_MAX];
-        snprintf(ch, sizeof(ch), "%s/%s", path, de->d_name);
+        if (!fmt_str(ch, sizeof(ch), "%s/%s", path, de->d_name)) {
+            rc = -1;
+            continue;
+        }
         if (rm_rf(ch) < 0)
             rc = -1;
     }
@@ -1405,8 +1389,10 @@ static void parse_apk_simulate(const char *sim_out, strvec_t *pkgs_out, int *unp
         } else if (strncmp(ln, "OK: ", 4) == 0) {
             double val = 0.0;
             char unit[16] = "";
-            if (sscanf(ln + 4, "%lf %15s", &val, unit) == 2) {
-                if (strcmp(unit, "MiB") == 0 || strcmp(unit, "MB") == 0)
+            if (sscanf(ln + 4, "%lf %15s", &val, unit) == 2 && val >= 0.0) {
+                if (strcmp(unit, "GiB") == 0 || strcmp(unit, "GB") == 0)
+                    *unpacked_mib_out = (int)(val * 1024.0 + 0.999);
+                else if (strcmp(unit, "MiB") == 0 || strcmp(unit, "MB") == 0)
                     *unpacked_mib_out = (int)(val + 0.999);
                 else if (strcmp(unit, "KiB") == 0 || strcmp(unit, "KB") == 0)
                     *unpacked_mib_out = (int)(val / 1024.0 + 0.999);
@@ -1466,7 +1452,8 @@ static void populate_busybox_applets(const char *rootfs) {
             if (lstat(dst, &st) == 0)
                 continue;
             ensure_parent_dir(dst, 0755);
-            (void)symlink("/bin/busybox", dst);
+            if (symlink("/bin/busybox", dst) != 0)
+                (void)0;
         }
     }
     free(list);
@@ -1574,7 +1561,7 @@ static bool finalize_and_pack_rootfs(const char *rootfs, const char *board, cons
         return false;
     }
 
-    struct stat st;
+    struct stat st = {0};
     if (stat(sqfs_out, &st) < 0 || (uint64_t)st.st_size > E64_SYSTEM_MAX) {
         ota_err("ERROR: %s (%lld B) missing or exceeds system_a limit (%u B)", sqfs_out,
                 (long long)st.st_size, E64_SYSTEM_MAX);
@@ -1651,26 +1638,7 @@ static bool g_paused_echod = false;
 static bool g_paused_micd = false;
 static char g_work_dir[PATH_MAX] = "";
 
-static void kill_comm_by_name(const char *comm, int sig) {
-    DIR *d = opendir("/proc");
-    if (!d)
-        return;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (!isdigit((unsigned char)de->d_name[0]))
-            continue;
-        char cp[128], cv[64];
-        snprintf(cp, sizeof(cp), "/proc/%.32s/comm", de->d_name);
-        if (read_text(cp, cv, sizeof(cv)) && strcmp(cv, comm) == 0) {
-            pid_t pid = (pid_t)atoi(de->d_name);
-            if (pid > 1)
-                (void)kill(pid, sig);
-        }
-    }
-    closedir(d);
-}
-
-static bool proc_running(const char *comm) {
+static bool proc_scan_comm(const char *comm, int sig) {
     DIR *d = opendir("/proc");
     if (!d)
         return false;
@@ -1683,7 +1651,13 @@ static bool proc_running(const char *comm) {
         snprintf(cp, sizeof(cp), "/proc/%.32s/comm", de->d_name);
         if (read_text(cp, cv, sizeof(cv)) && strcmp(cv, comm) == 0) {
             hit = true;
-            break;
+            if (sig > 0) {
+                pid_t pid = (pid_t)atoi(de->d_name);
+                if (pid > 1)
+                    (void)kill(pid, sig);
+            } else {
+                break;
+            }
         }
     }
     closedir(d);
@@ -1691,15 +1665,15 @@ static bool proc_running(const char *comm) {
 }
 
 static void pause_daemons(void) {
-    if (access("/run/techo5/hold", F_OK) != 0 && proc_running("echod")) {
+    if (access("/run/techo5/hold", F_OK) != 0 && proc_scan_comm("echod", 0)) {
         if (write_text_atomic("/run/techo5/hold", "", 0644)) {
-            kill_comm_by_name("echod", SIGTERM);
+            (void)proc_scan_comm("echod", SIGTERM);
             g_paused_echod = true;
         }
     }
-    if (access("/run/echo-mic/hold", F_OK) != 0 && proc_running("echo-micd")) {
+    if (access("/run/echo-mic/hold", F_OK) != 0 && proc_scan_comm("echo-micd", 0)) {
         if (write_text_atomic("/run/echo-mic/hold", "", 0644)) {
-            kill_comm_by_name("echo-micd", SIGTERM);
+            (void)proc_scan_comm("echo-micd", SIGTERM);
             g_paused_micd = true;
         }
     }
@@ -1822,8 +1796,10 @@ static bool load_world_tokens(const char *path, strvec_t *out) {
 
 static void trigger_system_reboot(void) {
     sync();
+    /* Allow PID 1's SIGTERM shutdown wave to terminate us promptly so it can unmount /data cleanly. */
+    signal(SIGTERM, SIG_DFL);
     if (kill(1, SIGTERM) == 0) {
-        sleep(5);
+        sleep(15);
     }
 #ifdef __linux__
     (void)reboot(RB_AUTOBOOT);
@@ -1925,6 +1901,14 @@ static int rebuild_slot(const char *world_file, const strvec_t *add_pkgs, const 
     int zstd_lvl = atoi(env_or("ECHO64_OTA_ZSTD_LEVEL", "3"));
     int sqfs_mem = atoi(env_or("ECHO64_OTA_MKSQUASHFS_MEM_MIB", "64"));
     int ram_margin = atoi(env_or("ECHO64_OTA_RAM_MARGIN_MIB", "48"));
+    if (zstd_lvl < 1)
+        zstd_lvl = 1;
+    else if (zstd_lvl > 19)
+        zstd_lvl = 19;
+    if (sqfs_mem < 0)
+        sqfs_mem = 0;
+    if (ram_margin < 0)
+        ram_margin = 0;
     int avail_mib = read_mem_available_mib();
     int tmpfs_cap = avail_mib - sqfs_mem - ram_margin;
     if (tmpfs_cap < 156) {
@@ -2048,15 +2032,16 @@ static int rebuild_slot(const char *world_file, const strvec_t *add_pkgs, const 
             uint32_t fsz = 0;
             struct stat bst;
             (void)fmt_str(staged_boot, sizeof(staged_boot), "%s/usr/share/echo64/boot.itb", broot);
-            if (run_argv(ba_av, NULL, 0) != 0 || stat(staged_boot, &bst) < 0 ||
-                !read_fdt_totalsize(staged_boot, &fsz)) {
+            if (run_argv(ba_av, NULL, 0) != 0 || stat(staged_boot, &bst) < 0 || bst.st_size <= 0 ||
+                !read_fdt_totalsize(staged_boot, &fsz) || fsz < 40 ||
+                (uint64_t)fsz > (uint64_t)bst.st_size ||
+                !sha256_path_prefix(staged_boot, (uint64_t)bst.st_size, staged_boot_sha, NULL)) {
                 ota_err("ERROR: %s did not contain a valid /usr/share/echo64/boot.itb", boot_pkg);
                 sv_free(&sim_pkgs);
                 sv_free(&desired);
                 return 1;
             }
             staged_boot_sz = (uint64_t)bst.st_size;
-            (void)sha256_path_prefix(staged_boot, staged_boot_sz, staged_boot_sha, NULL);
 
             char cvn[32], tvn[32];
             snprintf(cvn, sizeof(cvn), "boot_%c", cur);
@@ -2098,8 +2083,10 @@ static int rebuild_slot(const char *world_file, const strvec_t *add_pkgs, const 
     sv_free(&sim_pkgs);
 
     if (dry_run) {
+        const char *boot_desc = boot_target_matched ? "up-to-date"
+                                                    : (staged_boot[0] ? boot_pkg : "sync-from-active");
         ota_log("[ota] Dry-run passed (tmpfs_cap=%d MiB, unpacked=%d MiB, boot=%s, target=_%c).",
-                tmpfs_cap, unpacked_mib, staged_boot[0] ? boot_pkg : "sync-from-active", target);
+                tmpfs_cap, unpacked_mib, boot_desc, target);
         sv_free(&desired);
         return 0;
     }
@@ -2132,10 +2119,7 @@ static int rebuild_slot(const char *world_file, const strvec_t *add_pkgs, const 
     if (boot_target_matched) {
         ota_log("[ota] %s already matches staged %s; skipping boot write.", tvn, boot_pkg);
     } else if (staged_boot[0]) {
-        uint8_t tsha[32];
-        if (!sha256_path_prefix(tv.dev, staged_boot_sz, tsha, NULL) ||
-            memcmp(tsha, staged_boot_sha, 32) != 0)
-            snprintf(boot_to_flash, sizeof(boot_to_flash), "%s", staged_boot);
+        snprintf(boot_to_flash, sizeof(boot_to_flash), "%s", staged_boot);
     } else {
         uint32_t cur_fsz = 0;
         if (!find_ubi0_vol(cvn, &cv) || !read_fdt_totalsize(cv.dev, &cur_fsz) || cur_fsz <= 64 ||
@@ -2371,6 +2355,11 @@ static int cmd_build_rootfs(int argc, char **argv) {
     }
     if (extra[0]) {
         char *ec = strdup(extra), *sv = NULL;
+        if (!ec) {
+            ota_err("ERROR: out of memory");
+            sv_free(&pkgs);
+            return 1;
+        }
         for (char *t = strtok_r(ec, " \t\r\n", &sv); t; t = strtok_r(NULL, " \t\r\n", &sv)) {
             if (!validate_pkg_token(t)) {
                 ota_err("ERROR: invalid extra package '%s'", t);

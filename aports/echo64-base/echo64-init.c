@@ -242,6 +242,34 @@ static void trim_ws(char *s)
 		s[--n] = '\0';
 }
 
+static bool e64_write_all(int fd, const void *buf, size_t len)
+{
+	const unsigned char *p = (const unsigned char *)buf;
+	for (size_t off = 0; off < len;) {
+		ssize_t n = write(fd, p + off, len - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		if (n == 0)
+			return false;
+		off += (size_t)n;
+	}
+	return true;
+}
+
+static void e64_symlink_ignore(const char *target, const char *linkpath)
+{
+	if (symlink(target, linkpath) != 0)
+		(void)0;
+}
+
+static bool e64_copy_str(char *dst, size_t cap, const char *src)
+{
+	return snprintf(dst, cap, "%s", src) < (int)cap;
+}
+
 static int e64_parse_service_conf(const char *path, e64_daemon_t *d)
 {
 	FILE *fp = fopen(path, "r");
@@ -277,36 +305,48 @@ static int e64_parse_service_conf(const char *path, e64_daemon_t *d)
 		const char *v = eq + 1;
 
 		if (strcmp(k, "cmd") == 0) {
-			if (snprintf(d->cmd_buf, sizeof(d->cmd_buf), "%s", v) >= (int)sizeof(d->cmd_buf)) {
+			if (!e64_copy_str(d->cmd_buf, sizeof(d->cmd_buf), v)) {
 				fclose(fp);
 				return -1;
 			}
 		} else if (strcmp(k, "arg_if_exec") == 0) {
 			const char *col = strchr(v, ':');
-			if (!col || (size_t)(col - v) >= sizeof(d->cond_exec)) {
+			if (!col || (size_t)(col - v) >= sizeof(d->cond_exec) ||
+			    !e64_copy_str(d->cond_arg, sizeof(d->cond_arg), col + 1)) {
 				fclose(fp);
 				return -1;
 			}
 			memcpy(d->cond_exec, v, (size_t)(col - v));
 			d->cond_exec[col - v] = '\0';
-			snprintf(d->cond_arg, sizeof(d->cond_arg), "%s", col + 1);
 		} else if (strcmp(k, "hold") == 0) {
-			snprintf(d->hold_path, sizeof(d->hold_path), "%s", v);
+			if (!e64_copy_str(d->hold_path, sizeof(d->hold_path), v)) {
+				fclose(fp);
+				return -1;
+			}
 		} else if (strcmp(k, "require_file") == 0) {
-			snprintf(d->require_file, sizeof(d->require_file), "%s", v);
+			if (!e64_copy_str(d->require_file, sizeof(d->require_file), v)) {
+				fclose(fp);
+				return -1;
+			}
 		} else if (strcmp(k, "wait_sock") == 0) {
-			snprintf(d->wait_sock, sizeof(d->wait_sock), "%s", v);
+			if (!e64_copy_str(d->wait_sock, sizeof(d->wait_sock), v)) {
+				fclose(fp);
+				return -1;
+			}
 		} else if (strcmp(k, "wait_net") == 0) {
-			snprintf(d->wait_net, sizeof(d->wait_net), "%s", v);
+			if (!e64_copy_str(d->wait_net, sizeof(d->wait_net), v)) {
+				fclose(fp);
+				return -1;
+			}
 		} else if (strcmp(k, "wait_proc") == 0) {
 			const char *col = strchr(v, ':');
-			if (!col || (size_t)(col - v) >= sizeof(d->wait_proc_bin)) {
+			if (!col || (size_t)(col - v) >= sizeof(d->wait_proc_bin) ||
+			    !e64_copy_str(d->wait_proc_comm, sizeof(d->wait_proc_comm), col + 1)) {
 				fclose(fp);
 				return -1;
 			}
 			memcpy(d->wait_proc_bin, v, (size_t)(col - v));
 			d->wait_proc_bin[col - v] = '\0';
-			snprintf(d->wait_proc_comm, sizeof(d->wait_proc_comm), "%s", col + 1);
 		} else if (strcmp(k, "wait_file") == 0) {
 			const char *col = strchr(v, ':');
 			if (col) {
@@ -318,14 +358,25 @@ static int e64_parse_service_conf(const char *path, e64_daemon_t *d)
 				memcpy(d->wait_file, v, plen);
 				d->wait_file[plen] = '\0';
 				d->wait_file_sec = atoi(col + 1);
+				if (d->wait_file_sec < 0)
+					d->wait_file_sec = 0;
 			} else {
-				snprintf(d->wait_file, sizeof(d->wait_file), "%s", v);
+				if (!e64_copy_str(d->wait_file, sizeof(d->wait_file), v)) {
+					fclose(fp);
+					return -1;
+				}
 				d->wait_file_sec = 10;
 			}
 		} else if (strcmp(k, "data_log") == 0) {
-			snprintf(d->data_log, sizeof(d->data_log), "%s", v);
+			if (!e64_copy_str(d->data_log, sizeof(d->data_log), v)) {
+				fclose(fp);
+				return -1;
+			}
 		} else if (strcmp(k, "log") == 0) {
-			snprintf(d->log_path, sizeof(d->log_path), "%s", v);
+			if (!e64_copy_str(d->log_path, sizeof(d->log_path), v)) {
+				fclose(fp);
+				return -1;
+			}
 		} else if (strcmp(k, "respawn_sec") == 0) {
 			d->respawn_sec = atoi(v);
 			if (d->respawn_sec < 1)
@@ -391,10 +442,9 @@ static int e64_prepare_log_file(const char *data_root, const char *data_log,
 	struct stat st;
 	if (stat(target, &st) == 0 && st.st_size > E64_LOG_MAX_BYTES) {
 		char rot[PATH_MAX];
-		if (snprintf(rot, sizeof(rot), "%s.1", target) < (int)sizeof(rot)) {
-			rename(target, rot);
-			chmod(rot, 0600);
-		}
+		if (snprintf(rot, sizeof(rot), "%s.1", target) < (int)sizeof(rot) &&
+		    rename(target, rot) == 0)
+			(void)chmod(rot, 0600);
 	}
 
 	int fd = open(target, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
@@ -406,8 +456,10 @@ static int e64_prepare_log_file(const char *data_root, const char *data_log,
 		char ts[32], msg[160];
 		e64_utc_iso8601(ts);
 		int len = snprintf(msg, sizeof(msg), "echo64-init: starting %s at %s\n", svc_name, ts);
-		if (len > 0)
-			(void)write(fd, msg, (size_t)len);
+		if (len > 0) {
+			size_t wlen = (size_t)len < sizeof(msg) ? (size_t)len : sizeof(msg) - 1;
+			(void)e64_write_all(fd, msg, wlen);
+		}
 	}
 	return fd;
 }
@@ -446,14 +498,14 @@ static void e64_setup_wpa_paths(const char *run_dir, const char *etc_conf, const
 		(void)chmod(wpa_dir, 0700);
 		(void)rmdir(wpa_alias);
 		(void)unlink(wpa_alias);
-		(void)symlink(wpa_dir, wpa_alias);
+		e64_symlink_ignore(wpa_dir, wpa_alias);
 	}
 
 	/* Point /etc/wpa_supplicant/wpa_supplicant.conf at persistent userdata so
 	 * echod's wifi.Join/Forget + `wpa_cli reconfigure` reload and persist live. */
 	if (etc_conf && etc_conf[0] && data_conf && data_conf[0] && access(data_conf, R_OK) == 0) {
 		(void)unlink(etc_conf);
-		(void)symlink(data_conf, etc_conf);
+		e64_symlink_ignore(data_conf, etc_conf);
 	}
 }
 
@@ -472,11 +524,29 @@ static void on_sigchld(int sig)
 	(void)sig;
 }
 
-static int64_t mono_sec(void)
+static int64_t mono_ms(void)
 {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (int64_t)ts.tv_sec;
+	return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int64_t mono_sec(void)
+{
+	return mono_ms() / 1000;
+}
+
+static void reset_child_signals(void)
+{
+	sigset_t empty;
+	sigemptyset(&empty);
+	sigprocmask(SIG_SETMASK, &empty, NULL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGINT, SIG_DFL);
+	signal(SIGUSR1, SIG_DFL);
+	signal(SIGUSR2, SIG_DFL);
+	signal(SIGCHLD, SIG_DFL);
+	signal(SIGPIPE, SIG_DFL);
 }
 
 static bool is_chardev(const char *path)
@@ -510,7 +580,7 @@ static void write_sysctl(const char *path, const char *val)
 	int fd = open(path, O_WRONLY | O_CLOEXEC);
 	if (fd < 0)
 		return;
-	(void)write(fd, val, strlen(val));
+	(void)e64_write_all(fd, val, strlen(val));
 	close(fd);
 }
 #endif
@@ -520,12 +590,11 @@ static int write_small_file(const char *path, const char *data, mode_t mode, boo
 	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
 	if (fd < 0)
 		return -1;
-	size_t len = strlen(data);
-	ssize_t wr = write(fd, data, len);
-	if (do_sync)
-		(void)fsync(fd);
+	bool ok = e64_write_all(fd, data, strlen(data));
+	if (ok && do_sync)
+		ok = (fsync(fd) == 0);
 	close(fd);
-	return wr == (ssize_t)len ? 0 : -1;
+	return ok ? 0 : -1;
 }
 
 static void copy_file_0600(const char *src, const char *dst)
@@ -548,14 +617,21 @@ static void copy_file_0600(const char *src, const char *dst)
 	bool ok = true;
 	for (;;) {
 		ssize_t n = read(sfd, buf, sizeof(buf));
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			ok = false;
+			break;
+		}
 		if (n == 0)
 			break;
-		if (n < 0 || write(dfd, buf, (size_t)n) != n) {
+		if (!e64_write_all(dfd, buf, (size_t)n)) {
 			ok = false;
 			break;
 		}
 	}
-	(void)fsync(dfd);
+	if (ok)
+		ok = (fsync(dfd) == 0);
 	close(dfd);
 	close(sfd);
 	if (ok)
@@ -595,6 +671,7 @@ static int run_cmd_sync(char *const argv[], const char *log_file, int timeout_ms
 	if (pid < 0)
 		return -1;
 	if (pid == 0) {
+		reset_child_signals();
 		int fd = -1;
 		if (log_file)
 			fd = open(log_file, O_WRONLY | O_CREAT | O_APPEND, 0600);
@@ -610,7 +687,7 @@ static int run_cmd_sync(char *const argv[], const char *log_file, int timeout_ms
 		_exit(127);
 	}
 
-	int elapsed = 0;
+	int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
 	for (;;) {
 		int st = 0;
 		pid_t r = waitpid(pid, &st, WNOHANG);
@@ -618,14 +695,13 @@ static int run_cmd_sync(char *const argv[], const char *log_file, int timeout_ms
 			return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 		if (r < 0 && errno != EINTR)
 			return -1;
-		if (timeout_ms > 0 && elapsed >= timeout_ms) {
+		if (timeout_ms > 0 && mono_ms() >= deadline) {
 			kill(pid, SIGKILL);
-			(void)waitpid(pid, NULL, 0);
+			while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 			return -1;
 		}
 		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
 		nanosleep(&ts, NULL);
-		elapsed += 20;
 	}
 }
 
@@ -636,6 +712,7 @@ static void spawn_detached(char *const argv[])
 		return;
 	pid_t pid = fork();
 	if (pid == 0) {
+		reset_child_signals();
 		int fd = open("/dev/null", O_RDWR);
 		if (fd >= 0) {
 			dup2(fd, STDIN_FILENO);
@@ -762,7 +839,7 @@ static int open_watchdog(void)
 static void feed_watchdog(int fd)
 {
 	if (fd >= 0 && ioctl(fd, WDIOC_KEEPALIVE, 0) != 0)
-		(void)write(fd, "\0", 1);
+		(void)e64_write_all(fd, "\0", 1);
 }
 #endif
 
@@ -778,7 +855,13 @@ static void ensure_busybox_applets(void)
 	if (pipe(pfd) != 0)
 		return;
 	pid_t pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return;
+	}
 	if (pid == 0) {
+		reset_child_signals();
 		close(pfd[0]);
 		dup2(pfd[1], STDOUT_FILENO);
 		close(pfd[1]);
@@ -796,12 +879,13 @@ static void ensure_busybox_applets(void)
 				continue;
 			snprintf(dst, sizeof(dst), "/%s", line);
 			if (lstat(dst, &st) != 0)
-				(void)symlink("/bin/busybox", dst);
+				e64_symlink_ignore("/bin/busybox", dst);
 		}
 		fclose(fp);
+	} else {
+		close(pfd[0]);
 	}
-	if (pid > 0)
-		(void)waitpid(pid, NULL, 0);
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 static void strip_avahi_static_services(void)
@@ -843,7 +927,8 @@ static void setup_hostname(char hn[64])
 	char line[80];
 	snprintf(line, sizeof(line), "%s\n", hn);
 	(void)write_small_file("/etc/hostname", line, 0644, false);
-	(void)sethostname(hn, strlen(hn));
+	if (sethostname(hn, strlen(hn)) != 0)
+		(void)0;
 
 	if (access("/run/hosts", F_OK) != 0) {
 		char hosts[320];
@@ -854,11 +939,11 @@ static void setup_hostname(char hn[64])
 		(void)write_small_file("/run/hosts", hosts, 0644, false);
 	}
 	(void)unlink("/etc/hosts");
-	(void)symlink("/run/hosts", "/etc/hosts");
+	e64_symlink_ignore("/run/hosts", "/etc/hosts");
 	(void)unlink("/etc/localtime");
-	(void)symlink("/data/misc/echolocal/localtime", "/etc/localtime");
+	e64_symlink_ignore("/data/misc/echolocal/localtime", "/etc/localtime");
 	(void)unlink("/etc/timezone");
-	(void)symlink("/data/misc/echolocal/timezone", "/etc/timezone");
+	e64_symlink_ignore("/data/misc/echolocal/timezone", "/etc/timezone");
 }
 
 static void setup_idme_macs(char wifi_mac[18], char bt_mac[18])
@@ -971,8 +1056,11 @@ static int list_dir_sorted(const char *dir, const char *suffix, char *out[], int
 		if (len <= slen || strcmp(de->d_name + len - slen, suffix) != 0)
 			continue;
 		char full[PATH_MAX];
-		if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) < (int)sizeof(full))
-			out[n++] = strdup(full);
+		if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) < (int)sizeof(full)) {
+			char *dup = strdup(full);
+			if (dup)
+				out[n++] = dup;
+		}
 	}
 	closedir(dp);
 	if (n > 1)
@@ -980,24 +1068,28 @@ static int list_dir_sorted(const char *dir, const char *suffix, char *out[], int
 	return n;
 }
 
-static void add_builtin_daemon(e64_daemon_t tbl[], int *cnt, const char *name,
-			       const char *cmd, const char *log_path,
-			       const char *tty_dev, bool enabled, int respawn_sec)
+static int add_builtin_daemon(e64_daemon_t tbl[], int *cnt, const char *name,
+			      const char *cmd, const char *log_path,
+			      const char *tty_dev, bool enabled, int respawn_sec)
 {
 	if (*cnt >= E64_MAX_DAEMONS)
-		return;
-	e64_daemon_t *d = &tbl[*cnt];
+		return -1;
+	int idx = *cnt;
+	e64_daemon_t *d = &tbl[idx];
 	memset(d, 0, sizeof(*d));
 	snprintf(d->name, sizeof(d->name), "%s", name);
-	snprintf(d->cmd_buf, sizeof(d->cmd_buf), "%s", cmd);
+	if (!e64_copy_str(d->cmd_buf, sizeof(d->cmd_buf), cmd))
+		return -1;
 	if (log_path)
 		snprintf(d->log_path, sizeof(d->log_path), "%s", log_path);
 	if (tty_dev)
 		snprintf(d->tty_dev, sizeof(d->tty_dev), "%s", tty_dev);
 	d->enabled = enabled;
 	d->respawn_sec = respawn_sec;
-	if (e64_split_cmd(d) == 0)
-		(*cnt)++;
+	if (e64_split_cmd(d) != 0)
+		return -1;
+	(*cnt)++;
+	return idx;
 }
 
 static bool daemon_ready_to_spawn(e64_daemon_t *d, int64_t now)
@@ -1066,14 +1158,7 @@ static void spawn_daemon(e64_daemon_t *d)
 		return;
 	}
 	if (pid == 0) {
-		sigset_t empty;
-		sigemptyset(&empty);
-		sigprocmask(SIG_SETMASK, &empty, NULL);
-		signal(SIGTERM, SIG_DFL);
-		signal(SIGINT, SIG_DFL);
-		signal(SIGUSR1, SIG_DFL);
-		signal(SIGUSR2, SIG_DFL);
-		signal(SIGCHLD, SIG_DFL);
+		reset_child_signals();
 
 		if (d->tty_dev[0]) {
 			(void)setsid();
@@ -1137,10 +1222,11 @@ static void maybe_stamp_boot_ok(bool *stamped)
 		e64_utc_iso8601(ts);
 		snprintf(path, sizeof(path), "/data/echo64/boot-ok-%s", slot);
 		snprintf(content, sizeof(content), "%s\n", ts);
-		if (write_small_file(path, content, 0644, true) == 0)
+		if (write_small_file(path, content, 0644, true) == 0) {
 			sync();
+			*stamped = true;
+		}
 	}
-	*stamped = true;
 }
 
 #ifdef __linux__
@@ -1153,6 +1239,7 @@ static void perform_shutdown(int sig, int wdt_fd, e64_daemon_t daemons[], int n_
 	char *hooks[64];
 	int nh = list_dir_sorted("/etc/echo64/shutdown.d", ".sh", hooks, 64);
 	for (int i = nh - 1; i >= 0; i--) {
+		feed_watchdog(wdt_fd);
 		if (access(hooks[i], X_OK) == 0) {
 			char *argv[] = { hooks[i], NULL };
 			(void)run_cmd_sync(argv, NULL, 5000);
@@ -1173,6 +1260,7 @@ static void perform_shutdown(int sig, int wdt_fd, e64_daemon_t daemons[], int n_
 		struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
 		nanosleep(&ts, NULL);
 	}
+	feed_watchdog(wdt_fd);
 
 	(void)kill(-1, SIGKILL);
 	while (waitpid(-1, NULL, WNOHANG) > 0) {}
@@ -1191,7 +1279,7 @@ static void perform_shutdown(int sig, int wdt_fd, e64_daemon_t daemons[], int n_
 		cmd = RB_POWER_OFF;
 
 	if (wdt_fd >= 0 && cmd != RB_AUTOBOOT) {
-		(void)write(wdt_fd, "V", 1);
+		(void)e64_write_all(wdt_fd, "V", 1);
 		close(wdt_fd);
 	}
 	(void)reboot(cmd);
@@ -1248,8 +1336,9 @@ int main(int argc, char **argv)
 	(void)e64_mkdir_p("/run/echo-mic", 0755);
 	e64_setup_wpa_paths("/run", "/etc/wpa_supplicant/wpa_supplicant.conf",
 			    "/data/techo5-linux/wpa_supplicant.conf");
-	if (access("/var/run", F_OK) != 0)
-		(void)symlink("/run", "/var/run");
+	struct stat vr_st;
+	if (lstat("/var/run", &vr_st) != 0)
+		e64_symlink_ignore("/run", "/var/run");
 
 #ifdef __linux__
 	ensure_mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, NULL);
@@ -1285,17 +1374,14 @@ int main(int argc, char **argv)
 	snprintf(udhcpc_cmd, sizeof(udhcpc_cmd),
 		 "udhcpc -f -i wlan0 -x hostname:%s -s /usr/share/echo64/udhcpc.script -t 10 -p /run/udhcpc.pid",
 		 hn);
-	int idx_wpa = n_daemons;
-	add_builtin_daemon(daemons, &n_daemons, "wpa_supplicant",
-			   "wpa_supplicant -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf",
-			   "/var/log/wpa.log", NULL, false, 2);
-	int idx_dhcp = n_daemons;
-	add_builtin_daemon(daemons, &n_daemons, "udhcpc",
-			   udhcpc_cmd, "/var/log/udhcpc.log", NULL, false, 2);
+	int idx_wpa = add_builtin_daemon(daemons, &n_daemons, "wpa_supplicant",
+					 "wpa_supplicant -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf",
+					 "/var/log/wpa.log", NULL, false, 2);
+	int idx_dhcp = add_builtin_daemon(daemons, &n_daemons, "udhcpc",
+					  udhcpc_cmd, "/var/log/udhcpc.log", NULL, false, 2);
 
 	const char *shell_cmd = access("/bin/bash", X_OK) == 0 ? "/bin/bash -l" : "/bin/sh -l";
-	int idx_console = n_daemons;
-	add_builtin_daemon(daemons, &n_daemons, "console", shell_cmd, NULL, "-", false, 1);
+	int idx_console = add_builtin_daemon(daemons, &n_daemons, "console", shell_cmd, NULL, "-", false, 1);
 
 	/* Run one-shot setup hooks (*.sh) and load supervised services (*.conf). */
 	char *scripts[32];
@@ -1361,9 +1447,9 @@ int main(int argc, char **argv)
 				(void)run_cmd_sync(ps_cmd, NULL, 2000);
 			}
 			if (access("/etc/wpa_supplicant/wpa_supplicant.conf", R_OK) == 0) {
-				if (idx_wpa < n_daemons)
+				if (idx_wpa >= 0)
 					daemons[idx_wpa].enabled = true;
-				if (idx_dhcp < n_daemons)
+				if (idx_dhcp >= 0)
 					daemons[idx_dhcp].enabled = true;
 			}
 			wlan_init_done = true;
@@ -1373,7 +1459,7 @@ int main(int argc, char **argv)
 
 		/* Activate console login shell once USB CDC-ACM /dev/ttyGS0 settles. */
 		if (!console_init_done && (is_chardev("/dev/ttyGS0") || up >= 2)) {
-			if (idx_console < n_daemons) {
+			if (idx_console >= 0) {
 				if (is_chardev("/dev/ttyGS0")) {
 					char ver[32] = "3.25", kmsg[160];
 					if (read_small_file("/etc/alpine-release", ver, sizeof(ver)) > 0)
