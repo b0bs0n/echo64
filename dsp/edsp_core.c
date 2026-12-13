@@ -254,8 +254,10 @@ void edsp_gain_apply(edsp_lr_t *dst, const edsp_lr_t *src, size_t n, double g)
 void edsp_gain_ramp(edsp_lr_t *dst, const edsp_lr_t *src, size_t n, size_t ramp,
                     double g0, double g1)
 {
+	if (ramp > n)
+		ramp = n;
 	size_t i = 0;
-	if (g0 != g1) {
+	if (g0 != g1 && ramp > 0) {
 		const double dg = (g1 - g0) / (double)ramp;
 		for (; i < ramp; i++) {
 			double g = (i + 1 == ramp) ? g1 : (g0 + dg * (double)(i + 1));

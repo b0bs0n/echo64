@@ -19,6 +19,7 @@
 #include <alsa/asoundlib.h>
 #include <alsa/pcm_external.h>
 #include <alsa/pcm_extplug.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -66,7 +67,10 @@ static double elapsed_sec(const struct timespec *a, const struct timespec *b)
 /* sysfs attributes regenerate on every read at offset 0, so one fd serves every poll. */
 static int pread_str(int fd, char *buf, size_t sz)
 {
-	ssize_t n = pread(fd, buf, sz - 1, 0);
+	ssize_t n;
+	do {
+		n = pread(fd, buf, sz - 1, 0);
+	} while (n < 0 && errno == EINTR);
 	if (n <= 0)
 		return -1;
 	buf[n] = '\0';
@@ -258,14 +262,16 @@ static snd_pcm_sframes_t plugin_transfer(snd_pcm_extplug_t *ext,
 	refresh_controls(p);
 
 	int src_interleaved = (src_areas[0].addr == src_areas[1].addr &&
+	                       (src_areas[0].first & 7u) == 0 &&
 	                       src_areas[0].step == src_areas[1].step &&
 	                       ((ext->format == SND_PCM_FORMAT_S16_LE && src_areas[0].step == 32 &&
-	                         src_areas[1].first - src_areas[0].first == 16) ||
+	                         src_areas[1].first == src_areas[0].first + 16) ||
 	                        (ext->format == SND_PCM_FORMAT_S32_LE && src_areas[0].step == 64 &&
-	                         src_areas[1].first - src_areas[0].first == 32)));
+	                         src_areas[1].first == src_areas[0].first + 32)));
 	int dst_interleaved = (dst_areas[0].addr == dst_areas[1].addr &&
+	                       (dst_areas[0].first & 7u) == 0 &&
 	                       dst_areas[0].step == 2 * OUT_BITS && dst_areas[1].step == 2 * OUT_BITS &&
-	                       dst_areas[1].first - dst_areas[0].first == OUT_BITS);
+	                       dst_areas[1].first == dst_areas[0].first + OUT_BITS);
 
 	if (src_interleaved && dst_interleaved) {
 		uint8_t *dst_base = (uint8_t *)dst_areas[0].addr + (dst_areas[0].first / 8);
@@ -407,11 +413,13 @@ PLUGIN_DEFINE_FUNC(EDSP_PLUGIN)
 	}
 
 	static const unsigned int fmts[2] = { SND_PCM_FORMAT_S16_LE, SND_PCM_FORMAT_S32_LE };
-	snd_pcm_extplug_set_param_minmax(&p->ext, SND_PCM_EXTPLUG_HW_CHANNELS, 2, 2);
-	snd_pcm_extplug_set_param_list(&p->ext, SND_PCM_EXTPLUG_HW_FORMAT, 2, fmts);
-
-	snd_pcm_extplug_set_slave_param_minmax(&p->ext, SND_PCM_EXTPLUG_HW_CHANNELS, 2, 2);
-	snd_pcm_extplug_set_slave_param(&p->ext, SND_PCM_EXTPLUG_HW_FORMAT, OUT_FORMAT);
+	if ((err = snd_pcm_extplug_set_param_minmax(&p->ext, SND_PCM_EXTPLUG_HW_CHANNELS, 2, 2)) < 0 ||
+	    (err = snd_pcm_extplug_set_param_list(&p->ext, SND_PCM_EXTPLUG_HW_FORMAT, 2, fmts)) < 0 ||
+	    (err = snd_pcm_extplug_set_slave_param_minmax(&p->ext, SND_PCM_EXTPLUG_HW_CHANNELS, 2, 2)) < 0 ||
+	    (err = snd_pcm_extplug_set_slave_param(&p->ext, SND_PCM_EXTPLUG_HW_FORMAT, OUT_FORMAT)) < 0) {
+		snd_pcm_extplug_delete(&p->ext);
+		return err;
+	}
 
 	*pcmp = p->ext.pcm;
 	return 0;

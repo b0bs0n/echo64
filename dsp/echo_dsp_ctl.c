@@ -14,6 +14,9 @@
  *   echo-dsp-ctl thermal <-1|0|1|2|3>
  *   echo-dsp-ctl ultrasound <0|24000..44000>
  */
+#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
+
 #include "echo_dsp_ctl.h"
 
 #include <errno.h>
@@ -80,14 +83,16 @@ static echo_dsp_state_t *open_state(int *fd_out, int writable)
 			return NULL;
 		}
 	}
-	int flags = writable ? (O_RDWR | O_CREAT) : O_RDONLY;
+	int flags = (writable ? (O_RDWR | O_CREAT) : O_RDONLY) | O_CLOEXEC;
 	int fd = open(ECHO_DSP_STATE_PATH, flags, 0644);
 	if (fd < 0) {
 		perror("open " ECHO_DSP_STATE_PATH);
 		return NULL;
 	}
 	if (writable) {
-		if (flock(fd, LOCK_EX) < 0) {
+		while (flock(fd, LOCK_EX) < 0) {
+			if (errno == EINTR)
+				continue;
 			perror("flock");
 			close(fd);
 			return NULL;
@@ -167,6 +172,10 @@ int main(int argc, char **argv)
 	const char *cmd = argv[1];
 
 	if (strcmp(cmd, "status") == 0) {
+		if (argc != 2) {
+			usage();
+			return 2;
+		}
 		int fd = -1;
 		echo_dsp_state_t *shm = open_state(&fd, 0);
 		if (!shm)
@@ -189,75 +198,93 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+	/* Parse and validate command/arguments before touching /run/echo-dsp/state. */
+	enum {
+		CMD_INIT, CMD_VOLUME, CMD_BASS, CMD_MID, CMD_TREBLE,
+		CMD_FLAG, CMD_THERMAL, CMD_ULTRASOUND
+	} op;
+	float fval = 0.0f;
+	int ival = 0;
+	uint32_t flag_bit = 0;
+
+	if (strcmp(cmd, "init") == 0) {
+		if (argc != 2) { usage(); return 2; }
+		op = CMD_INIT;
+	} else if (argc != 3) {
+		usage();
+		return 2;
+	} else if (strcmp(cmd, "volume") == 0) {
+		if (parse_float(argv[2], &fval) < 0) { usage(); return 2; }
+		fval = clampf(fval, 0.0f, 1.0f);
+		op = CMD_VOLUME;
+	} else if (strcmp(cmd, "bass") == 0 || strcmp(cmd, "mid") == 0 || strcmp(cmd, "treble") == 0) {
+		if (parse_float(argv[2], &fval) < 0) { usage(); return 2; }
+		fval = clampf(fval, -6.0f, 6.0f);
+		op = (cmd[0] == 'b') ? CMD_BASS : (cmd[0] == 'm') ? CMD_MID : CMD_TREBLE;
+	} else if (strcmp(cmd, "speech") == 0 || strcmp(cmd, "bypass") == 0 || strcmp(cmd, "mute") == 0) {
+		if (parse_int(argv[2], &ival) < 0 || (ival != 0 && ival != 1)) { usage(); return 2; }
+		flag_bit = (cmd[0] == 's') ? ECHO_DSP_FLAG_SPEECH_CUT :
+		           (cmd[0] == 'b') ? ECHO_DSP_FLAG_BYPASS : ECHO_DSP_FLAG_MUTE;
+		op = CMD_FLAG;
+	} else if (strcmp(cmd, "thermal") == 0) {
+		if (parse_int(argv[2], &ival) < 0 || ival < -1 || ival > 3) { usage(); return 2; }
+		op = CMD_THERMAL;
+	} else if (strcmp(cmd, "ultrasound") == 0) {
+		if (parse_int(argv[2], &ival) < 0 ||
+		    (ival != 0 && (ival < (int)ECHO_DSP_US_MIN_HZ || ival > (int)ECHO_DSP_US_MAX_HZ))) {
+			usage();
+			return 2;
+		}
+		op = CMD_ULTRASOUND;
+	} else {
+		usage();
+		return 2;
+	}
+
 	int fd = -1;
 	echo_dsp_state_t *s = open_state(&fd, 1);
 	if (!s)
 		return 1;
 
-	if (strcmp(cmd, "init") == 0) {
-		munmap(s, sizeof(*s));
-		close(fd);
-		return 0;
-	}
-
-	if (argc < 3) {
-		usage();
-		munmap(s, sizeof(*s));
-		close(fd);
-		return 2;
-	}
-
-	int rc = 0;
-	if (strcmp(cmd, "volume") == 0) {
-		float v = 0;
-		if (parse_float(argv[2], &v) < 0) { rc = 2; goto out; }
+	switch (op) {
+	case CMD_INIT:
+		break;
+	case CMD_VOLUME:
 		write_begin(s);
-		echo_dsp_store_f32(&s->volume, clampf(v, 0.0f, 1.0f));
+		echo_dsp_store_f32(&s->volume, fval);
 		write_end(s);
-	} else if (strcmp(cmd, "bass") == 0 || strcmp(cmd, "mid") == 0 || strcmp(cmd, "treble") == 0) {
-		float v = 0;
-		if (parse_float(argv[2], &v) < 0) { rc = 2; goto out; }
-		v = clampf(v, -6.0f, 6.0f);
+		break;
+	case CMD_BASS:
+	case CMD_MID:
+	case CMD_TREBLE:
 		write_begin(s);
-		if (cmd[0] == 'b') echo_dsp_store_f32(&s->bass_db, v);
-		else if (cmd[0] == 'm') echo_dsp_store_f32(&s->mid_db, v);
-		else echo_dsp_store_f32(&s->treble_db, v);
+		if (op == CMD_BASS) echo_dsp_store_f32(&s->bass_db, fval);
+		else if (op == CMD_MID) echo_dsp_store_f32(&s->mid_db, fval);
+		else echo_dsp_store_f32(&s->treble_db, fval);
 		write_end(s);
-	} else if (strcmp(cmd, "speech") == 0 || strcmp(cmd, "bypass") == 0 || strcmp(cmd, "mute") == 0) {
-		int v = 0;
-		if (parse_int(argv[2], &v) < 0 || (v != 0 && v != 1)) { rc = 2; goto out; }
-		uint32_t bit = (cmd[0] == 's') ? ECHO_DSP_FLAG_SPEECH_CUT :
-		               (cmd[0] == 'b') ? ECHO_DSP_FLAG_BYPASS : ECHO_DSP_FLAG_MUTE;
+		break;
+	case CMD_FLAG: {
 		uint32_t flags = __atomic_load_n(&s->flags, __ATOMIC_RELAXED);
-		if (v) flags |= bit;
-		else   flags &= ~bit;
+		if (ival) flags |= flag_bit;
+		else      flags &= ~flag_bit;
 		write_begin(s);
 		__atomic_store_n(&s->flags, flags, __ATOMIC_RELAXED);
 		write_end(s);
-	} else if (strcmp(cmd, "thermal") == 0) {
-		int v = 0;
-		if (parse_int(argv[2], &v) < 0 || v < -1 || v > 3) { rc = 2; goto out; }
+		break;
+	}
+	case CMD_THERMAL:
 		write_begin(s);
-		__atomic_store_n(&s->thermal_mode, (int32_t)v, __ATOMIC_RELAXED);
+		__atomic_store_n(&s->thermal_mode, (int32_t)ival, __ATOMIC_RELAXED);
 		write_end(s);
-	} else if (strcmp(cmd, "ultrasound") == 0) {
-		int v = 0;
-		if (parse_int(argv[2], &v) < 0 ||
-		    (v != 0 && (v < (int)ECHO_DSP_US_MIN_HZ || v > (int)ECHO_DSP_US_MAX_HZ))) {
-			rc = 2;
-			goto out;
-		}
+		break;
+	case CMD_ULTRASOUND:
 		write_begin(s);
-		__atomic_store_n(&s->ultrasound_hz, (uint32_t)v, __ATOMIC_RELAXED);
+		__atomic_store_n(&s->ultrasound_hz, (uint32_t)ival, __ATOMIC_RELAXED);
 		write_end(s);
-	} else {
-		rc = 2;
+		break;
 	}
 
-out:
-	if (rc == 2)
-		usage();
 	munmap(s, sizeof(*s));
 	close(fd);
-	return rc;
+	return 0;
 }

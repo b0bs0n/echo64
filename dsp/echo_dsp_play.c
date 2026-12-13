@@ -90,6 +90,19 @@ static int write_frames(snd_pcm_t *pcm, const int16_t *p, snd_pcm_uframes_t left
 	return 0;
 }
 
+static int parse_u32(const char *s, unsigned long *out)
+{
+	if (!s || *s == '-' || *s == '\0')
+		return -1;
+	char *end = NULL;
+	errno = 0;
+	unsigned long v = strtoul(s, &end, 10);
+	if (errno != 0 || end == s || *end != '\0')
+		return -1;
+	*out = v;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dev = "echo_dsp";
@@ -99,17 +112,37 @@ int main(int argc, char **argv)
 
 	int opt;
 	while ((opt = getopt(argc, argv, "D:r:p:n:")) != -1) {
+		unsigned long v = 0;
 		switch (opt) {
 		case 'D': dev = optarg; break;
-		case 'r': want_rate = (unsigned int)strtoul(optarg, NULL, 10); break;
-		case 'p': period = (snd_pcm_uframes_t)strtoul(optarg, NULL, 10); break;
-		case 'n': periods = (unsigned int)strtoul(optarg, NULL, 10); break;
+		case 'r':
+			if (parse_u32(optarg, &v) < 0 || v > 192000ul) {
+				fprintf(stderr, "echo-dsp-play: invalid rate '%s'\n", optarg);
+				return 2;
+			}
+			want_rate = (unsigned int)v;
+			break;
+		case 'p':
+			if (parse_u32(optarg, &v) < 0 || v > MAX_PERIOD_FRAMES) {
+				fprintf(stderr, "echo-dsp-play: invalid period '%s'\n", optarg);
+				return 2;
+			}
+			period = (snd_pcm_uframes_t)v;
+			break;
+		case 'n':
+			if (parse_u32(optarg, &v) < 0 || v > 64ul) {
+				fprintf(stderr, "echo-dsp-play: invalid periods '%s'\n", optarg);
+				return 2;
+			}
+			periods = (unsigned int)v;
+			break;
 		default:
 			fprintf(stderr, "usage: echo-dsp-play [-D pcm] [-r rate] [-p period] [-n periods]\n");
 			return 2;
 		}
 	}
-	if (period == 0 || period > MAX_PERIOD_FRAMES || periods < 2 || want_rate < 8000 || want_rate > 192000) {
+	if (period == 0 || period > MAX_PERIOD_FRAMES || periods < 2 || periods > 64 ||
+	    want_rate < 8000 || want_rate > 192000) {
 		fprintf(stderr, "echo-dsp-play: invalid format rate=%u period=%lu periods=%u\n",
 			want_rate, (unsigned long)period, periods);
 		return 2;
@@ -172,10 +205,12 @@ int main(int argc, char **argv)
 	const size_t period_bytes = (size_t)period * FRAME_BYTES;
 	int clean_eof = 0;
 	int had_audio = 0;
+	int rc = 0;
 	while (!g_stop) {
 		ssize_t n = read_full(STDIN_FILENO, (uint8_t *)g_buf, period_bytes);
 		if (n < 0) {
 			perror("echo-dsp-play: read");
+			rc = 1;
 			break;
 		}
 		if (n == 0) {
@@ -188,8 +223,10 @@ int main(int argc, char **argv)
 			break;
 		}
 		had_audio = 1;
-		if (write_frames(pcm, g_buf, frames) < 0)
+		if (write_frames(pcm, g_buf, frames) < 0) {
+			rc = 1;
 			break;
+		}
 		if ((size_t)n < period_bytes) {
 			clean_eof = 1;
 			break;
@@ -202,11 +239,13 @@ int main(int argc, char **argv)
 		memset(g_buf, 0, (size_t)flush_frames * FRAME_BYTES);
 		if (write_frames(pcm, g_buf, flush_frames) == 0)
 			snd_pcm_drain(pcm);
-		else
+		else {
+			rc = 1;
 			snd_pcm_drop(pcm);
+		}
 	} else {
 		snd_pcm_drop(pcm);
 	}
 	snd_pcm_close(pcm);
-	return 0;
+	return rc;
 }
