@@ -877,10 +877,104 @@ static void test_beam_agreement(void) {
     CHECK(fl_consensus(p, &beam) == 0.91 && beam == FL_BEAMS, "target and scan");
 }
 
+static void test_lk_beam_selector(void) {
+    CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "init cannoli for lk_sel");
+
+    c64 Z[FL_BEAMS][FL_BINS + 8];
+    memset(Z, 0, sizeof(Z));
+    double wake_raw[FL_HOP];
+
+    /* 1. Quiet uniform noise floor past full floor-ring wrap (200 > 150 hops): rho_sm stays near 0 */
+    for (int hop = 0; hop < 200; hop++) {
+        for (int b = 0; b < FL_BEAMS; b++) {
+            for (int f = g_fl.sb_f0; f < g_fl.sb_f1; f++)
+                Z[b][f] = c64_make(1e-4, 0.0);
+        }
+        fl_lk_select_wake_hop(&g_fl, Z, 0, false, false, wake_raw);
+    }
+    CHECK(g_fl.lk_sel.rho_sm < 0.05, "quiet rho_sm=%.3f (expected < 0.05)", g_fl.lk_sel.rho_sm);
+    CHECK(g_fl.lk_sel.ring_filled == FL_SEL_FLOOR_LEN, "ring_filled=%d", g_fl.lk_sel.ring_filled);
+
+    /* 2. Directional burst (+20 dB) on beam 3: selector switches to beam 3 and rises toward rho_sm=1 */
+    for (int hop = 0; hop < 15; hop++) {
+        for (int b = 0; b < FL_BEAMS; b++) {
+            double amp = (b == 3) ? 1e-3 : 1e-4;
+            for (int f = g_fl.sb_f0; f < g_fl.sb_f1; f++)
+                Z[b][f] = c64_make(amp, 0.0);
+        }
+        fl_lk_select_wake_hop(&g_fl, Z, 0, false, false, wake_raw);
+    }
+    CHECK(g_fl.lk_sel.cur_beam == 3, "cur_beam=%d (expected 3)", g_fl.lk_sel.cur_beam);
+    CHECK(g_fl.lk_sel.hold_hops == 15, "hold_hops=%d (expected 15)", g_fl.lk_sel.hold_hops);
+    CHECK(g_fl.lk_sel.rho_sm > 0.95, "active rho_sm=%.3f (expected > 0.95)", g_fl.lk_sel.rho_sm);
+
+    /* 2b. Mild (< 1.30x power = < 1.14x amplitude) fluctuation on beam 4 does not flap from beam 3 */
+    for (int hop = 0; hop < 5; hop++) {
+        for (int b = 0; b < FL_BEAMS; b++) {
+            double amp = (b == 4) ? 1.05e-3 : ((b == 3) ? 1e-3 : 1e-4);
+            for (int f = g_fl.sb_f0; f < g_fl.sb_f1; f++)
+                Z[b][f] = c64_make(amp, 0.0);
+        }
+        fl_lk_select_wake_hop(&g_fl, Z, 0, false, false, wake_raw);
+    }
+    CHECK(g_fl.lk_sel.cur_beam == 3, "flapped on mild fluctuation: cur_beam=%d",
+          g_fl.lk_sel.cur_beam);
+
+    /* 2c. Return to quiet after speech: rho_sm relaxes back to omni (< 0.05) */
+    for (int hop = 0; hop < 120; hop++) {
+        for (int b = 0; b < FL_BEAMS; b++) {
+            for (int f = g_fl.sb_f0; f < g_fl.sb_f1; f++)
+                Z[b][f] = c64_make(1e-4, 0.0);
+        }
+        fl_lk_select_wake_hop(&g_fl, Z, 0, false, false, wake_raw);
+    }
+    CHECK(g_fl.lk_sel.rho_sm < 0.05, "post-speech quiet rho_sm=%.3f (expected < 0.05)",
+          g_fl.lk_sel.rho_sm);
+
+    /* 3. Playback active (echo_res_on or ref_active) forces rho_sm=1 immediately */
+    fl_lk_sel_reset(&g_fl);
+    memset(Z, 0, sizeof(Z));
+    fl_lk_select_wake_hop(&g_fl, Z, 0, false, true, wake_raw);
+    CHECK(g_fl.lk_sel.rho_sm == 1.0, "ref_active rho_sm=%.3f (expected 1.0)", g_fl.lk_sel.rho_sm);
+
+    /* 4. Non-finite spectrum injected into ACTIVE winning beam 0 stays finite through wake_raw & HPF */
+    Z[0][g_fl.sb_f0] = c64_make(NAN, INFINITY);
+    fl_lk_select_wake_hop(&g_fl, Z, 0, true, true, wake_raw);
+    for (int n = 0; n < FL_HOP; n++)
+        CHECK(isfinite(wake_raw[n]), "non-finite wake_raw[%d]=%g", n, wake_raw[n]);
+    for (int b = 0; b < FL_BEAMS; b++) {
+        CHECK(isfinite(g_fl.lk_sel.p_fast[b]) && isfinite(g_fl.lk_sel.p_slow[b]) &&
+                  isfinite(g_fl.lk_sel.snr_sm[b]),
+              "non-finite lk_sel state on beam %d", b);
+    }
+    /* Follow-up clean impulse still produces non-zero finite wake_raw (HPF not poisoned) */
+    memset(Z, 0, sizeof(Z));
+    for (int f = g_fl.sb_f0; f < g_fl.sb_f1; f++)
+        Z[0][f] = c64_make(0.1, 0.0);
+    double energy = 0.0;
+    for (int hop = 0; hop < 4; hop++) {
+        fl_lk_select_wake_hop(&g_fl, Z, 0, true, true, wake_raw);
+        for (int n = 0; n < FL_HOP; n++) {
+            CHECK(isfinite(wake_raw[n]), "post-NaN wake_raw[%d] non-finite", n);
+            energy += wake_raw[n] * wake_raw[n];
+        }
+    }
+    CHECK(energy > 1e-8, "HPF stayed silent after NaN recovery (energy=%.3e)", energy);
+
+    /* 5. Reset clears OLA buffer and restores defaults */
+    fl_lk_sel_reset(&g_fl);
+    CHECK(g_fl.lk_sel.cur_beam == 0 && g_fl.lk_sel.hold_hops == 0 && g_fl.lk_sel.rho_sm == 0.0,
+          "fl_lk_sel_reset did not clear state");
+
+    printf("lk_sel beam selector invariants: OK\n");
+    echo_mic_fl_deinit();
+}
+
 int main(void) {
     printf("sizeof: FLEngine=%zu MWWModel=%zu\n", sizeof(FLEngine), sizeof(MWWModel));
     CHECK(sizeof(MWWModel) < 256u * 1024u, "MWWModel is %zu bytes (>= 256 KB)", sizeof(MWWModel));
     test_beam_agreement();
+    test_lk_beam_selector();
     test_dot4();
     test_counter_wrap();
     test_playback_and_focus_decay();

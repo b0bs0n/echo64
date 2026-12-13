@@ -907,6 +907,21 @@ typedef struct {
     LKState *lk_state;
     LKState *lk_ref_state;
     FLAGC lk_agc;
+#define FL_SEL_FLOOR_LEN 150 /* 1.5 s sliding minimum noise-floor window at 10 ms hops */
+    struct {
+        double p_fast[FL_BEAMS];
+        double p_slow[FL_BEAMS];
+        double floor_ring[FL_BEAMS][FL_SEL_FLOOR_LEN];
+        double snr_sm[FL_BEAMS];
+        double w_sm[FL_BEAMS];
+        real_t wake_ola[FL_WIN];
+        FLHPF2 hp_wake;
+        int ring_pos;
+        int ring_filled;
+        int cur_beam;
+        int hold_hops;
+        double rho_sm;
+    } lk_sel;
     float lk_pcm[LK_CHUNK];
     int lk_pcm_fill;
     float lk_ref_pcm[LK_CHUNK];
@@ -1259,13 +1274,161 @@ static void fl_update_tar_weights(FLEngine *e) {
 }
 
 static void fl_update_all_weights(FLEngine *e) {
-    if (!e->lk_model) {
-        for (int f = 0; f < FL_BINS; f++) {
-            fl_solve_beams_bin(e->R_cov[f], FL_BEAMS, e->D_scan[f], e->gamma_diff[f],
-                               e->diag_reg[f], e->max_norm2_scan[f], e->W_scan[f]);
-        }
+    for (int f = 0; f < FL_BINS; f++) {
+        fl_solve_beams_bin(e->R_cov[f], FL_BEAMS, e->D_scan[f], e->gamma_diff[f], e->diag_reg[f],
+                           e->max_norm2_scan[f], e->W_scan[f]);
     }
     fl_update_tar_weights(e);
+}
+
+static void fl_lk_sel_reset(FLEngine *e) {
+    memset(&e->lk_sel, 0, sizeof(e->lk_sel));
+    for (int b = 0; b < FL_BEAMS; b++) {
+        e->lk_sel.p_fast[b] = 1e-10;
+        e->lk_sel.p_slow[b] = 1e-10;
+        e->lk_sel.snr_sm[b] = 1.0;
+        e->lk_sel.w_sm[b] = (b == 0) ? 1.0 : 0.0;
+        for (int k = 0; k < FL_SEL_FLOOR_LEN; k++)
+            e->lk_sel.floor_ring[b][k] = 1e-10;
+    }
+    fl_hpf_init(&e->lk_sel.hp_wake, 115.0, 1);
+}
+
+/*
+ * STFT SNR beam selector for the single-Conformer wake stream.
+ * Ranks the 8 post-RES WPD MVDR scan beams by speech-band SNR over a 1.5 s sliding
+ * minimum floor, synthesizes only the winning beam's local 3-beam neighborhood
+ * (avoiding summing opposite beams around the circular array), and blends smoothly
+ * with the reference omni mic in quiet idle rooms while staying beamformed during playback.
+ */
+static void fl_lk_select_wake_hop(FLEngine *e, const c64 Z_scan[FL_BEAMS][FL_BINS + 8], int cur,
+                                  bool echo_res_on, bool ref_active, double wake_raw[FL_HOP]) {
+    const int f0 = e->sb_f0;
+    const int f1 = e->sb_f1;
+    const double inv_nb = (f1 > f0) ? (1.0 / (double)(f1 - f0)) : 1.0;
+    const int rlen = e->lk_sel.ring_filled < FL_SEL_FLOOR_LEN ? (e->lk_sel.ring_filled + 1)
+                                                              : FL_SEL_FLOOR_LEN;
+
+    for (int b = 0; b < FL_BEAMS; b++) {
+        double sum = 0.0;
+        for (int f = f0; f < f1; f++)
+            sum += (double)c64_abs2(Z_scan[b][f]);
+        double eb = (isfinite(sum) && sum >= 0.0) ? (sum * inv_nb) : 1e-12;
+        if (eb < 1e-12)
+            eb = 1e-12;
+        if (e->lk_sel.ring_filled == 0) {
+            e->lk_sel.p_fast[b] = eb;
+            e->lk_sel.p_slow[b] = eb;
+        } else {
+            double af = (eb > 1.2 * e->lk_sel.p_fast[b]) ? 0.30 : 0.90;
+            e->lk_sel.p_fast[b] = af * e->lk_sel.p_fast[b] + (1.0 - af) * eb;
+            double as = (eb > e->lk_sel.p_slow[b]) ? 0.992 : 0.95;
+            e->lk_sel.p_slow[b] = as * e->lk_sel.p_slow[b] + (1.0 - as) * eb;
+        }
+        e->lk_sel.floor_ring[b][e->lk_sel.ring_pos] = e->lk_sel.p_slow[b];
+
+        double mn = e->lk_sel.floor_ring[b][0];
+        for (int k = 1; k < rlen; k++) {
+            if (e->lk_sel.floor_ring[b][k] < mn)
+                mn = e->lk_sel.floor_ring[b][k];
+        }
+        if (mn < e->lk_sel.p_slow[b] * 0.01)
+            mn = e->lk_sel.p_slow[b] * 0.01;
+        if (mn < 1e-12)
+            mn = 1e-12;
+
+        double snr = e->lk_sel.p_fast[b] / (mn + 1e-12);
+        if (!isfinite(snr))
+            snr = 1.0;
+        e->lk_sel.snr_sm[b] = 0.65 * e->lk_sel.snr_sm[b] + 0.35 * snr;
+    }
+    e->lk_sel.ring_pos = (e->lk_sel.ring_pos + 1) % FL_SEL_FLOOR_LEN;
+    if (e->lk_sel.ring_filled < FL_SEL_FLOOR_LEN)
+        e->lk_sel.ring_filled++;
+
+    int best_b = 0;
+    double best_snr = e->lk_sel.snr_sm[0];
+    for (int b = 1; b < FL_BEAMS; b++) {
+        if (e->lk_sel.snr_sm[b] > best_snr) {
+            best_snr = e->lk_sel.snr_sm[b];
+            best_b = b;
+        }
+    }
+
+    if (best_snr > 1.8) {
+        if (best_b == e->lk_sel.cur_beam) {
+            e->lk_sel.hold_hops = 15;
+        } else if (e->lk_sel.hold_hops <= 1 ||
+                   best_snr > e->lk_sel.snr_sm[e->lk_sel.cur_beam] * 1.30) {
+            e->lk_sel.cur_beam = best_b;
+            e->lk_sel.hold_hops = 15;
+        } else {
+            e->lk_sel.hold_hops--;
+        }
+    } else if (e->lk_sel.hold_hops > 0) {
+        e->lk_sel.hold_hops--;
+    }
+
+    if (echo_res_on || ref_active) {
+        e->lk_sel.rho_sm = 1.0;
+    } else {
+        double target_rho = (e->lk_sel.hold_hops > 0) ? 1.0 : 0.0;
+        e->lk_sel.rho_sm = 0.70 * e->lk_sel.rho_sm + 0.30 * target_rho;
+        if (e->lk_sel.rho_sm < 1e-9)
+            e->lk_sel.rho_sm = 0.0;
+    }
+
+    const int b0 = e->lk_sel.cur_beam;
+    const int bm = (b0 + FL_BEAMS - 1) % FL_BEAMS;
+    const int bp = (b0 + 1) % FL_BEAMS;
+    for (int b = 0; b < FL_BEAMS; b++) {
+        double tw = (b == b0) ? 1.0 : 0.0;
+        double nw = 0.55 * e->lk_sel.w_sm[b] + 0.45 * tw;
+        e->lk_sel.w_sm[b] = (nw < 1e-9) ? 0.0 : nw;
+    }
+
+    const real_t wb_m = (real_t)e->lk_sel.w_sm[bm];
+    const real_t wb_0 = (real_t)e->lk_sel.w_sm[b0];
+    const real_t wb_p = (real_t)e->lk_sel.w_sm[bp];
+    const real_t wsum = wb_m + wb_0 + wb_p;
+    const real_t wm = (wsum > (real_t)1e-4) ? (wb_m / wsum) : (real_t)0.0;
+    const real_t w0 = (wsum > (real_t)1e-4) ? (wb_0 / wsum) : (real_t)1.0;
+    const real_t wp = (wsum > (real_t)1e-4) ? (wb_p / wsum) : (real_t)0.0;
+    const real_t rho_f = (real_t)e->lk_sel.rho_sm;
+    const real_t om_f = (real_t)1.0 - rho_f;
+    const int om_m = e->omni_ref_mic;
+
+    c64 S_wake[FL_BINS];
+    for (int f = 0; f < FL_BINS; f++) {
+        real_t sr = wm * Z_scan[bm][f].r + w0 * Z_scan[b0][f].r + wp * Z_scan[bp][f].r;
+        real_t si = wm * Z_scan[bm][f].i + w0 * Z_scan[b0][f].i + wp * Z_scan[bp][f].i;
+        if (om_f > (real_t)1e-4) {
+            c64 yo = e->Y_ring[cur][f][om_m];
+            sr = rho_f * sr + om_f * yo.r;
+            si = rho_f * si + om_f * yo.i;
+        }
+        if (!isfinite((double)sr) || !isfinite((double)si)) {
+            sr = (real_t)0.0;
+            si = (real_t)0.0;
+        }
+        S_wake[f].r = sr;
+        S_wake[f].i = si;
+    }
+
+    real_t td_wake[FL_FFT];
+    rfft_inverse(&e->fft1024, S_wake, td_wake);
+    for (int n = 0; n < FL_WIN; n++) {
+        real_t s = td_wake[n] * e->win_f[n];
+        e->lk_sel.wake_ola[n] += isfinite((double)s) ? s : (real_t)0.0;
+    }
+    for (int n = 0; n < FL_HOP; n++) {
+        double v = (double)e->lk_sel.wake_ola[n];
+        wake_raw[n] = isfinite(v) ? v : 0.0;
+    }
+    const int keep = FL_WIN - FL_HOP;
+    memmove(e->lk_sel.wake_ola, e->lk_sel.wake_ola + FL_HOP, (size_t)keep * sizeof(real_t));
+    memset(e->lk_sel.wake_ola + keep, 0, FL_HOP * sizeof(real_t));
+    fl_hpf_step(&e->lk_sel.hp_wake, wake_raw, wake_raw, FL_HOP);
 }
 
 static void fl_lk_reset_streams(FLEngine *e) {
@@ -1275,6 +1438,8 @@ static void fl_lk_reset_streams(FLEngine *e) {
         if (e->lk_ref_state)
             lk_state_reset_warm(e->lk_model, e->lk_ref_state);
     }
+    fl_lk_sel_reset(e);
+    fl_agc_init(&e->lk_agc, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
     e->lk_pcm_fill = 0;
     e->lk_ref_tail_hops = 0;
     e->lk_last_score = 0.0f;
@@ -1291,6 +1456,8 @@ static void fl_lk_free(FLEngine *e) {
     e->lk_state = NULL;
     free(e->lk_ref_state);
     e->lk_ref_state = NULL;
+    fl_lk_sel_reset(e);
+    fl_agc_init(&e->lk_agc, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
     e->lk_pcm_fill = 0;
     e->lk_ref_tail_hops = 0;
     e->lk_last_score = 0.0f;
@@ -1576,6 +1743,7 @@ int echo_mic_fl_init(uint32_t board_id) {
     fl_aec_init(&g_fl.aec);
     fl_agc_init(&g_fl.out_agc, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
     fl_agc_init(&g_fl.lk_agc, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
+    fl_lk_sel_reset(&g_fl);
     fl_ww_init(&g_fl.ww, FL_WW_BEAMS);
     fl_ww_init(&g_fl.ref_ww, 1);
 
@@ -2011,7 +2179,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             }
 
             bool do_cov = (e->bg_updates <= 30) || ((e->bg_updates & 1) == 0);
-            bool do_scan_res = ec_active && !e->lk_model;
+            bool do_scan_res = ec_active;
             if (do_cov || do_scan_res) {
                 double aw = (e->bg_updates <= 30) ? alpha : (alpha * alpha);
                 real_t r_aw = (real_t)aw;
@@ -2099,7 +2267,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     /* Keep the delayed noise estimates warm even when only clean PCM is requested. */
     bool use_lk = (e->lk_model && e->lk_model->valid && !e->model_err);
     bool run_wake = wake_en && !e->model_err && (use_lk || (e->model && e->model->valid));
-    int scan_count = (run_wake && !use_lk) ? FL_BEAMS : 0;
+    int scan_count = run_wake ? FL_BEAMS : 0;
     bool echo_res_on = (e->echo_updates > 5 && max_ec > 1e-8);
     double G_res_raw[FL_BINS];
 
@@ -2171,7 +2339,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     memset(e->out_ola + keep, 0, FL_HOP * sizeof(real_t));
     fl_hpf_step(&e->hp_out, target_raw, target_raw, FL_HOP);
 
-    /* 8. Wake detection (1-beam LiveKit Conformer or 9-beam microWakeWord) */
+    /* 8. Wake detection (1-Conformer SNR-selected LiveKit or 9-beam microWakeWord) */
     bool fired = false;
     *locked_beam_out = false;
     *trig_score_out = 0.0f;
@@ -2179,11 +2347,15 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
 
     if (use_lk) {
         if (run_wake) {
-            /* Dedicated detector AGC on target_raw so wake scaling is independent of ctrl->leveling. */
+            /* Synthesize the SNR-selected 3-beam wake stream independent of post-wake ASR lock. */
+            double wake_raw[FL_HOP];
+            fl_lk_select_wake_hop(e, Z_scan, cur, echo_res_on, e->ref_rms_ema > 0.0015, wake_raw);
+
+            /* Dedicated detector AGC on wake_raw so wake scaling is independent of ctrl->leveling. */
             bool idle_echo = (e->ref_rms_ema > 0.0015 && e->freeze_hops == 0 &&
                               !(e->wake_hold >= 0.25 && speech_active));
             float lk_hop[FL_HOP];
-            fl_agc_step(&e->lk_agc, target_raw, lk_hop, FL_HOP, 256.0, idle_echo ? 10.0 : 0.0,
+            fl_agc_step(&e->lk_agc, wake_raw, lk_hop, FL_HOP, 256.0, idle_echo ? 10.0 : 0.0,
                         idle_echo ? 63.1 : 0.0);
 
             /*
