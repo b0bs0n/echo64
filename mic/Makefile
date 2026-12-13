@@ -8,7 +8,8 @@ override BASE_CFLAGS := -std=c11 -Wall -Wextra -Werror
 
 FL_DEPS = echo_mic_flushlock.c echo_mic_flushlock.h \
           flushlock/common.h flushlock/fft.c \
-          flushlock/mww_frontend.c flushlock/mww_tflite.c
+          flushlock/mww_frontend.c flushlock/mww_tflite.c \
+          flushlock/lk_conformer.c
 
 # Golden/oracle test binaries live in build/ (gitignored).
 TB := build
@@ -61,10 +62,11 @@ test_echo_mic_dsp: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h $(FL_DEPS) 
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=3 \
 		test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
 
-test-unit: test_echo_mic_ring test_echo_mic_dsp $(TB)/test_w1_safety
+test-unit: test_echo_mic_ring test_echo_mic_dsp $(TB)/test_w1_safety $(TB)/test_lk_conformer
 	./test_echo_mic_ring
 	./test_echo_mic_dsp
 	./$(TB)/test_w1_safety
+	./$(TB)/test_lk_conformer
 
 test: all test-unit
 	python3 test_echo_mic_e2e.py
@@ -92,6 +94,10 @@ $(TB)/test_echo_mic_dsp_fast: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h 
 $(TB)/test_w1_safety: tests/test_w1_safety.c $(FL_DEPS) echo_mic_abi.h | $(TB)
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -fno-sanitize-recover=all -DMAX_MICS=3 \
 		tests/test_w1_safety.c -lm -lpthread -o $@
+
+$(TB)/test_lk_conformer: tests/test_lk_conformer.c flushlock/lk_conformer.c flushlock/fft.c flushlock/common.h | $(TB)
+	$(CC) $(BASE_CFLAGS) -Wno-unused-function $(CFLAGS) $(SAN) -fno-sanitize-recover=all \
+		tests/test_lk_conformer.c -lm -o $@
 
 $(TB)/test_mixer_plan: tests/test_mixer_plan.c echo_mic_hw.c echo_mic_hw.h echo_mic_abi.h $(MIXER_SHIM_DEPS) | $(TB)
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DECHO_MIC_USE_ALSA $(MIXER_SHIM_INC) tests/test_mixer_plan.c -lm -lpthread -o $@

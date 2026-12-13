@@ -45,9 +45,20 @@ void echo_mic_fl_deinit(void);
 void echo_mic_fl_reset_queues(void);
 
 /*
- * Hot-load a heap-allocated .tflite model buffer, taking ownership of owned_buf
+ * Hot-load a heap-allocated .tflite or .lkww model buffer, taking ownership of owned_buf
  * (freed immediately on parse error or automatically when replaced/unloaded/stopped).
+ *
+ * Callers with a separate control thread should call echo_mic_fl_prepare_model() off the
+ * audio thread and hand the prepared handle to echo_mic_fl_install_prepared() on the audio
+ * thread so heavy parsing and silence warmup never stall capture.
  */
+typedef struct echo_mic_fl_prepared echo_mic_fl_prepared_t;
+
+echo_mic_fl_prepared_t *echo_mic_fl_prepare_model(uint8_t *owned_buf, uint32_t len,
+                                                  uint32_t sliding_window);
+void echo_mic_fl_free_prepared(echo_mic_fl_prepared_t *prep);
+void echo_mic_fl_install_prepared(uint32_t model_gen, echo_mic_fl_prepared_t *prep);
+
 void echo_mic_fl_load_model(uint32_t model_gen, uint8_t *owned_buf, uint32_t len,
                             uint32_t sliding_window);
 void echo_mic_fl_unload_model(void);

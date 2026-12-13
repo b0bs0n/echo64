@@ -136,11 +136,10 @@ typedef struct {
 	int      clean_scrub_req;    /* consumed by Thread 2 */
 	uint32_t xruns;              /* written by Thread 0 */
 
-	/* Owned heap-buffer model handoff (Thread 1 -> Thread 2 -> FlushLock), under model_mu. */
+	/* Pre-parsed model handoff (Thread 1 -> Thread 2 -> FlushLock), under model_mu. */
 	pthread_mutex_t model_mu;
-	uint8_t *pending_model_buf;  /* NULL with pending_model_dirty = unload */
-	uint32_t pending_model_len;
-	uint32_t pending_model_sw;
+	echo_mic_fl_prepared_t *pending_model_prep;
+	int      pending_model_unload;
 	int      pending_model_dirty;
 	uint32_t active_model_gen;
 	uint32_t next_model_gen;
@@ -234,16 +233,20 @@ static void store_threshold(daemon_t *d, float th)
 	__atomic_store_n(&d->wake_threshold_bits, bits, __ATOMIC_RELEASE);
 }
 
-/* Hand a model buffer (NULL = unload) to Thread 2; returns the new active generation. */
+/* Prepare a model off the audio thread (buf == NULL -> unload) and hand to Thread 2. */
 static uint32_t queue_model(daemon_t *d, uint8_t *buf, uint32_t len, uint32_t sliding_window)
 {
+	echo_mic_fl_prepared_t *prep = NULL;
+	int is_unload = (buf == NULL);
+	if (!is_unload)
+		prep = echo_mic_fl_prepare_model(buf, len, sliding_window);
+
 	pthread_mutex_lock(&d->model_mu);
-	free(d->pending_model_buf);
-	d->pending_model_buf   = buf;
-	d->pending_model_len   = len;
-	d->pending_model_sw    = sliding_window;
-	d->pending_model_dirty = 1;
-	d->active_model_gen    = buf ? ++d->next_model_gen : 0u;
+	echo_mic_fl_free_prepared(d->pending_model_prep);
+	d->pending_model_prep   = prep;
+	d->pending_model_unload = is_unload;
+	d->pending_model_dirty  = 1;
+	d->active_model_gen     = is_unload ? 0u : ++d->next_model_gen;
 	uint32_t gen = d->active_model_gen;
 	pthread_mutex_unlock(&d->model_mu);
 	return gen;
@@ -432,27 +435,25 @@ static void *proc_thread_main(void *arg)
 		/* High-stopband 240/120-tap direct-form Kaiser decimation (96/48 kHz -> 16 kHz). */
 		echo_mic_decim_process(&d->decim, raw_5ch, rsh.frames, mics_320, ref_320);
 
-		/* Apply any pending wake model hot-swap or unload (takes heap buffer ownership). */
-		uint8_t *new_mbuf = NULL;
-		uint32_t new_mlen = 0, new_msw = 0;
-		int model_dirty = 0;
+		/* Apply any pre-parsed wake model hot-swap or unload (constant-time pointer swap). */
+		echo_mic_fl_prepared_t *new_prep = NULL;
+		int model_dirty = 0, model_unload = 0;
 		pthread_mutex_lock(&d->model_mu);
 		uint32_t mgen = d->active_model_gen;
 		if (d->pending_model_dirty) {
-			model_dirty = 1;
-			new_mbuf = d->pending_model_buf;
-			new_mlen = d->pending_model_len;
-			new_msw  = d->pending_model_sw;
-			d->pending_model_buf = NULL;
-			d->pending_model_len = 0;
-			d->pending_model_dirty = 0;
+			model_dirty  = 1;
+			model_unload = d->pending_model_unload;
+			new_prep     = d->pending_model_prep;
+			d->pending_model_prep   = NULL;
+			d->pending_model_unload = 0;
+			d->pending_model_dirty  = 0;
 		}
 		pthread_mutex_unlock(&d->model_mu);
 		if (model_dirty) {
-			if (new_mbuf)
-				echo_mic_fl_load_model(mgen, new_mbuf, new_mlen, new_msw);
-			else
+			if (model_unload)
 				echo_mic_fl_unload_model();
+			else
+				echo_mic_fl_install_prepared(mgen, new_prep);
 		}
 
 		uint32_t th_bits = __atomic_load_n(&d->wake_threshold_bits, __ATOMIC_RELAXED);
@@ -821,6 +822,11 @@ static int client_on_readable(daemon_t *d, client_t *c)
 		c->rx_hdr_got = 0;
 		c->rx_body_got = 0;
 		c->rx_body_need = 0;
+		if (c->rx_body_cap > 65536u) {
+			free(c->rx_body);
+			c->rx_body = NULL;
+			c->rx_body_cap = 0;
+		}
 		if (rc < 0)
 			return -1;
 		if (client_flush_tx(c) < 0)
@@ -1237,7 +1243,11 @@ int main(int argc, char **argv)
 	/* musl's default pthread stack (128 KiB) is too small for FlushLock DSP frames under GCC -O3. */
 	pthread_attr_t th_attr;
 	pthread_attr_init(&th_attr);
-	pthread_attr_setstacksize(&th_attr, 1024u * 1024u);
+	if (pthread_attr_setstacksize(&th_attr, 1024u * 1024u) != 0) {
+		fprintf(stderr, "echo-micd: pthread_attr_setstacksize failed\n");
+		pthread_attr_destroy(&th_attr);
+		return 1;
+	}
 
 	pthread_t th_cap, th_proc;
 	int rc_proc = pthread_create(&th_proc, &th_attr, proc_thread_main, d);
@@ -1269,7 +1279,7 @@ int main(int argc, char **argv)
 	}
 
 	echo_mic_fl_deinit();
-	free(d->pending_model_buf);
+	echo_mic_fl_free_prepared(d->pending_model_prep);
 	echo_mic_ring_writer_close(&d->raw_ring);
 	echo_mic_ring_writer_close(&d->clean_ring);
 	echo_mic_hw_close(d->hw);
