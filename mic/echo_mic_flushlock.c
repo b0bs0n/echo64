@@ -2244,7 +2244,28 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
 
                 float score = lk_conformer_step(e->lk_model, e->lk_state, e->lk_pcm);
                 bool veto = sample_cursor - e->last_ref_wake_sample <= (int64_t)(0.65 * FL_SR);
-                e->lk_last_score = veto ? 0.0f : score;
+
+                /*
+                 * In companion mode, echod re-checks ev.Score >= wake_th (e.g. 0.90) on Fired
+                 * events and ducks volume on live scores >= 0.50 (NearMiss). Map firing scores
+                 * [eff_th, 1.0] -> [wake_th, 1.0] and keep sub-threshold live scores strictly
+                 * below 0.50 so music never trips false near-miss ducking.
+                 */
+                float pub_score = score;
+                if (e->lk_companion_mode && wake_th >= 0.05 && wake_th <= 1.0) {
+                    if ((double)score >= eff_th) {
+                        double t = ((double)score - eff_th) / fmax(1.0 - eff_th, 1e-6);
+                        pub_score = (float)clamp_d(wake_th + t * (1.0 - wake_th), wake_th, 1.0);
+                    } else {
+                        double cap = fmin(wake_th - 0.01, 0.49);
+                        if (cap < 0.0)
+                            cap = 0.0;
+                        pub_score =
+                            (float)clamp_d((double)score * (0.45 / fmax(eff_th, 1e-6)), 0.0, cap);
+                    }
+                }
+
+                e->lk_last_score = veto ? 0.0f : pub_score;
                 if ((double)score < 0.5 * eff_th)
                     e->lk_rearmed = true;
 
@@ -2254,7 +2275,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                     e->lk_rearmed = false;
                     e->last_trig_sample = sample_cursor;
                     *locked_beam_out = (e->wake_hold >= 0.35);
-                    *trig_score_out = score;
+                    *trig_score_out = pub_score;
 
                     double conf = 0.0;
                     double az = fl_whitened_capon_doa(e, true, -1, 18, &conf);
