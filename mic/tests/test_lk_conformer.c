@@ -3,7 +3,7 @@
  * test_lk_conformer.c — Unit, fuzz, NaN-hardening, and WAV evaluator tests for lk_conformer.c.
  *
  * Usage:
- *   ./test_lk_conformer                         (built-in safety, parser, NaN & FP16/FP32 tests)
+ *   ./test_lk_conformer                         (built-in safety, parser, FP32/FP16/INT8 tests)
  *   ./test_lk_conformer <model.lkww> <in.wav>   (prints per-80ms-chunk scores + timing)
  */
 #define _POSIX_C_SOURCE 200809L
@@ -48,77 +48,84 @@ static uint16_t f32_to_f16_simple(float v) {
     return (uint16_t)(sign | ((uint32_t)exp << 10) | mant);
 }
 
-/* Build a complete, valid synthetic .lkww binary (FP16 or FP32) for full-path parser & math tests. */
-static uint8_t *make_synth_lkww(bool fp16, size_t *out_len, size_t *out_mat_off) {
-    const size_t elem_sz = fp16 ? 2u : 4u;
+/* Build a complete, valid synthetic .lkww binary (FP32, FP16, or INT8) for full-path tests. */
+static uint8_t *make_synth_lkww(LKDtype dt, size_t *out_len, size_t *out_mat_off,
+                                size_t *out_scale_off) {
+    const size_t elem_sz = (dt == LK_DTYPE_INT8) ? 1u : ((dt == LK_DTYPE_FP16) ? 2u : 4u);
     const size_t n_fb = (size_t)LK_N_MELS * LK_N_BINS;
     const size_t mat_counts =
-        /* subsampling */
         (size_t)LK_SUB_C * 9u + (size_t)LK_SUB_C * 9u + (size_t)LK_SUB_C * LK_SUB_C +
         (size_t)LK_SUB_C * 9u + (size_t)LK_SUB_C * LK_SUB_C +
         (size_t)LK_D_MODEL * LK_SUB_C * LK_SUB_F3 +
-        /* 4 conformer blocks */
         (size_t)LK_N_LAYERS *
             ((size_t)LK_FF_DIM * LK_D_MODEL * 4u + (size_t)3u * LK_D_MODEL * LK_D_MODEL +
              (size_t)LK_D_MODEL * LK_D_MODEL * 2u + (size_t)2u * LK_D_MODEL * LK_D_MODEL) +
-        /* enc_out */
         (size_t)LK_ENC_DIM * LK_D_MODEL +
-        /* head convs */
         (size_t)LK_HEAD_DIM * 3u * LK_ENC_DIM + (size_t)2u * LK_HEAD_DIM * 3u * LK_HEAD_DIM +
-        /* head attn */
         (size_t)3u * LK_HEAD_DIM * LK_HEAD_DIM + (size_t)LK_HEAD_DIM * LK_HEAD_DIM;
+
+    const size_t mat_rows =
+        (size_t)LK_SUB_C * 5u + (size_t)LK_D_MODEL +
+        (size_t)LK_N_LAYERS *
+            ((size_t)LK_FF_DIM * 2u + (size_t)LK_D_MODEL * 2u + (size_t)3u * LK_D_MODEL +
+             (size_t)LK_D_MODEL + (size_t)2u * LK_D_MODEL + (size_t)LK_D_MODEL) +
+        (size_t)LK_ENC_DIM + (size_t)LK_HEAD_CONVS * LK_HEAD_DIM +
+        (size_t)3u * LK_HEAD_DIM + (size_t)LK_HEAD_DIM;
 
     const size_t f32_counts =
         n_fb +
-        /* sub biases + lin_b */
         (size_t)LK_SUB_C * 5u + LK_D_MODEL +
-        /* 4 conformer blocks f32 params */
         (size_t)LK_N_LAYERS *
-            ((size_t)LK_D_MODEL * 10u + /* 5x LN w+b */
-             (size_t)LK_FF_DIM * 2u + (size_t)LK_D_MODEL * 2u + /* ff1/2 b1,b2 */
-             (size_t)3u * LK_D_MODEL + LK_D_MODEL + /* qkv_b, o_b */
-             (size_t)2u * LK_D_MODEL + (size_t)LK_D_MODEL * LK_CONV_K + LK_D_MODEL +
-             (size_t)LK_D_MODEL * 2u + LK_D_MODEL) + /* pw1_b, dw_w/b, conv_norm, pw2_b */
-        /* enc_out_b + norm w/b */
+            ((size_t)LK_D_MODEL * 10u + (size_t)LK_FF_DIM * 2u + (size_t)LK_D_MODEL * 2u +
+             (size_t)3u * LK_D_MODEL + LK_D_MODEL + (size_t)2u * LK_D_MODEL +
+             (size_t)LK_D_MODEL * LK_CONV_K + LK_D_MODEL + (size_t)LK_D_MODEL * 2u + LK_D_MODEL) +
         (size_t)LK_ENC_DIM * 3u +
-        /* head conv biases + LNs */
         (size_t)LK_HEAD_CONVS * (LK_HEAD_DIM + (size_t)2u * LK_N_CTX * LK_HEAD_DIM) +
-        /* head attn biases + norm + out */
         (size_t)3u * LK_HEAD_DIM + LK_HEAD_DIM + (size_t)2u * LK_HEAD_DIM + LK_HEAD_DIM + 1u;
 
-    const size_t payload_bytes = mat_counts * elem_sz + f32_counts * 4u;
+    const size_t scale_bytes = (dt == LK_DTYPE_INT8) ? (mat_rows * 4u) : 0u;
+    const size_t payload_bytes = mat_counts * elem_sz + scale_bytes + f32_counts * 4u;
     const size_t total = LKWW_HDR_BYTES + payload_bytes;
     uint8_t *buf = (uint8_t *)calloc(1, total);
     if (!buf)
         return NULL;
 
     uint8_t *p = buf + LKWW_HDR_BYTES;
-    /* Populate non-negative mel filterbank */
     for (int mb = 0; mb < LK_N_MELS; mb++) {
         int bin = 4 + mb * 5;
         if (bin < LK_N_BINS)
             wr_f32(p + ((size_t)mb * LK_N_BINS + (size_t)bin) * 4u, 0.25f);
     }
+    size_t mat0_off = LKWW_HDR_BYTES + n_fb * 4u;
     if (out_mat_off)
-        *out_mat_off = LKWW_HDR_BYTES + n_fb * 4u;
+        *out_mat_off = mat0_off;
 
-    /* Set a small deterministic non-zero pattern across matrices (safe in FP16) */
-    uint8_t *cur = p + n_fb * 4u;
-    if (fp16) {
-        uint16_t val = f32_to_f16_simple(0.015625f); /* exact power of two in FP16 & FP32 */
+    uint8_t *cur = buf + mat0_off;
+    if (dt == LK_DTYPE_INT8) {
+        for (size_t i = 0; i < 64u * 9u; i++)
+            ((int8_t *)cur)[i] = 100;
+        size_t sc_off = mat0_off + 64u * 9u;
+        if (out_scale_off)
+            *out_scale_off = sc_off;
+        for (size_t r = 0; r < 64u; r++)
+            wr_f32(buf + sc_off + r * 4u, 0.015625f / 100.0f);
+    } else if (dt == LK_DTYPE_FP16) {
+        uint16_t val = f32_to_f16_simple(0.015625f);
         for (size_t i = 0; i < 64u * 9u; i++)
             wr_u16(cur + i * 2u, val);
     } else {
         for (size_t i = 0; i < 64u * 9u; i++)
             wr_f32(cur + i * 4u, 0.015625f);
     }
-    /* Set head_out_b (very last float) to 0.25 so sigmoid(0.25) != 0.5 */
+    /* Set head_out_b (very last float) to 0.25 */
     wr_f32(buf + total - 4u, 0.25f);
 
     uint64_t digest = lk_fnv1a_64(buf + LKWW_HDR_BYTES, payload_bytes);
+    uint32_t flags = (dt == LK_DTYPE_INT8) ? LKWW_FLAG_INT8
+                                           : ((dt == LK_DTYPE_FP16) ? LKWW_FLAG_FP16 : 0u);
     wr_u32(buf + 0, LKWW_MAGIC);
     wr_u32(buf + 4, LKWW_VERSION);
-    wr_u32(buf + 8, fp16 ? LKWW_FLAG_FP16 : 0u);
+    wr_u32(buf + 8, flags);
     wr_u32(buf + 12, (uint32_t)payload_bytes);
     wr_u64(buf + 16, digest);
     static const uint16_t dims[16] = {
@@ -165,6 +172,199 @@ static uint8_t *read_all(const char *path, size_t *out_len) {
     return buf;
 }
 
+static float next_rng_f(uint32_t *state) {
+    *state = (*state) * 1664525u + 1013904223u;
+    return ((float)(int32_t)(*state >> 8) * (1.0f / 8388608.0f)) - 1.0f;
+}
+
+/* Kernel-level INT8 SDOT vs FP32 reference across aligned and leftover tail sizes + NaN check. */
+static int test_int8_kernels(void) {
+    static const int cases[][3] = {
+        {5, 19, 5},    /* hits m%4, m%2, k%16, t%4 tails */
+        {13, 33, 7},   /* odd K > 32, odd M, T */
+        {128, 288, 16} /* exact head.conv.0 shape */
+    };
+    uint32_t rng = 0xC0FFEE11u;
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        int M = cases[ci][0], K = cases[ci][1], T = cases[ci][2];
+        float *wf = (float *)malloc((size_t)M * (size_t)K * sizeof(float));
+        int8_t *w8 = (int8_t *)malloc((size_t)M * (size_t)K);
+        float *ws = (float *)malloc((size_t)M * sizeof(float));
+        float *b = (float *)malloc((size_t)M * sizeof(float));
+        float *X = (float *)malloc((size_t)T * (size_t)K * sizeof(float));
+        float *Y32 = (float *)malloc((size_t)T * (size_t)M * sizeof(float));
+        float *Y8 = (float *)malloc((size_t)T * (size_t)M * sizeof(float));
+        float *Yv8 = (float *)malloc((size_t)M * sizeof(float));
+        if (!wf || !w8 || !ws || !b || !X || !Y32 || !Y8 || !Yv8)
+            return 1;
+
+        for (int m = 0; m < M; m++) {
+            b[m] = 0.2f * next_rng_f(&rng);
+            float amax = 0.0f;
+            for (int k = 0; k < K; k++) {
+                float v = 0.5f * next_rng_f(&rng);
+                wf[(size_t)m * (size_t)K + (size_t)k] = v;
+                if (fabsf(v) > amax)
+                    amax = fabsf(v);
+            }
+            ws[m] = amax / 127.0f;
+            float inv = 127.0f / amax;
+            for (int k = 0; k < K; k++) {
+                long q = lrintf(wf[(size_t)m * (size_t)K + (size_t)k] * inv);
+                if (q < -127)
+                    q = -127;
+                else if (q > 127)
+                    q = 127;
+                w8[(size_t)m * (size_t)K + (size_t)k] = (int8_t)q;
+            }
+        }
+        for (int i = 0; i < T * K; i++)
+            X[i] = 0.5f * next_rng_f(&rng);
+
+        LKMat m32 = {wf, NULL};
+        LKMat m8 = {w8, ws};
+        lk_linear_mat(X, T, K, m32, b, M, K, LK_DTYPE_FP32, Y32, M);
+        lk_linear_mat(X, T, K, m8, b, M, K, LK_DTYPE_INT8, Y8, M);
+
+        float max_err = 0.0f;
+        for (int i = 0; i < T * M; i++) {
+            float e = fabsf(Y32[i] - Y8[i]);
+            if (e > max_err)
+                max_err = e;
+        }
+        /* Compare single-vector lk_linear_vec vs row 0 of lk_linear_mat (must be bit-exact) */
+        lk_linear_vec(X, m8, b, M, K, LK_DTYPE_INT8, Yv8);
+        float vec_diff = 0.0f;
+        for (int m = 0; m < M; m++) {
+            float d = fabsf(Yv8[m] - Y8[m]);
+            if (d > vec_diff)
+                vec_diff = d;
+        }
+
+        /* NaN propagation check */
+        X[0] = NAN;
+        lk_linear_vec(X, m8, b, M, K, LK_DTYPE_INT8, Yv8);
+        bool nan_ok = isnan(Yv8[0]);
+
+        free(wf);
+        free(w8);
+        free(ws);
+        free(b);
+        free(X);
+        free(Y32);
+        free(Y8);
+        free(Yv8);
+        if (!(max_err < 0.08f) || !(vec_diff <= 1e-6f) || !nan_ok)
+            return 2;
+    }
+    return 0;
+}
+
+/* Fill every tensor of a synthetic .lkww with deterministic non-zero values and verify the
+ * incremental head.conv.0 cache is bit-exact against forced full recomputation. */
+static int test_head_conv0_cache(LKDtype dt) {
+    size_t len = 0;
+    uint8_t *buf = make_synth_lkww(dt, &len, NULL, NULL);
+    if (!buf)
+        return 1;
+    /* Populate the entire payload with small deterministic values matching the exact dtype layout */
+    LKModel *m = (LKModel *)calloc(1, sizeof(LKModel));
+    if (!m || lk_model_load_owned_buffer(m, buf, len) != 0) {
+        free(m);
+        return 2;
+    }
+    /* Mutate owned_buf directly via const-cast of non-fb weights inside the loaded model,
+     * keeping all values finite and small, then verify cached vs uncached head_conv0 parity. */
+    uint32_t rng = 0x51A7E221u;
+    size_t n_head0 = (size_t)LK_HEAD_DIM * 3u * LK_ENC_DIM;
+    if (dt == LK_DTYPE_INT8) {
+        int8_t *w8 = (int8_t *)(uintptr_t)m->head_conv_w[0].data;
+        float *ws = (float *)(uintptr_t)m->head_conv_w[0].scales;
+        for (size_t i = 0; i < n_head0; i++)
+            w8[i] = (int8_t)(((int)(rng = rng * 1664525u + 1013904223u, (rng >> 24) & 0x7Fu)) - 64);
+        for (int r = 0; r < LK_HEAD_DIM; r++)
+            ws[r] = 0.0005f;
+    } else if (dt == LK_DTYPE_FP16) {
+        uint16_t *w16 = (uint16_t *)(uintptr_t)m->head_conv_w[0].data;
+        for (size_t i = 0; i < n_head0; i++)
+            w16[i] = f32_to_f16_simple(0.02f * next_rng_f(&rng));
+    } else {
+        float *wf = (float *)(uintptr_t)m->head_conv_w[0].data;
+        for (size_t i = 0; i < n_head0; i++)
+            wf[i] = 0.02f * next_rng_f(&rng);
+    }
+    float *hb0 = (float *)(uintptr_t)m->head_conv_b[0];
+    float *hw_out = (float *)(uintptr_t)m->head_out_w;
+    float *enc_b = (float *)(uintptr_t)m->enc_out_b;
+    float *nw = (float *)(uintptr_t)m->norm_w;
+    float *ln0w = (float *)(uintptr_t)m->head_ln_w[0];
+    float *anormw = (float *)(uintptr_t)m->head_attn_norm_w;
+    for (int i = 0; i < LK_HEAD_DIM; i++) {
+        hb0[i] = 0.05f * next_rng_f(&rng);
+        hw_out[i] = 0.1f * next_rng_f(&rng);
+        anormw[i] = 1.0f;
+    }
+    for (int i = 0; i < LK_ENC_DIM; i++) {
+        enc_b[i] = 0.1f * next_rng_f(&rng);
+        nw[i] = 1.0f;
+    }
+    for (int i = 0; i < LK_N_CTX * LK_HEAD_DIM; i++)
+        ln0w[i] = 1.0f;
+
+    /* Recompute warm_state with populated weights */
+    LKState *wst = (LKState *)calloc(1, sizeof(LKState));
+    float zeros[LK_CHUNK];
+    memset(zeros, 0, sizeof(zeros));
+    for (int s = 0; s < LK_WARMUP_STEPS; s++)
+        (void)lk_conformer_step_raw(m, wst, zeros);
+    memcpy(&m->warm_state, &wst->core, sizeof(m->warm_state));
+    free(wst);
+
+    LKState *s_cached = (LKState *)calloc(1, sizeof(LKState));
+    LKState *s_full = (LKState *)calloc(1, sizeof(LKState));
+    if (!s_cached || !s_full) {
+        free(s_cached);
+        free(s_full);
+        lk_model_free(m);
+        free(m);
+        return 3;
+    }
+    lk_state_reset_warm(m, s_cached);
+    lk_state_reset_warm(m, s_full);
+
+    int rc = 0;
+    float chunk[LK_CHUNK];
+    for (int step = 0; step < 20; step++) {
+        for (int i = 0; i < LK_CHUNK; i++)
+            chunk[i] = 0.25f * sinf(0.05f * (float)(step * LK_CHUNK + i)) +
+                       0.1f * next_rng_f(&rng);
+        /* Inject non-finite audio on step 12 to exercise recovery parity */
+        if (step == 12)
+            chunk[7] = NAN;
+        s_full->core.head_conv0_valid = false;
+        float sc_c = lk_conformer_step(m, s_cached, chunk);
+        float sc_f = lk_conformer_step(m, s_full, chunk);
+        if (!isfinite(sc_c) || fabsf(sc_c - sc_f) > 1e-6f) {
+            rc = 4;
+            break;
+        }
+        for (int t = 0; t < LK_N_CTX && rc == 0; t++) {
+            for (int c = 0; c < LK_HEAD_DIM; c++) {
+                if (fabsf(s_cached->core.head_conv0[t][c] - s_full->core.head_conv0[t][c]) > 1e-6f) {
+                    rc = 5;
+                    break;
+                }
+            }
+        }
+    }
+
+    free(s_cached);
+    free(s_full);
+    lk_model_free(m);
+    free(m);
+    return rc;
+}
+
 static int run_unit_and_fuzz(void) {
     LKModel *m = (LKModel *)calloc(1, sizeof(LKModel));
     LKState *st = (LKState *)calloc(1, sizeof(LKState));
@@ -198,31 +398,38 @@ static int run_unit_and_fuzz(void) {
             goto fail;
     }
 
-    /* 2. Synthetic valid FP16 & FP32 models: load, stream, compare, and test NaN PCM recovery */
-    size_t len16 = 0, len32 = 0, mat_off16 = 0;
-    uint8_t *b16 = make_synth_lkww(true, &len16, &mat_off16);
-    uint8_t *b32 = make_synth_lkww(false, &len32, NULL);
-    if (!b16 || !b32) {
+    /* 2. Synthetic valid FP16, FP32 & INT8 models */
+    size_t len16 = 0, len32 = 0, len8 = 0, mat_off16 = 0, sc_off8 = 0;
+    uint8_t *b16 = make_synth_lkww(LK_DTYPE_FP16, &len16, &mat_off16, NULL);
+    uint8_t *b32 = make_synth_lkww(LK_DTYPE_FP32, &len32, NULL, NULL);
+    uint8_t *b8 = make_synth_lkww(LK_DTYPE_INT8, &len8, NULL, &sc_off8);
+    if (!b16 || !b32 || !b8) {
         free(b16);
         free(b32);
+        free(b8);
         goto fail;
     }
 
-    if (lk_model_load_owned_buffer(m, b16, len16) != 0) {
-        free(b32);
-        goto fail;
-    }
-    lk_state_reset_warm(m, st);
     float sig[LK_CHUNK];
     for (int i = 0; i < LK_CHUNK; i++)
         sig[i] = 0.1f * sinf(2.0f * (float)M_PI * 440.0f * (float)i / 16000.0f);
-    float sc16 = lk_conformer_step(m, st, sig);
+
+    if (lk_model_load_owned_buffer(m, b16, len16) != 0) {
+        free(b32);
+        free(b8);
+        goto fail;
+    }
+    lk_state_reset_warm(m, st);
+    float sc16 = 0.0f;
+    for (int step = 0; step < 4; step++)
+        sc16 = lk_conformer_step(m, st, sig);
     if (!(sc16 > 0.0f && sc16 < 1.0f && isfinite(sc16))) {
         free(b32);
+        free(b8);
         goto fail;
     }
 
-    /* Feed NaN/Inf PCM and confirm state stays finite & healthy afterwards */
+    /* Verify NaN/Inf PCM sanitization & recovery */
     float bad[LK_CHUNK];
     for (int i = 0; i < LK_CHUNK; i++)
         bad[i] = (i & 1) ? (0.0f / 0.0f) : (1.0f / 0.0f);
@@ -230,41 +437,78 @@ static int run_unit_and_fuzz(void) {
     float sc_after = lk_conformer_step(m, st, sig);
     if (!isfinite(sc_bad) || !isfinite(sc_after) || !lk_core_state_finite(&st->core)) {
         free(b32);
+        free(b8);
         goto fail;
     }
     lk_model_free(m);
 
-    if (lk_model_load_owned_buffer(m, b32, len32) != 0)
+    if (lk_model_load_owned_buffer(m, b32, len32) != 0) {
+        free(b8);
+        goto fail;
+    }
+    lk_state_reset_warm(m, st);
+    float sc32 = 0.0f;
+    for (int step = 0; step < 4; step++)
+        sc32 = lk_conformer_step(m, st, sig);
+    if (!(fabsf(sc16 - sc32) < 1e-4f)) {
+        free(b8);
+        goto fail;
+    }
+    lk_model_free(m);
+
+    if (lk_model_load_owned_buffer(m, b8, len8) != 0)
         goto fail;
     lk_state_reset_warm(m, st);
-    float sc32 = lk_conformer_step(m, st, sig);
-    if (!(fabsf(sc16 - sc32) < 1e-4f))
+    float sc8 = 0.0f;
+    for (int step = 0; step < 4; step++)
+        sc8 = lk_conformer_step(m, st, sig);
+    if (!(fabsf(sc8 - sc32) < 1e-3f))
         goto fail;
     lk_model_free(m);
 
-    /* 3. Valid checksum with injected FP16 NaN weight must be rejected */
-    uint8_t *nan_w = make_synth_lkww(true, &len16, &mat_off16);
-    wr_u16(nan_w + mat_off16, 0x7E00u); /* FP16 qNaN */
+    /* 3. Valid checksum with mutually exclusive FP16|INT8 flags must be rejected */
+    uint8_t *bad_fl = make_synth_lkww(LK_DTYPE_FP16, &len16, NULL, NULL);
+    wr_u32(bad_fl + 8, LKWW_FLAG_FP16 | LKWW_FLAG_INT8);
+    if (lk_model_load_owned_buffer(m, bad_fl, len16) == 0)
+        goto fail;
+
+    /* 4. Valid checksum with injected FP16 NaN weight must be rejected */
+    uint8_t *nan_w = make_synth_lkww(LK_DTYPE_FP16, &len16, &mat_off16, NULL);
+    wr_u16(nan_w + mat_off16, 0x7E00u);
     wr_u64(nan_w + 16, lk_fnv1a_64(nan_w + LKWW_HDR_BYTES, len16 - LKWW_HDR_BYTES));
     if (lk_model_load_owned_buffer(m, nan_w, len16) == 0)
         goto fail;
 
-    /* 4. Valid checksum with negative fb entry must be rejected */
-    uint8_t *neg_fb = make_synth_lkww(true, &len16, NULL);
+    /* 5. Valid checksum with negative INT8 scale must be rejected */
+    uint8_t *neg_sc = make_synth_lkww(LK_DTYPE_INT8, &len8, NULL, &sc_off8);
+    wr_f32(neg_sc + sc_off8, -0.01f);
+    wr_u64(neg_sc + 16, lk_fnv1a_64(neg_sc + LKWW_HDR_BYTES, len8 - LKWW_HDR_BYTES));
+    if (lk_model_load_owned_buffer(m, neg_sc, len8) == 0)
+        goto fail;
+
+    /* 6. Valid checksum with negative fb entry must be rejected */
+    uint8_t *neg_fb = make_synth_lkww(LK_DTYPE_FP16, &len16, NULL, NULL);
     wr_f32(neg_fb + LKWW_HDR_BYTES, -0.1f);
     wr_u64(neg_fb + 16, lk_fnv1a_64(neg_fb + LKWW_HDR_BYTES, len16 - LKWW_HDR_BYTES));
     if (lk_model_load_owned_buffer(m, neg_fb, len16) == 0)
         goto fail;
 
-    /* 5. Unloaded step returns 0 cleanly */
+    /* 7. Unloaded step returns 0 cleanly */
     memset(m, 0, sizeof(*m));
     lk_state_reset_warm(m, st);
     if (lk_conformer_step(m, st, sig) != 0.0f)
         goto fail;
 
+    /* 8. Kernel-level INT8 SDOT vs FP32 & bit-exact head.conv.0 cache tests */
+    if (test_int8_kernels() != 0)
+        goto fail;
+    if (test_head_conv0_cache(LK_DTYPE_FP32) != 0 || test_head_conv0_cache(LK_DTYPE_FP16) != 0 ||
+        test_head_conv0_cache(LK_DTYPE_INT8) != 0)
+        goto fail;
+
     free(st);
     free(m);
-    printf("PASS test_lk_conformer (safety + synth fp16/fp32 + NaN rejection/recovery)\n");
+    printf("PASS test_lk_conformer (safety + fp32/fp16/int8 kernels + conv0 cache + NaN)\n");
     return 0;
 
 fail:
@@ -344,8 +588,9 @@ static int run_wav_eval(const char *model_path, const char *wav_path) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1e3) +
                         ((double)(t1.tv_nsec - t0.tv_nsec) * 1e-6);
-    fprintf(stderr, "chunks=%zu elapsed_ms=%.2f ms_per_chunk=%.3f cpu_pct=%.2f%%\n", n_chunks,
-            elapsed_ms, n_chunks ? elapsed_ms / (double)n_chunks : 0.0,
+    fprintf(stderr, "dtype=%s chunks=%zu elapsed_ms=%.2f ms_per_chunk=%.3f cpu_pct=%.2f%%\n",
+            lk_dtype_name(m->dtype), n_chunks, elapsed_ms,
+            n_chunks ? elapsed_ms / (double)n_chunks : 0.0,
             n_chunks ? (elapsed_ms / ((double)n_chunks * 80.0)) * 100.0 : 0.0);
 
     free(st);

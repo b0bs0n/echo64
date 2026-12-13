@@ -26,6 +26,7 @@ from onnx import numpy_helper
 LKWW_MAGIC = 0x57574B4C  # "LKWW" in little-endian
 LKWW_VERSION = 1
 LKWW_FLAG_FP16 = 1 << 0
+LKWW_FLAG_INT8 = 1 << 1
 
 # Fixed LiveKit v2 Standard Conformer dimensions
 N_MELS = 40
@@ -139,7 +140,9 @@ def verify_dft_basis(w: dict[str, np.ndarray]) -> None:
         )
 
 
-def pack_lkww(onnx_path: Path, out_path: Path, use_fp16: bool, default_threshold: float) -> None:
+def pack_lkww(onnx_path: Path, out_path: Path, dtype_mode: str, default_threshold: float) -> None:
+    if dtype_mode not in ("fp32", "fp16", "int8"):
+        raise ValueError(f"unsupported dtype_mode: {dtype_mode}")
     if not (0.01 <= default_threshold <= 0.99):
         raise ValueError(f"default_threshold must be in [0.01, 0.99], got {default_threshold}")
 
@@ -159,7 +162,22 @@ def pack_lkww(onnx_path: Path, out_path: Path, use_fp16: bool, default_threshold
         buf.extend(np.ascontiguousarray(arr, dtype="<f4").tobytes())
 
     def push_mat(arr: np.ndarray) -> None:
-        if use_fp16:
+        if dtype_mode == "int8":
+            if arr.ndim != 2:
+                raise ValueError(f"int8 matrix must be 2D [out, in], got {arr.shape}")
+            if arr.size % 4 != 0:
+                raise ValueError(f"int8 matrix element count must be 4-byte aligned, got {arr.shape}")
+            a64 = np.asarray(arr, dtype=np.float64)
+            if not np.all(np.isfinite(a64)):
+                raise ValueError("int8 matrix contains NaN or Inf")
+            amax = np.max(np.abs(a64), axis=1)
+            active = amax > 1e-12
+            scales = np.where(active, amax / 127.0, 0.0).astype(np.float32)
+            inv = np.where(active, 127.0 / np.where(active, amax, 1.0), 0.0)[:, None]
+            q = np.rint(a64 * inv).clip(-127, 127).astype(np.int8)
+            buf.extend(np.ascontiguousarray(q, dtype="<i1").tobytes())
+            push_f32(scales)
+        elif dtype_mode == "fp16":
             arr16 = np.ascontiguousarray(arr, dtype="<f2")
             if not np.all(np.isfinite(arr16)):
                 raise ValueError("FP16 conversion overflowed to Inf/NaN")
@@ -265,7 +283,12 @@ def pack_lkww(onnx_path: Path, out_path: Path, use_fp16: bool, default_threshold
 
     payload = bytes(buf)
     digest = fnv1a_64(payload)
-    flags = LKWW_FLAG_FP16 if use_fp16 else 0
+    if dtype_mode == "int8":
+        flags = LKWW_FLAG_INT8
+    elif dtype_mode == "fp16":
+        flags = LKWW_FLAG_FP16
+    else:
+        flags = 0
 
     header = struct.pack(
         "<IIIIQ16H4f2I",
@@ -317,7 +340,7 @@ def pack_lkww(onnx_path: Path, out_path: Path, use_fp16: bool, default_threshold
 
     print(
         f"wrote {out_path} ({len(header) + len(payload):,} bytes, "
-        f"fp16={use_fp16}, default_th={default_threshold:.3f}, fnv1a=0x{digest:016x})"
+        f"dtype={dtype_mode}, default_th={default_threshold:.3f}, fnv1a=0x{digest:016x})"
     )
 
 
@@ -325,7 +348,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("onnx", type=Path, help="Input LiveKit Standard Conformer .onnx")
     ap.add_argument("output", type=Path, help="Output .lkww binary")
-    ap.add_argument("--fp32", action="store_true", help="Store weight matrices in FP32 instead of FP16")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--fp32", action="store_true", help="Store weight matrices in FP32")
+    g.add_argument("--int8", action="store_true", help="Store weight matrices in per-row INT8 (SDOT)")
     ap.add_argument(
         "--default-threshold",
         type=float,
@@ -333,7 +358,8 @@ def main() -> int:
         help="Default wake threshold stored in header (default: 0.30)",
     )
     args = ap.parse_args()
-    pack_lkww(args.onnx, args.output, use_fp16=not args.fp32, default_threshold=args.default_threshold)
+    dtype_mode = "int8" if args.int8 else ("fp32" if args.fp32 else "fp16")
+    pack_lkww(args.onnx, args.output, dtype_mode=dtype_mode, default_threshold=args.default_threshold)
     return 0
 
 

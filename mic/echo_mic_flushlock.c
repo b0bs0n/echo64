@@ -1689,8 +1689,8 @@ echo_mic_fl_prepared_t *echo_mic_fl_prepare_model(uint8_t *owned_buf, uint32_t l
         prep->lk_model = nm;
         prep->lk_state = s0;
         prep->lk_ref_state = s1;
-        fprintf(stderr, "echo-micd: prepared LKWW conformer model (%u bytes, fp16=%d, th=%.2f)\n",
-                len, nm->fp16 ? 1 : 0, (double)nm->default_threshold);
+        fprintf(stderr, "echo-micd: prepared LKWW conformer model (%u bytes, dtype=%s, th=%.2f)\n",
+                len, lk_dtype_name(nm->dtype), (double)nm->default_threshold);
         return prep;
     }
 
@@ -1713,8 +1713,8 @@ echo_mic_fl_prepared_t *echo_mic_fl_prepare_model(uint8_t *owned_buf, uint32_t l
                 prep->lk_ref_state = s1;
                 fprintf(stderr,
                         "echo-micd: upgraded pinned wake model to LKWW conformer %s "
-                        "(fp16=%d, default_th=%.2f)\n",
-                        paths[i], nm->fp16 ? 1 : 0, (double)nm->default_threshold);
+                        "(dtype=%s, default_th=%.2f)\n",
+                        paths[i], lk_dtype_name(nm->dtype), (double)nm->default_threshold);
                 return prep;
             }
         }
@@ -2278,7 +2278,15 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                     *trig_score_out = pub_score;
 
                     double conf = 0.0;
-                    double az = fl_whitened_capon_doa(e, true, -1, 18, &conf);
+                    double az = fl_whitened_capon_doa(e, true, -1, 10, &conf);
+                    if (conf < 0.14) {
+                        double conf0 = 0.0;
+                        double az0 = fl_whitened_capon_doa(e, true, -1, 0, &conf0);
+                        if (conf0 >= 0.18 && conf0 > conf) {
+                            az = az0;
+                            conf = conf0;
+                        }
+                    }
                     if (conf >= 0.14) {
                         e->focus_x = cos(az * M_PI / 180.0);
                         e->focus_y = sin(az * M_PI / 180.0);

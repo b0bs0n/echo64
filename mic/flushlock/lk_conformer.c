@@ -1,17 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * lk_conformer.c — Zero-dependency C11 + ARMv8 NEON streaming LiveKit Standard Conformer
+ * lk_conformer.c — Zero-dependency C11 + ARMv8 NEON/SDOT streaming LiveKit Standard Conformer
  *                  wake-word engine.
  *
  * Executes any calibrated LiveKit v2 Standard Conformer model packed via tools/export_lkww.py:
  *   - 512-pt radix-2 FFT log-mel frontend (40 mels, 400-sample right-aligned Hann, hop=160)
  *   - 3x causal stride-2 depthwise-separable Conv2d subsampling (8x downsampling -> T=1/80 ms)
  *   - 4 causal Conformer blocks (d=144, 4 heads, RoPE cache=32, k=15 GLU depthwise conv)
- *   - 16-frame Conv1d + 4-head self-attention classifier head
+ *   - 16-frame Conv1d (with bit-exact incremental conv0 cache) + 4-head self-attention head
  *
- * Zero heap allocation in the per-chunk inference path and <4 KiB stack usage (all large
- * activation scratch buffers live inside heap-allocated LKState). Matrix weights are stored
- * in FP16 (or FP32) and accumulated in FP32 via ARMv8 NEON vcvt_f32_f16 + vfmaq_f32.
+ * Zero heap allocation in the per-chunk inference path and <4 KiB stack usage. Supports FP32,
+ * FP16 (NEON vcvt_f32_f16 + vfmaq_f32), and per-row symmetric INT8 (ARMv8.2-A SDOT vdotq_s32
+ * with dynamic per-vector symmetric INT8 activation quantization).
  */
 #ifndef ECHO_LK_CONFORMER_C
 #define ECHO_LK_CONFORMER_C
@@ -26,13 +26,20 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "lk_conformer requires
 #if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(FL_FORCE_SCALAR)
 #include <arm_neon.h>
 #define LK_HAVE_NEON 1
+#if defined(__ARM_FEATURE_DOTPROD)
+#define LK_HAVE_SDOT 1
+#else
+#define LK_HAVE_SDOT 0
+#endif
 #else
 #define LK_HAVE_NEON 0
+#define LK_HAVE_SDOT 0
 #endif
 
 #define LKWW_MAGIC      0x57574B4Cu /* "LKWW" in little-endian */
 #define LKWW_VERSION    1u
 #define LKWW_FLAG_FP16  (1u << 0)
+#define LKWW_FLAG_INT8  (1u << 1)
 #define LKWW_HDR_BYTES  80u
 
 #define LK_CHUNK        1280
@@ -62,9 +69,22 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "lk_conformer requires
 #define LK_HEAD_HEADS   4
 #define LK_HEAD_DHEAD   (LK_HEAD_DIM / LK_HEAD_HEADS) /* 32 */
 #define LK_WARMUP_STEPS 25 /* 2.0 s @ 80 ms/chunk */
+#define LK_MAX_K        (3 * LK_HEAD_DIM) /* 384 */
+
+_Static_assert(LK_SUB_C * LK_SUB_F3 <= LK_MAX_K, "lin K fits LK_MAX_K");
+_Static_assert(LK_FF_DIM <= LK_MAX_K, "ff K fits LK_MAX_K");
+_Static_assert(3 * LK_ENC_DIM <= LK_MAX_K, "head conv0 K fits LK_MAX_K");
+_Static_assert(3 * LK_HEAD_DIM <= LK_MAX_K, "head conv K fits LK_MAX_K");
+
+typedef enum {
+    LK_DTYPE_FP32 = 0,
+    LK_DTYPE_FP16 = 1,
+    LK_DTYPE_INT8 = 2,
+} LKDtype;
 
 typedef struct {
-    const void *data; /* uint16_t* if fp16 else float* */
+    const void *data;    /* float*, uint16_t*, or int8_t* */
+    const float *scales; /* per-row scales[M] when LK_DTYPE_INT8, else NULL */
 } LKMat;
 
 typedef struct {
@@ -97,7 +117,7 @@ typedef struct {
     const float *ln_out_w, *ln_out_b;
 } LKBlockWeights;
 
-/* Persistent streaming state carried across 80 ms chunks (~135 KiB). */
+/* Persistent streaming state carried across 80 ms chunks (~143 KiB). */
 typedef struct {
     float audio[LK_TAIL];
     float sub0[LK_N_MELS];                  /* [1, 40, 1] */
@@ -107,6 +127,8 @@ typedef struct {
     float v_cache[LK_N_LAYERS][LK_N_HEADS][LK_LEFT_CTX][LK_D_HEAD];
     float conv_cache[LK_N_LAYERS][LK_D_MODEL][LK_CONV_K - 1];
     float ctx[LK_N_CTX - 1][LK_ENC_DIM];
+    float head_conv0[LK_N_CTX][LK_HEAD_DIM]; /* cached pre-LN head.conv.0 output */
+    bool head_conv0_valid;
     uint64_t step;
 } LKCoreState;
 
@@ -136,7 +158,7 @@ typedef struct {
     uint8_t *owned_buf;
     size_t owned_len;
     bool valid;
-    bool fp16;
+    LKDtype dtype;
 
     float mel_floor;
     float mel_offset;
@@ -218,8 +240,11 @@ static inline float lk_f16_to_f32_scalar(uint16_t h) {
     return out;
 }
 
-static inline float lk_mat_at(LKMat m, bool fp16, size_t idx) {
-    if (fp16)
+static inline float lk_mat_at_rc(LKMat m, LKDtype dt, size_t row, size_t cols, size_t col) {
+    size_t idx = row * cols + col;
+    if (dt == LK_DTYPE_INT8)
+        return (float)((const int8_t *)m.data)[idx] * m.scales[row];
+    if (dt == LK_DTYPE_FP16)
         return lk_f16_to_f32_scalar(((const uint16_t *)m.data)[idx]);
     return ((const float *)m.data)[idx];
 }
@@ -274,8 +299,18 @@ static bool lk_check_f32_finite(const float *p, size_t count) {
     return true;
 }
 
-static bool lk_check_mat_finite(LKMat m, size_t count, bool fp16) {
-    if (fp16) {
+static bool lk_check_mat_valid(LKMat m, size_t rows, size_t cols, LKDtype dt) {
+    size_t count = rows * cols;
+    if (dt == LK_DTYPE_INT8) {
+        if (!m.scales)
+            return false;
+        for (size_t r = 0; r < rows; r++) {
+            if (!(m.scales[r] >= 0.0f && isfinite(m.scales[r])))
+                return false;
+        }
+        return true;
+    }
+    if (dt == LK_DTYPE_FP16) {
         const uint16_t *w16 = (const uint16_t *)m.data;
         for (size_t i = 0; i < count; i++) {
             if ((w16[i] & 0x7C00u) == 0x7C00u)
@@ -306,10 +341,81 @@ static bool lk_core_state_finite(const LKCoreState *c) {
         return false;
     if (!lk_check_f32_finite(&c->ctx[0][0], (size_t)(LK_N_CTX - 1) * LK_ENC_DIM))
         return false;
+    if (c->head_conv0_valid &&
+        !lk_check_f32_finite(&c->head_conv0[0][0], (size_t)LK_N_CTX * LK_HEAD_DIM))
+        return false;
     return true;
 }
 
-/* ---- Core NEON / Scalar Kernels ---- */
+/* ---- Dynamic per-vector symmetric INT8 quantization (for W8A8 SDOT) ---- */
+static inline float lk_quantize_vec_i8(const float *x, int K, int8_t *xq) {
+    float amax = 0.0f;
+#if LK_HAVE_NEON
+    float32x4_t vm = vdupq_n_f32(0.0f);
+    int k = 0;
+    for (; k + 4 <= K; k += 4)
+        vm = vmaxq_f32(vm, vabsq_f32(vld1q_f32(x + k)));
+    amax = vmaxvq_f32(vm);
+    for (; k < K; k++) {
+        float a = fabsf(x[k]);
+        if (!isfinite(a))
+            return NAN;
+        if (a > amax)
+            amax = a;
+    }
+    if (!isfinite(amax))
+        return NAN;
+#else
+    for (int k = 0; k < K; k++) {
+        float a = fabsf(x[k]);
+        if (!isfinite(a))
+            return NAN;
+        if (a > amax)
+            amax = a;
+    }
+#endif
+    if (amax <= 1e-12f) {
+        memset(xq, 0, (size_t)K);
+        return 0.0f;
+    }
+    float sx = amax * (1.0f / 127.0f);
+    float inv_sx = 127.0f / amax;
+#if LK_HAVE_NEON
+    float32x4_t vinv = vdupq_n_f32(inv_sx);
+    int32x4_t vhi = vdupq_n_s32(127);
+    int32x4_t vlo = vdupq_n_s32(-127);
+    int i = 0;
+    for (; i + 16 <= K; i += 16) {
+        int32x4_t q0 = vmaxq_s32(vlo, vminq_s32(vhi, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 0), vinv))));
+        int32x4_t q1 = vmaxq_s32(vlo, vminq_s32(vhi, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv))));
+        int32x4_t q2 = vmaxq_s32(vlo, vminq_s32(vhi, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv))));
+        int32x4_t q3 = vmaxq_s32(vlo, vminq_s32(vhi, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv))));
+        int16x8_t p0 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+        int16x8_t p1 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+        vst1q_s8(xq + i, vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1)));
+    }
+    for (; i < K; i++) {
+        long q = lrintf(x[i] * inv_sx);
+        if (q < -127)
+            q = -127;
+        else if (q > 127)
+            q = 127;
+        xq[i] = (int8_t)q;
+    }
+#else
+    for (int i = 0; i < K; i++) {
+        long q = lrintf(x[i] * inv_sx);
+        if (q < -127)
+            q = -127;
+        else if (q > 127)
+            q = 127;
+        xq[i] = (int8_t)q;
+    }
+#endif
+    return sx;
+}
+
+/* ---- Core NEON / SDOT / Scalar Kernels ---- */
 
 static void lk_layernorm_1d(const float *x, const float *w, const float *b, int n, float *y) {
     float sum = 0.0f;
@@ -367,10 +473,81 @@ static void lk_layernorm_1d(const float *x, const float *w, const float *b, int 
 }
 
 /* Matrix-vector multiply: y[m] = bias[m] + dot(W[m, 0..K-1], x[0..K-1]) */
-static void lk_linear_vec(const float *x, LKMat W, const float *bias, int M, int K, bool fp16,
+static void lk_linear_vec(const float *x, LKMat W, const float *bias, int M, int K, LKDtype dt,
                           float *y) {
+    if (dt == LK_DTYPE_INT8) {
+        int8_t xq[LK_MAX_K];
+        float sx = lk_quantize_vec_i8(x, K, xq);
+        if (!isfinite(sx)) {
+            for (int m = 0; m < M; m++)
+                y[m] = NAN;
+            return;
+        }
+        if (sx == 0.0f) {
+            if (bias)
+                memcpy(y, bias, (size_t)M * sizeof(float));
+            else
+                memset(y, 0, (size_t)M * sizeof(float));
+            return;
+        }
+        const int8_t *w8 = (const int8_t *)W.data;
+        const float *ws = W.scales;
+#if LK_HAVE_SDOT
+        int m = 0;
+        for (; m + 4 <= M; m += 4) {
+            const int8_t *r0 = w8 + (size_t)(m + 0) * (size_t)K;
+            const int8_t *r1 = w8 + (size_t)(m + 1) * (size_t)K;
+            const int8_t *r2 = w8 + (size_t)(m + 2) * (size_t)K;
+            const int8_t *r3 = w8 + (size_t)(m + 3) * (size_t)K;
+            int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
+            int32x4_t a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+            int k = 0;
+            for (; k + 16 <= K; k += 16) {
+                int8x16_t xv = vld1q_s8(xq + k);
+                a0 = vdotq_s32(a0, vld1q_s8(r0 + k), xv);
+                a1 = vdotq_s32(a1, vld1q_s8(r1 + k), xv);
+                a2 = vdotq_s32(a2, vld1q_s8(r2 + k), xv);
+                a3 = vdotq_s32(a3, vld1q_s8(r3 + k), xv);
+            }
+            int32_t s0 = vaddvq_s32(a0), s1 = vaddvq_s32(a1);
+            int32_t s2 = vaddvq_s32(a2), s3 = vaddvq_s32(a3);
+            for (; k < K; k++) {
+                int32_t xk = xq[k];
+                s0 += (int32_t)r0[k] * xk;
+                s1 += (int32_t)r1[k] * xk;
+                s2 += (int32_t)r2[k] * xk;
+                s3 += (int32_t)r3[k] * xk;
+            }
+            y[m + 0] = (bias ? bias[m + 0] : 0.0f) + (float)s0 * (ws[m + 0] * sx);
+            y[m + 1] = (bias ? bias[m + 1] : 0.0f) + (float)s1 * (ws[m + 1] * sx);
+            y[m + 2] = (bias ? bias[m + 2] : 0.0f) + (float)s2 * (ws[m + 2] * sx);
+            y[m + 3] = (bias ? bias[m + 3] : 0.0f) + (float)s3 * (ws[m + 3] * sx);
+        }
+        for (; m < M; m++) {
+            const int8_t *r0 = w8 + (size_t)m * (size_t)K;
+            int32x4_t a0 = vdupq_n_s32(0);
+            int k = 0;
+            for (; k + 16 <= K; k += 16)
+                a0 = vdotq_s32(a0, vld1q_s8(r0 + k), vld1q_s8(xq + k));
+            int32_t s0 = vaddvq_s32(a0);
+            for (; k < K; k++)
+                s0 += (int32_t)r0[k] * (int32_t)xq[k];
+            y[m] = (bias ? bias[m] : 0.0f) + (float)s0 * (ws[m] * sx);
+        }
+#else
+        for (int m = 0; m < M; m++) {
+            const int8_t *row = w8 + (size_t)m * (size_t)K;
+            int32_t acc = 0;
+            for (int k = 0; k < K; k++)
+                acc += (int32_t)row[k] * (int32_t)xq[k];
+            y[m] = (bias ? bias[m] : 0.0f) + (float)acc * (ws[m] * sx);
+        }
+#endif
+        return;
+    }
+
 #if LK_HAVE_NEON
-    if (fp16) {
+    if (dt == LK_DTYPE_FP16) {
         const uint16_t *w16 = (const uint16_t *)W.data;
         int m = 0;
         for (; m + 4 <= M; m += 4) {
@@ -483,7 +660,7 @@ static void lk_linear_vec(const float *x, LKMat W, const float *bias, int M, int
     for (int m = 0; m < M; m++) {
         float acc = bias ? bias[m] : 0.0f;
         size_t base = (size_t)m * (size_t)K;
-        if (fp16) {
+        if (dt == LK_DTYPE_FP16) {
             const uint16_t *row = (const uint16_t *)W.data + base;
             for (int k = 0; k < K; k++)
                 acc += lk_f16_to_f32_scalar(row[k]) * x[k];
@@ -503,9 +680,106 @@ static void lk_linear_vec(const float *x, LKMat W, const float *bias, int M, int
  * Tiles 4 time steps x 2 output rows so each weight vector is loaded once per 4 frames.
  */
 static void lk_linear_mat(const float *X, int T, int x_stride, LKMat W, const float *bias, int M,
-                          int K, bool fp16, float *Y, int y_stride) {
+                          int K, LKDtype dt, float *Y, int y_stride) {
+#if LK_HAVE_SDOT
+    if (dt == LK_DTYPE_INT8) {
+        const int8_t *w8 = (const int8_t *)W.data;
+        const float *ws = W.scales;
+        int t = 0;
+        for (; t + 4 <= T; t += 4) {
+            int8_t xq0[LK_MAX_K], xq1[LK_MAX_K], xq2[LK_MAX_K], xq3[LK_MAX_K];
+            float sx0 = lk_quantize_vec_i8(X + (size_t)(t + 0) * (size_t)x_stride, K, xq0);
+            float sx1 = lk_quantize_vec_i8(X + (size_t)(t + 1) * (size_t)x_stride, K, xq1);
+            float sx2 = lk_quantize_vec_i8(X + (size_t)(t + 2) * (size_t)x_stride, K, xq2);
+            float sx3 = lk_quantize_vec_i8(X + (size_t)(t + 3) * (size_t)x_stride, K, xq3);
+            if (!isfinite(sx0) || !isfinite(sx1) || !isfinite(sx2) || !isfinite(sx3)) {
+                for (int tt = 0; tt < 4; tt++)
+                    for (int m = 0; m < M; m++)
+                        Y[(size_t)(t + tt) * (size_t)y_stride + (size_t)m] = NAN;
+                continue;
+            }
+            float *y0 = Y + (size_t)(t + 0) * (size_t)y_stride;
+            float *y1 = Y + (size_t)(t + 1) * (size_t)y_stride;
+            float *y2 = Y + (size_t)(t + 2) * (size_t)y_stride;
+            float *y3 = Y + (size_t)(t + 3) * (size_t)y_stride;
+            int m = 0;
+            for (; m + 2 <= M; m += 2) {
+                const int8_t *ra = w8 + (size_t)(m + 0) * (size_t)K;
+                const int8_t *rb = w8 + (size_t)(m + 1) * (size_t)K;
+                int32x4_t aa0 = vdupq_n_s32(0), aa1 = vdupq_n_s32(0);
+                int32x4_t aa2 = vdupq_n_s32(0), aa3 = vdupq_n_s32(0);
+                int32x4_t ab0 = vdupq_n_s32(0), ab1 = vdupq_n_s32(0);
+                int32x4_t ab2 = vdupq_n_s32(0), ab3 = vdupq_n_s32(0);
+                int k = 0;
+                for (; k + 16 <= K; k += 16) {
+                    int8x16_t wa = vld1q_s8(ra + k);
+                    int8x16_t wb = vld1q_s8(rb + k);
+                    int8x16_t u0 = vld1q_s8(xq0 + k);
+                    int8x16_t u1 = vld1q_s8(xq1 + k);
+                    int8x16_t u2 = vld1q_s8(xq2 + k);
+                    int8x16_t u3 = vld1q_s8(xq3 + k);
+                    aa0 = vdotq_s32(aa0, wa, u0);
+                    ab0 = vdotq_s32(ab0, wb, u0);
+                    aa1 = vdotq_s32(aa1, wa, u1);
+                    ab1 = vdotq_s32(ab1, wb, u1);
+                    aa2 = vdotq_s32(aa2, wa, u2);
+                    ab2 = vdotq_s32(ab2, wb, u2);
+                    aa3 = vdotq_s32(aa3, wa, u3);
+                    ab3 = vdotq_s32(ab3, wb, u3);
+                }
+                int32_t sa0 = vaddvq_s32(aa0), sa1 = vaddvq_s32(aa1);
+                int32_t sa2 = vaddvq_s32(aa2), sa3 = vaddvq_s32(aa3);
+                int32_t sb0 = vaddvq_s32(ab0), sb1 = vaddvq_s32(ab1);
+                int32_t sb2 = vaddvq_s32(ab2), sb3 = vaddvq_s32(ab3);
+                for (; k < K; k++) {
+                    int32_t fa = ra[k], fb = rb[k];
+                    sa0 += fa * xq0[k];
+                    sa1 += fa * xq1[k];
+                    sa2 += fa * xq2[k];
+                    sa3 += fa * xq3[k];
+                    sb0 += fb * xq0[k];
+                    sb1 += fb * xq1[k];
+                    sb2 += fb * xq2[k];
+                    sb3 += fb * xq3[k];
+                }
+                float ba = bias ? bias[m + 0] : 0.0f;
+                float bb = bias ? bias[m + 1] : 0.0f;
+                float wsa = ws[m + 0], wsb = ws[m + 1];
+                y0[m + 0] = ba + (float)sa0 * (wsa * sx0);
+                y1[m + 0] = ba + (float)sa1 * (wsa * sx1);
+                y2[m + 0] = ba + (float)sa2 * (wsa * sx2);
+                y3[m + 0] = ba + (float)sa3 * (wsa * sx3);
+                y0[m + 1] = bb + (float)sb0 * (wsb * sx0);
+                y1[m + 1] = bb + (float)sb1 * (wsb * sx1);
+                y2[m + 1] = bb + (float)sb2 * (wsb * sx2);
+                y3[m + 1] = bb + (float)sb3 * (wsb * sx3);
+            }
+            for (; m < M; m++) {
+                const int8_t *ra = w8 + (size_t)m * (size_t)K;
+                int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                for (int k = 0; k < K; k++) {
+                    int32_t fa = ra[k];
+                    s0 += fa * xq0[k];
+                    s1 += fa * xq1[k];
+                    s2 += fa * xq2[k];
+                    s3 += fa * xq3[k];
+                }
+                float ba = bias ? bias[m] : 0.0f;
+                float wsa = ws[m];
+                y0[m] = ba + (float)s0 * (wsa * sx0);
+                y1[m] = ba + (float)s1 * (wsa * sx1);
+                y2[m] = ba + (float)s2 * (wsa * sx2);
+                y3[m] = ba + (float)s3 * (wsa * sx3);
+            }
+        }
+        for (; t < T; t++)
+            lk_linear_vec(X + (size_t)t * (size_t)x_stride, W, bias, M, K, LK_DTYPE_INT8,
+                          Y + (size_t)t * (size_t)y_stride);
+        return;
+    }
+#endif
 #if LK_HAVE_NEON
-    if (fp16) {
+    if (dt == LK_DTYPE_FP16) {
         const uint16_t *w16 = (const uint16_t *)W.data;
         int t = 0;
         for (; t + 4 <= T; t += 4) {
@@ -596,10 +870,10 @@ static void lk_linear_mat(const float *X, int T, int x_stride, LKMat W, const fl
             }
         }
         for (; t < T; t++)
-            lk_linear_vec(X + (size_t)t * (size_t)x_stride, W, bias, M, K, true,
+            lk_linear_vec(X + (size_t)t * (size_t)x_stride, W, bias, M, K, LK_DTYPE_FP16,
                           Y + (size_t)t * (size_t)y_stride);
         return;
-    } else {
+    } else if (dt == LK_DTYPE_FP32) {
         const float *wf = (const float *)W.data;
         int t = 0;
         for (; t + 4 <= T; t += 4) {
@@ -680,13 +954,13 @@ static void lk_linear_mat(const float *X, int T, int x_stride, LKMat W, const fl
             }
         }
         for (; t < T; t++)
-            lk_linear_vec(X + (size_t)t * (size_t)x_stride, W, bias, M, K, false,
+            lk_linear_vec(X + (size_t)t * (size_t)x_stride, W, bias, M, K, LK_DTYPE_FP32,
                           Y + (size_t)t * (size_t)y_stride);
         return;
     }
 #endif
     for (int t = 0; t < T; t++)
-        lk_linear_vec(X + (size_t)t * (size_t)x_stride, W, bias, M, K, fp16,
+        lk_linear_vec(X + (size_t)t * (size_t)x_stride, W, bias, M, K, dt,
                       Y + (size_t)t * (size_t)y_stride);
 }
 
@@ -694,7 +968,7 @@ static void lk_linear_mat(const float *X, int T, int x_stride, LKMat W, const fl
 
 /* sub.0: cin=1, cout=64, k=(3,3), stride=(2,2), fpad=1, tpad=1 (cache [40]) */
 static void lk_sub0_conv(const float mel_ft[LK_N_MELS][8], float cache[LK_N_MELS], LKMat w,
-                         const float *bias, bool fp16, float out[LK_SUB_C][LK_SUB_F1][4]) {
+                         const float *bias, LKDtype dt, float out[LK_SUB_C][LK_SUB_F1][4]) {
     float xc[LK_N_MELS][9];
     for (int f = 0; f < LK_N_MELS; f++) {
         xc[f][0] = cache[f];
@@ -704,7 +978,7 @@ static void lk_sub0_conv(const float mel_ft[LK_N_MELS][8], float cache[LK_N_MELS
     for (int co = 0; co < LK_SUB_C; co++) {
         float kw[9];
         for (int j = 0; j < 9; j++)
-            kw[j] = lk_mat_at(w, fp16, (size_t)co * 9u + (size_t)j);
+            kw[j] = lk_mat_at_rc(w, dt, (size_t)co, 9u, (size_t)j);
         float b = bias[co];
         for (int fo = 0; fo < LK_SUB_F1; fo++) {
             int f_base = 2 * fo - 1;
@@ -727,19 +1001,19 @@ static void lk_sub0_conv(const float mel_ft[LK_N_MELS][8], float cache[LK_N_MELS
 
 /* Depthwise causal Conv2d (groups=C, k=(3,3), stride=(2,2), fpad=1, tpad=1) + 1x1 pointwise + ReLU */
 static void lk_sub_dw_pw(const float *in, int F_in, int T_in, float *cache, LKMat dw_w,
-                         const float *dw_b, LKMat pw_w, const float *pw_b, bool fp16,
+                         const float *dw_b, LKMat pw_w, const float *pw_b, LKDtype dt,
                          LKScratch *sc, float *out) {
     const int F_out = (F_in + 1) / 2;
     const int T_out = (T_in + 1 - 3) / 2 + 1;
     for (int c = 0; c < LK_SUB_C; c++) {
         float kw[9];
         for (int j = 0; j < 9; j++)
-            kw[j] = lk_mat_at(dw_w, fp16, (size_t)c * 9u + (size_t)j);
+            kw[j] = lk_mat_at_rc(dw_w, dt, (size_t)c, 9u, (size_t)j);
         float b = dw_b[c];
         const float *in_c = in + (size_t)c * (size_t)F_in * (size_t)T_in;
         float *ca_c = cache + (size_t)c * (size_t)F_in;
 
-        float xc[LK_SUB_F1][5]; /* max F_in=20, max T_in+1=5 */
+        float xc[LK_SUB_F1][5];
         for (int f = 0; f < F_in; f++) {
             xc[f][0] = ca_c[f];
             memcpy(&xc[f][1], in_c + (size_t)f * (size_t)T_in, (size_t)T_in * sizeof(float));
@@ -764,7 +1038,7 @@ static void lk_sub_dw_pw(const float *in, int F_in, int T_in, float *cache, LKMa
     }
 
     int n_pos = F_out * T_out;
-    lk_linear_mat(&sc->dw_out[0][0], n_pos, LK_SUB_C, pw_w, pw_b, LK_SUB_C, LK_SUB_C, fp16,
+    lk_linear_mat(&sc->dw_out[0][0], n_pos, LK_SUB_C, pw_w, pw_b, LK_SUB_C, LK_SUB_C, dt,
                   &sc->pw_tmp[0][0], LK_SUB_C);
     for (int fo = 0; fo < F_out; fo++) {
         for (int to = 0; to < T_out; to++) {
@@ -781,24 +1055,24 @@ static void lk_sub_dw_pw(const float *in, int F_in, int T_in, float *cache, LKMa
 /* ---- Single Conformer Block (T=1) ---- */
 static void lk_conformer_block(const LKModel *m, int layer, LKCoreState *st, float z[LK_D_MODEL]) {
     const LKBlockWeights *bw = &m->blocks[layer];
-    const bool fp16 = m->fp16;
+    const LKDtype dt = m->dtype;
     float h[LK_D_MODEL];
     float ff_mid[LK_FF_DIM];
     float tmp[LK_D_MODEL];
 
     /* 1. First half-step FFN */
     lk_layernorm_1d(z, bw->ff1_ln_w, bw->ff1_ln_b, LK_D_MODEL, h);
-    lk_linear_vec(h, bw->ff1_w1, bw->ff1_b1, LK_FF_DIM, LK_D_MODEL, fp16, ff_mid);
+    lk_linear_vec(h, bw->ff1_w1, bw->ff1_b1, LK_FF_DIM, LK_D_MODEL, dt, ff_mid);
     for (int i = 0; i < LK_FF_DIM; i++)
         ff_mid[i] = lk_silu(ff_mid[i]);
-    lk_linear_vec(ff_mid, bw->ff1_w2, bw->ff1_b2, LK_D_MODEL, LK_FF_DIM, fp16, tmp);
+    lk_linear_vec(ff_mid, bw->ff1_w2, bw->ff1_b2, LK_D_MODEL, LK_FF_DIM, dt, tmp);
     for (int i = 0; i < LK_D_MODEL; i++)
         z[i] += 0.5f * tmp[i];
 
     /* 2. Causal multi-head self-attention with window-relative RoPE */
     lk_layernorm_1d(z, bw->ln_att_w, bw->ln_att_b, LK_D_MODEL, h);
     float qkv[3 * LK_D_MODEL];
-    lk_linear_vec(h, bw->qkv_w, bw->qkv_b, 3 * LK_D_MODEL, LK_D_MODEL, fp16, qkv);
+    lk_linear_vec(h, bw->qkv_w, bw->qkv_b, 3 * LK_D_MODEL, LK_D_MODEL, dt, qkv);
     const float *q_all = qkv;
     const float *k_new = qkv + LK_D_MODEL;
     const float *v_new = qkv + 2 * LK_D_MODEL;
@@ -871,14 +1145,14 @@ static void lk_conformer_block(const LKModel *m, int layer, LKCoreState *st, flo
         memcpy(st->v_cache[layer][hd][LK_LEFT_CTX - 1], vh, LK_D_HEAD * sizeof(float));
     }
 
-    lk_linear_vec(att_out, bw->o_w, bw->o_b, LK_D_MODEL, LK_D_MODEL, fp16, tmp);
+    lk_linear_vec(att_out, bw->o_w, bw->o_b, LK_D_MODEL, LK_D_MODEL, dt, tmp);
     for (int i = 0; i < LK_D_MODEL; i++)
         z[i] += tmp[i];
 
     /* 3. Causal depthwise convolution module */
     lk_layernorm_1d(z, bw->ln_conv_w, bw->ln_conv_b, LK_D_MODEL, h);
     float pw1_out[2 * LK_D_MODEL];
-    lk_linear_vec(h, bw->pw1_w, bw->pw1_b, 2 * LK_D_MODEL, LK_D_MODEL, fp16, pw1_out);
+    lk_linear_vec(h, bw->pw1_w, bw->pw1_b, 2 * LK_D_MODEL, LK_D_MODEL, dt, pw1_out);
 
     float dw_y[LK_D_MODEL];
     for (int c = 0; c < LK_D_MODEL; c++) {
@@ -895,16 +1169,16 @@ static void lk_conformer_block(const LKModel *m, int layer, LKCoreState *st, flo
     lk_layernorm_1d(dw_y, bw->conv_norm_w, bw->conv_norm_b, LK_D_MODEL, h);
     for (int i = 0; i < LK_D_MODEL; i++)
         h[i] = lk_silu(h[i]);
-    lk_linear_vec(h, bw->pw2_w, bw->pw2_b, LK_D_MODEL, LK_D_MODEL, fp16, tmp);
+    lk_linear_vec(h, bw->pw2_w, bw->pw2_b, LK_D_MODEL, LK_D_MODEL, dt, tmp);
     for (int i = 0; i < LK_D_MODEL; i++)
         z[i] += tmp[i];
 
     /* 4. Second half-step FFN + final LayerNorm */
     lk_layernorm_1d(z, bw->ff2_ln_w, bw->ff2_ln_b, LK_D_MODEL, h);
-    lk_linear_vec(h, bw->ff2_w1, bw->ff2_b1, LK_FF_DIM, LK_D_MODEL, fp16, ff_mid);
+    lk_linear_vec(h, bw->ff2_w1, bw->ff2_b1, LK_FF_DIM, LK_D_MODEL, dt, ff_mid);
     for (int i = 0; i < LK_FF_DIM; i++)
         ff_mid[i] = lk_silu(ff_mid[i]);
-    lk_linear_vec(ff_mid, bw->ff2_w2, bw->ff2_b2, LK_D_MODEL, LK_FF_DIM, fp16, tmp);
+    lk_linear_vec(ff_mid, bw->ff2_w2, bw->ff2_b2, LK_D_MODEL, LK_FF_DIM, dt, tmp);
     for (int i = 0; i < LK_D_MODEL; i++)
         z[i] += 0.5f * tmp[i];
 
@@ -912,19 +1186,37 @@ static void lk_conformer_block(const LKModel *m, int layer, LKCoreState *st, flo
 }
 
 /* ---- Classifier Head (16-frame Conv1d + 4-head Self-Attention) ---- */
-static float lk_head_forward(const LKModel *m, LKScratch *sc) {
-    const bool fp16 = m->fp16;
+static float lk_head_forward(const LKModel *m, LKCoreState *cs, LKScratch *sc) {
+    const LKDtype dt = m->dtype;
 
-    /* Conv stage 0: 96 -> 128 */
+    /*
+     * Conv stage 0 (96 -> 128, k=3, padding=1) with bit-exact incremental cache:
+     * Since win shifts left by 1 frame per step, interior frames t=1..13 have identical
+     * 3-frame neighborhoods to previous t=2..14; only t=0 (new zero left-pad), t=14
+     * (new right neighbor), and t=15 (new frame) need recomputation.
+     */
     memset(sc->pad0[0], 0, sizeof(sc->pad0[0]));
     memcpy(sc->pad0[1], sc->win, LK_N_CTX * LK_ENC_DIM * sizeof(float));
     memset(sc->pad0[LK_N_CTX + 1], 0, sizeof(sc->pad0[0]));
 
+    if (!cs->head_conv0_valid) {
+        lk_linear_mat(&sc->pad0[0][0], LK_N_CTX, LK_ENC_DIM, m->head_conv_w[0], m->head_conv_b[0],
+                      LK_HEAD_DIM, 3 * LK_ENC_DIM, dt, &cs->head_conv0[0][0], LK_HEAD_DIM);
+        cs->head_conv0_valid = true;
+    } else {
+        memmove(cs->head_conv0[1], cs->head_conv0[2],
+                (size_t)(LK_N_CTX - 3) * LK_HEAD_DIM * sizeof(float));
+        lk_linear_vec(&sc->pad0[0][0], m->head_conv_w[0], m->head_conv_b[0], LK_HEAD_DIM,
+                      3 * LK_ENC_DIM, dt, cs->head_conv0[0]);
+        lk_linear_vec(&sc->pad0[LK_N_CTX - 2][0], m->head_conv_w[0], m->head_conv_b[0], LK_HEAD_DIM,
+                      3 * LK_ENC_DIM, dt, cs->head_conv0[LK_N_CTX - 2]);
+        lk_linear_vec(&sc->pad0[LK_N_CTX - 1][0], m->head_conv_w[0], m->head_conv_b[0], LK_HEAD_DIM,
+                      3 * LK_ENC_DIM, dt, cs->head_conv0[LK_N_CTX - 1]);
+    }
+
     memset(sc->buf_a[0], 0, sizeof(sc->buf_a[0]));
     memset(sc->buf_a[LK_N_CTX + 1], 0, sizeof(sc->buf_a[0]));
-    lk_linear_mat(&sc->pad0[0][0], LK_N_CTX, LK_ENC_DIM, m->head_conv_w[0], m->head_conv_b[0],
-                  LK_HEAD_DIM, 3 * LK_ENC_DIM, fp16, &sc->buf_a[1][0], LK_HEAD_DIM);
-    lk_layernorm_1d(&sc->buf_a[1][0], m->head_ln_w[0], m->head_ln_b[0], LK_N_CTX * LK_HEAD_DIM,
+    lk_layernorm_1d(&cs->head_conv0[0][0], m->head_ln_w[0], m->head_ln_b[0], LK_N_CTX * LK_HEAD_DIM,
                     &sc->buf_a[1][0]);
     for (int t = 1; t <= LK_N_CTX; t++)
         for (int c = 0; c < LK_HEAD_DIM; c++)
@@ -938,7 +1230,7 @@ static float lk_head_forward(const LKModel *m, LKScratch *sc) {
         memset(dst[0], 0, sizeof(dst[0]));
         memset(dst[LK_N_CTX + 1], 0, sizeof(dst[0]));
         lk_linear_mat(&src[0][0], LK_N_CTX, LK_HEAD_DIM, m->head_conv_w[s], m->head_conv_b[s],
-                      LK_HEAD_DIM, 3 * LK_HEAD_DIM, fp16, &dst[1][0], LK_HEAD_DIM);
+                      LK_HEAD_DIM, 3 * LK_HEAD_DIM, dt, &dst[1][0], LK_HEAD_DIM);
         lk_layernorm_1d(&dst[1][0], m->head_ln_w[s], m->head_ln_b[s], LK_N_CTX * LK_HEAD_DIM,
                         &dst[1][0]);
         for (int t = 1; t <= LK_N_CTX; t++)
@@ -953,7 +1245,7 @@ static float lk_head_forward(const LKModel *m, LKScratch *sc) {
     /* Bidirectional 4-head Self-Attention over x = src[1..16] (shape [16, 128]) */
     const float (*x)[LK_HEAD_DIM] = (const float (*)[LK_HEAD_DIM]) & src[1][0];
     lk_linear_mat(&x[0][0], LK_N_CTX, LK_HEAD_DIM, m->head_attn_in_w, m->head_attn_in_b,
-                  3 * LK_HEAD_DIM, LK_HEAD_DIM, fp16, &sc->qkv[0][0], 3 * LK_HEAD_DIM);
+                  3 * LK_HEAD_DIM, LK_HEAD_DIM, dt, &sc->qkv[0][0], 3 * LK_HEAD_DIM);
 
     const float scale = 1.0f / sqrtf((float)LK_HEAD_DHEAD);
     for (int hd = 0; hd < LK_HEAD_HEADS; hd++) {
@@ -1003,7 +1295,7 @@ static float lk_head_forward(const LKModel *m, LKScratch *sc) {
     }
 
     lk_linear_mat(&sc->attn_cat[0][0], LK_N_CTX, LK_HEAD_DIM, m->head_attn_out_w, m->head_attn_out_b,
-                  LK_HEAD_DIM, LK_HEAD_DIM, fp16, &sc->proj[0][0], LK_HEAD_DIM);
+                  LK_HEAD_DIM, LK_HEAD_DIM, dt, &sc->proj[0][0], LK_HEAD_DIM);
 
     /* Residual + LayerNorm(128) + mean pool over 16 frames */
     float pooled[LK_HEAD_DIM];
@@ -1067,14 +1359,14 @@ static float lk_conformer_step_raw(const LKModel *m, LKState *st, const float ch
     }
 
     /* 2. 8x causal Conv2d subsampling -> (64, 5, 1) -> Linear(320 -> 144) */
-    lk_sub0_conv(mel_ft, cs->sub0, m->sub0_w, m->sub0_b, m->fp16, sc->sub0_out);
+    lk_sub0_conv(mel_ft, cs->sub0, m->sub0_w, m->sub0_b, m->dtype, sc->sub0_out);
     lk_sub_dw_pw(&sc->sub0_out[0][0][0], LK_SUB_F1, 4, cs->sub1, m->sub2_w, m->sub2_b, m->sub3_w,
-                 m->sub3_b, m->fp16, sc, sc->sub1_out);
+                 m->sub3_b, m->dtype, sc, sc->sub1_out);
     lk_sub_dw_pw(sc->sub1_out, LK_SUB_F2, 2, cs->sub2, m->sub5_w, m->sub5_b, m->sub6_w, m->sub6_b,
-                 m->fp16, sc, sc->sub2_out);
+                 m->dtype, sc, sc->sub2_out);
 
     float z[LK_D_MODEL];
-    lk_linear_vec(sc->sub2_out, m->lin_w, m->lin_b, LK_D_MODEL, LK_SUB_C * LK_SUB_F3, m->fp16, z);
+    lk_linear_vec(sc->sub2_out, m->lin_w, m->lin_b, LK_D_MODEL, LK_SUB_C * LK_SUB_F3, m->dtype, z);
 
     /* 3. Four Conformer blocks at T=1 */
     for (int l = 0; l < LK_N_LAYERS; l++)
@@ -1083,7 +1375,7 @@ static float lk_conformer_step_raw(const LKModel *m, LKState *st, const float ch
     /* 4. Encoder output projection + LayerNorm -> 16-frame context window */
     float frame_raw[LK_ENC_DIM];
     float frame[LK_ENC_DIM];
-    lk_linear_vec(z, m->enc_out_w, m->enc_out_b, LK_ENC_DIM, LK_D_MODEL, m->fp16, frame_raw);
+    lk_linear_vec(z, m->enc_out_w, m->enc_out_b, LK_ENC_DIM, LK_D_MODEL, m->dtype, frame_raw);
     lk_layernorm_1d(frame_raw, m->norm_w, m->norm_b, LK_ENC_DIM, frame);
 
     memcpy(sc->win[0], cs->ctx[0], (LK_N_CTX - 1) * LK_ENC_DIM * sizeof(float));
@@ -1092,7 +1384,7 @@ static float lk_conformer_step_raw(const LKModel *m, LKState *st, const float ch
     cs->step++;
 
     /* 5. Classifier head */
-    return lk_head_forward(m, sc);
+    return lk_head_forward(m, cs, sc);
 }
 
 /* ---- Streaming 80 ms Step ---- */
@@ -1120,6 +1412,14 @@ static void lk_state_reset_warm(const LKModel *m, LKState *st) {
 
 static inline bool lk_buffer_is_lkww(const uint8_t *buf, size_t len) {
     return buf && len >= 4u && lk_rd_u32(buf) == LKWW_MAGIC;
+}
+
+static inline const char *lk_dtype_name(LKDtype dt) {
+    if (dt == LK_DTYPE_INT8)
+        return "int8";
+    if (dt == LK_DTYPE_FP16)
+        return "fp16";
+    return "fp32";
 }
 
 static void lk_model_free(LKModel *m) {
@@ -1152,11 +1452,16 @@ static int lk_model_load_owned_buffer(LKModel *m, uint8_t *owned_buf, size_t len
     uint32_t payload_bytes = lk_rd_u32(owned_buf + 12);
     uint64_t want_fnv = lk_rd_u64(owned_buf + 16);
 
-    if (magic != LKWW_MAGIC || version != LKWW_VERSION || (flags & ~LKWW_FLAG_FP16) != 0u ||
-        (size_t)payload_bytes != len - LKWW_HDR_BYTES) {
+    const uint32_t known_flags = LKWW_FLAG_FP16 | LKWW_FLAG_INT8;
+    if (magic != LKWW_MAGIC || version != LKWW_VERSION || (flags & ~known_flags) != 0u ||
+        (flags & known_flags) == known_flags || (size_t)payload_bytes != len - LKWW_HDR_BYTES) {
         free(owned_buf);
         return -1;
     }
+
+    LKDtype dt = (flags & LKWW_FLAG_INT8)
+                     ? LK_DTYPE_INT8
+                     : ((flags & LKWW_FLAG_FP16) ? LK_DTYPE_FP16 : LK_DTYPE_FP32);
 
     uint16_t dims[16];
     for (int i = 0; i < 16; i++)
@@ -1194,8 +1499,7 @@ static int lk_model_load_owned_buffer(LKModel *m, uint8_t *owned_buf, size_t len
         return -1;
     }
 
-    bool fp16 = (flags & LKWW_FLAG_FP16) != 0u;
-    size_t elem_sz = fp16 ? 2u : 4u;
+    size_t elem_sz = (dt == LK_DTYPE_INT8) ? 1u : ((dt == LK_DTYPE_FP16) ? 2u : 4u);
     const uint8_t *cur = payload;
     const uint8_t *end = payload + payload_bytes;
 
@@ -1207,85 +1511,93 @@ static int lk_model_load_owned_buffer(LKModel *m, uint8_t *owned_buf, size_t len
         (dst) = (const float *)_p;                                                                 \
     } while (0)
 
-#define TAKE_MAT(dst, count)                                                                       \
+#define TAKE_MAT(dst, rows, cols)                                                                  \
     do {                                                                                           \
-        const uint8_t *_p = lk_take(&cur, end, (size_t)(count) * elem_sz, elem_sz);                \
+        const uint8_t *_p = lk_take(&cur, end, (size_t)(rows) * (size_t)(cols) * elem_sz, elem_sz); \
         if (!_p)                                                                                   \
             goto fail;                                                                             \
         (dst).data = _p;                                                                           \
-        if (!lk_check_mat_finite((dst), (size_t)(count), fp16))                                    \
+        if (dt == LK_DTYPE_INT8) {                                                                 \
+            const uint8_t *_s = lk_take(&cur, end, (size_t)(rows) * sizeof(float), 4u);            \
+            if (!_s)                                                                               \
+                goto fail;                                                                         \
+            (dst).scales = (const float *)_s;                                                      \
+        } else {                                                                                   \
+            (dst).scales = NULL;                                                                   \
+        }                                                                                          \
+        if (!lk_check_mat_valid((dst), (size_t)(rows), (size_t)(cols), dt))                        \
             goto fail;                                                                             \
     } while (0)
 
     TAKE_F32(m->fb, LK_N_MELS * LK_N_BINS);
 
-    TAKE_MAT(m->sub0_w, LK_SUB_C * 9);
+    TAKE_MAT(m->sub0_w, LK_SUB_C, 9);
     TAKE_F32(m->sub0_b, LK_SUB_C);
-    TAKE_MAT(m->sub2_w, LK_SUB_C * 9);
+    TAKE_MAT(m->sub2_w, LK_SUB_C, 9);
     TAKE_F32(m->sub2_b, LK_SUB_C);
-    TAKE_MAT(m->sub3_w, LK_SUB_C * LK_SUB_C);
+    TAKE_MAT(m->sub3_w, LK_SUB_C, LK_SUB_C);
     TAKE_F32(m->sub3_b, LK_SUB_C);
-    TAKE_MAT(m->sub5_w, LK_SUB_C * 9);
+    TAKE_MAT(m->sub5_w, LK_SUB_C, 9);
     TAKE_F32(m->sub5_b, LK_SUB_C);
-    TAKE_MAT(m->sub6_w, LK_SUB_C * LK_SUB_C);
+    TAKE_MAT(m->sub6_w, LK_SUB_C, LK_SUB_C);
     TAKE_F32(m->sub6_b, LK_SUB_C);
-    TAKE_MAT(m->lin_w, LK_D_MODEL * LK_SUB_C * LK_SUB_F3);
+    TAKE_MAT(m->lin_w, LK_D_MODEL, LK_SUB_C * LK_SUB_F3);
     TAKE_F32(m->lin_b, LK_D_MODEL);
 
     for (int l = 0; l < LK_N_LAYERS; l++) {
         LKBlockWeights *bw = &m->blocks[l];
         TAKE_F32(bw->ff1_ln_w, LK_D_MODEL);
         TAKE_F32(bw->ff1_ln_b, LK_D_MODEL);
-        TAKE_MAT(bw->ff1_w1, LK_FF_DIM * LK_D_MODEL);
+        TAKE_MAT(bw->ff1_w1, LK_FF_DIM, LK_D_MODEL);
         TAKE_F32(bw->ff1_b1, LK_FF_DIM);
-        TAKE_MAT(bw->ff1_w2, LK_D_MODEL * LK_FF_DIM);
+        TAKE_MAT(bw->ff1_w2, LK_D_MODEL, LK_FF_DIM);
         TAKE_F32(bw->ff1_b2, LK_D_MODEL);
 
         TAKE_F32(bw->ln_att_w, LK_D_MODEL);
         TAKE_F32(bw->ln_att_b, LK_D_MODEL);
-        TAKE_MAT(bw->qkv_w, 3 * LK_D_MODEL * LK_D_MODEL);
+        TAKE_MAT(bw->qkv_w, 3 * LK_D_MODEL, LK_D_MODEL);
         TAKE_F32(bw->qkv_b, 3 * LK_D_MODEL);
-        TAKE_MAT(bw->o_w, LK_D_MODEL * LK_D_MODEL);
+        TAKE_MAT(bw->o_w, LK_D_MODEL, LK_D_MODEL);
         TAKE_F32(bw->o_b, LK_D_MODEL);
 
         TAKE_F32(bw->ln_conv_w, LK_D_MODEL);
         TAKE_F32(bw->ln_conv_b, LK_D_MODEL);
-        TAKE_MAT(bw->pw1_w, 2 * LK_D_MODEL * LK_D_MODEL);
+        TAKE_MAT(bw->pw1_w, 2 * LK_D_MODEL, LK_D_MODEL);
         TAKE_F32(bw->pw1_b, 2 * LK_D_MODEL);
         TAKE_F32(bw->dw_w, LK_D_MODEL * LK_CONV_K);
         TAKE_F32(bw->dw_b, LK_D_MODEL);
         TAKE_F32(bw->conv_norm_w, LK_D_MODEL);
         TAKE_F32(bw->conv_norm_b, LK_D_MODEL);
-        TAKE_MAT(bw->pw2_w, LK_D_MODEL * LK_D_MODEL);
+        TAKE_MAT(bw->pw2_w, LK_D_MODEL, LK_D_MODEL);
         TAKE_F32(bw->pw2_b, LK_D_MODEL);
 
         TAKE_F32(bw->ff2_ln_w, LK_D_MODEL);
         TAKE_F32(bw->ff2_ln_b, LK_D_MODEL);
-        TAKE_MAT(bw->ff2_w1, LK_FF_DIM * LK_D_MODEL);
+        TAKE_MAT(bw->ff2_w1, LK_FF_DIM, LK_D_MODEL);
         TAKE_F32(bw->ff2_b1, LK_FF_DIM);
-        TAKE_MAT(bw->ff2_w2, LK_D_MODEL * LK_FF_DIM);
+        TAKE_MAT(bw->ff2_w2, LK_D_MODEL, LK_FF_DIM);
         TAKE_F32(bw->ff2_b2, LK_D_MODEL);
 
         TAKE_F32(bw->ln_out_w, LK_D_MODEL);
         TAKE_F32(bw->ln_out_b, LK_D_MODEL);
     }
 
-    TAKE_MAT(m->enc_out_w, LK_ENC_DIM * LK_D_MODEL);
+    TAKE_MAT(m->enc_out_w, LK_ENC_DIM, LK_D_MODEL);
     TAKE_F32(m->enc_out_b, LK_ENC_DIM);
     TAKE_F32(m->norm_w, LK_ENC_DIM);
     TAKE_F32(m->norm_b, LK_ENC_DIM);
 
     for (int s = 0; s < LK_HEAD_CONVS; s++) {
         int cin = (s == 0) ? LK_ENC_DIM : LK_HEAD_DIM;
-        TAKE_MAT(m->head_conv_w[s], LK_HEAD_DIM * 3 * cin);
+        TAKE_MAT(m->head_conv_w[s], LK_HEAD_DIM, 3 * cin);
         TAKE_F32(m->head_conv_b[s], LK_HEAD_DIM);
         TAKE_F32(m->head_ln_w[s], LK_N_CTX * LK_HEAD_DIM);
         TAKE_F32(m->head_ln_b[s], LK_N_CTX * LK_HEAD_DIM);
     }
 
-    TAKE_MAT(m->head_attn_in_w, 3 * LK_HEAD_DIM * LK_HEAD_DIM);
+    TAKE_MAT(m->head_attn_in_w, 3 * LK_HEAD_DIM, LK_HEAD_DIM);
     TAKE_F32(m->head_attn_in_b, 3 * LK_HEAD_DIM);
-    TAKE_MAT(m->head_attn_out_w, LK_HEAD_DIM * LK_HEAD_DIM);
+    TAKE_MAT(m->head_attn_out_w, LK_HEAD_DIM, LK_HEAD_DIM);
     TAKE_F32(m->head_attn_out_b, LK_HEAD_DIM);
     TAKE_F32(m->head_attn_norm_w, LK_HEAD_DIM);
     TAKE_F32(m->head_attn_norm_b, LK_HEAD_DIM);
@@ -1300,7 +1612,7 @@ static int lk_model_load_owned_buffer(LKModel *m, uint8_t *owned_buf, size_t len
 
     m->owned_buf = owned_buf;
     m->owned_len = len;
-    m->fp16 = fp16;
+    m->dtype = dt;
     m->mel_floor = mel_floor;
     m->mel_offset = mel_offset;
     m->mel_scale = mel_scale;
