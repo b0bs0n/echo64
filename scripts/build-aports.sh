@@ -81,7 +81,7 @@ pkg_inputs() {
 	case "$1" in
 		echo64-keys) echo "aports/echo64-keys keys" ;;
 		echo64-firmware-mt7663) echo "aports/echo64-firmware-mt7663" ;;
-		echo64-base) echo "aports/echo64-base scripts/reboot-bootloader-arm64.S" ;;
+		echo64-base) echo "aports/echo64-base flasher/echo64_boards.h scripts/reboot-bootloader-arm64.S" ;;
 		echo64-bluetooth) echo "aports/echo64-bluetooth" ;;
 		echo64-debug) echo "aports/echo64-debug" ;;
 		echo64-dsp) echo "aports/echo64-dsp dsp" ;;

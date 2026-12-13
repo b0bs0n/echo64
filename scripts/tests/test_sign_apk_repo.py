@@ -79,8 +79,19 @@ class TestApkStreams(unittest.TestCase):
         keys = self.dir / "keys"
         keys.mkdir()
         (keys / "k.rsa.pub").write_bytes(b"PUB")
-        good = self.apk("echo64-keys-1-r0.apk", SIG, CTRL, tar_gz({"etc/apk/keys/k.rsa.pub": b"PUB"}))
+        good = self.apk(
+            "echo64-keys-1-r0.apk",
+            SIG,
+            CTRL,
+            tar_gz({"etc/apk/keys/k.rsa.pub": b"PUB", "etc/apk/repositories.d/echo64.list": b"https://example/apk\n"}),
+        )
         sign.verify_echo64_keys_apk([good], keys)
+
+        good.write_bytes(
+            SIG + CTRL + tar_gz({"etc/apk/keys/k.rsa.pub": b"PUB", "usr/sbin/backdoor": b"x"})
+        )
+        with self.assertRaisesRegex(ValueError, "unexpected entry"):
+            sign.verify_echo64_keys_apk([good], keys)
 
         good.write_bytes(SIG + CTRL + tar_gz({"etc/apk/keys/k.rsa.pub": b"EVIL"}))
         with self.assertRaises(ValueError):

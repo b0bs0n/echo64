@@ -73,8 +73,12 @@ def resign_apk(apk_path: Path, privkey: str, pubkey_name: str) -> None:
             os.unlink(tmp_ctrl)
 
     tmp_out = apk_path.with_suffix(".apk.tmp")
-    tmp_out.write_bytes(signed_ctrl + data_gz)
-    tmp_out.replace(apk_path)
+    try:
+        tmp_out.write_bytes(signed_ctrl + data_gz)
+        tmp_out.replace(apk_path)
+    except BaseException:
+        tmp_out.unlink(missing_ok=True)
+        raise
 
 
 def _reject_apk_scripts(apk_path: Path, ctrl_tar_bytes: bytes) -> None:
@@ -108,10 +112,12 @@ def verify_echo64_keys_apk(apks: list[Path], expected_keys_dir: Path) -> None:
     with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as tf:
         for member in tf.getmembers():
             norm = member.name.removeprefix("./")
-            if not norm.startswith("etc/apk/keys/"):
-                continue
             if member.isdir():
                 continue
+            if norm == "etc/apk/repositories.d/echo64.list" and member.isfile():
+                continue
+            if not norm.startswith("etc/apk/keys/"):
+                raise ValueError(f"{key_apks[0]}: unexpected entry in keys apk: {norm}")
             if not member.isfile():
                 raise ValueError(f"{key_apks[0]}: non-regular entry under etc/apk/keys/: {norm}")
             fname = norm[len("etc/apk/keys/"):]
