@@ -748,7 +748,11 @@ static int e64_xz_decompress(const uint8_t *in, size_t in_len, uint8_t *out, siz
                                         dir |= 1u;
                                     }
                                 }
-                                r0 += (dir << 4) + rc_rev(&rc, pr->align, 4);
+                                uint64_t r64 =
+                                    (uint64_t)r0 + ((uint64_t)dir << 4) + rc_rev(&rc, pr->align, 4);
+                                if (r64 >= dp)
+                                    goto fail;
+                                r0 = (uint32_t)r64;
                             }
                         }
                     } else {
@@ -904,7 +908,11 @@ static int e64_run_argv(const char *const *argv) {
         _exit(127);
     }
     int st = 0;
-    return (waitpid(pid, &st, 0) > 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : -1;
+    pid_t r;
+    do {
+        r = waitpid(pid, &st, 0);
+    } while (r < 0 && errno == EINTR);
+    return (r > 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : -1;
 #endif
 }
 
@@ -982,9 +990,13 @@ static int e64_fetch_release_file(const char *ws_dir, const char *fn, uint8_t **
     if (!fd)
         return e64_err(err, cap, "cannot read %s", fn);
     e64_sha256_hex(fd, fl, act);
-    if (strcmp(act, exp) || e64_atomic_write(fp, fd, fl, err, cap) < 0) {
+    if (strcmp(act, exp) != 0) {
         free(fd);
-        return err[0] ? -1 : e64_err(err, cap, "checksum mismatch for %s", fn);
+        return e64_err(err, cap, "checksum mismatch for %s", fn);
+    }
+    if (e64_atomic_write(fp, fd, fl, err, cap) < 0) {
+        free(fd);
+        return -1;
     }
     *out = fd;
     *len = fl;
@@ -1208,18 +1220,27 @@ static int patch_uboot_dtb(const uint8_t *dtb, size_t dlen, const e64_board_t *b
         uint32_t tag = be32(dtb + pos);
         pos += 4;
         if (tag == 1) {
+            const uint8_t *nul = (const uint8_t *)memchr(dtb + pos, 0, end - pos);
+            if (!nul)
+                return -1;
             const char *nm = (const char *)(dtb + pos);
             if (!p_end && !p_dep && !strncmp(nm, "pinctrl", 7))
                 p_dep = d + 1;
             d++;
-            pos = (pos + strlen(nm) + 4u) & ~3u;
+            pos = ((size_t)(nul - dtb) + 4u) & ~3u;
         } else if (tag == 2) {
+            if (!d)
+                return -1;
             if (p_dep == d && !p_end)
                 p_end = t0;
             d--;
         } else if (tag == 3) {
+            if (pos + 8 > end)
+                return -1;
             uint32_t pl = be32(dtb + pos), no = be32(dtb + pos + 4);
             pos += 8;
+            if (no >= h.sz_str || pos + pl > end || !memchr(st + no, 0, h.sz_str - no))
+                return -1;
             const char *pn = (const char *)(st + no);
             if ((!strcmp(pn, "phandle") || !strcmp(pn, "linux,phandle")) && pl == 4 &&
                 be32(dtb + pos) > max_ph)
@@ -1230,6 +1251,8 @@ static int patch_uboot_dtb(const uint8_t *dtb, size_t dlen, const e64_board_t *b
             pos = (pos + pl + 3u) & ~3u;
         } else if (tag == 9)
             break;
+        else if (tag != 4)
+            return -1;
     }
     if (!p_end || d)
         return -1;
@@ -1364,7 +1387,11 @@ static int e64_prepare_uboot_from_stock(const uint8_t *stock, size_t slen, const
     }
     memcpy(pay + b->hook_call_off, b->hook_call_new, 4);
     memset(pay + b->hook_off, 0, b->hook_slot_len);
-    e64_hex_decode(b->hook_blob_hex, pay + b->hook_off, b->hook_slot_len);
+    if (e64_hex_decode(b->hook_blob_hex, pay + b->hook_off, b->hook_slot_len) < 0) {
+        free(pay);
+        free(shd);
+        return e64_err(err, cap, "invalid hook blob");
+    }
     bool dok = false;
     for (size_t off = 900000; off + 40 <= b->payload_len && !dok; off++)
         if (!memcmp(pay + off, FIT_MAGIC, 4)) {
@@ -1385,13 +1412,31 @@ static int e64_prepare_uboot_from_stock(const uint8_t *stock, size_t slen, const
     size_t rl = 0;
     for (size_t i = 0; i < hn_vl;) {
         if (i + 16 <= hn_vl && !memcmp(stock + hn_vo + i, "/images/kernel-1", 16)) {
+            if (rl + 24 > sizeof(rep)) {
+                free(pay);
+                free(shd);
+                return e64_err(err, cap, "hashed-nodes overflow");
+            }
             memcpy(rep + rl, "/images/archive/kernel-1", 24);
             rl += 24;
             i += 16;
-        } else
+        } else {
+            if (rl + 1 > sizeof(rep)) {
+                free(pay);
+                free(shd);
+                return e64_err(err, cap, "hashed-nodes overflow");
+            }
             rep[rl++] = stock[hn_vo + i++];
+        }
     }
     size_t hrl = (12u + rl + 3u) & ~3u, w = k_e, send = sh.off_s + sh.sz_s;
+    size_t final_len = k_e + 12u + (d_ts - k_s) + (k_e - d_te) + 8u + (hn_ts - k_e) + hrl +
+                       (send - hn_te) + (sh.total - sh.off_str);
+    if (d_ts < k_s || d_te > k_e || hn_te > send || ((final_len + 4095u) & ~4095u) > E64_UBOOT_SIZE) {
+        free(pay);
+        free(shd);
+        return e64_err(err, cap, "shadowed FIT exceeds slot");
+    }
     put_be32(hn_raw, 3);
     put_be32(hn_raw + 4, (uint32_t)rl);
     memcpy(hn_raw + 8, stock + hn_ts + 8, 4);
@@ -1746,14 +1791,18 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
     (*pl)->Release(pl);
     if (!f->dev)
         return -1;
-    if ((*f->dev)->USBDeviceOpen(f->dev) == KERN_SUCCESS) {
+    bool dev_open = ((*f->dev)->USBDeviceOpen(f->dev) == KERN_SUCCESS);
+    if (dev_open) {
         IOUSBConfigurationDescriptorPtr cd = NULL;
         if ((*f->dev)->GetConfigurationDescriptorPtr(f->dev, 0, &cd) == KERN_SUCCESS && cd)
             (*f->dev)->SetConfiguration(f->dev, cd->bConfigurationValue);
     }
     IOUSBFindInterfaceRequest req = {0xff, 0x42, 0x03, kIOUSBFindInterfaceDontCare};
     if ((*f->dev)->CreateInterfaceIterator(f->dev, &req, &iit) != KERN_SUCCESS) {
+        if (dev_open)
+            (*f->dev)->USBDeviceClose(f->dev);
         (*f->dev)->Release(f->dev);
+        f->dev = NULL;
         return -1;
     }
     uif = IOIteratorNext(iit);
@@ -1764,7 +1813,10 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
         !ipl) {
         if (uif)
             IOObjectRelease(uif);
+        if (dev_open)
+            (*f->dev)->USBDeviceClose(f->dev);
         (*f->dev)->Release(f->dev);
+        f->dev = NULL;
         return -1;
     }
     IOObjectRelease(uif);
@@ -1772,9 +1824,14 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
                            (LPVOID *)&f->intf);
     (*ipl)->Release(ipl);
     if (!f->intf || (*f->intf)->USBInterfaceOpen(f->intf) != KERN_SUCCESS) {
-        if (f->intf)
+        if (f->intf) {
             (*f->intf)->Release(f->intf);
+            f->intf = NULL;
+        }
+        if (dev_open)
+            (*f->dev)->USBDeviceClose(f->dev);
         (*f->dev)->Release(f->dev);
+        f->dev = NULL;
         return -1;
     }
     UInt8 nep = 0;
@@ -1793,7 +1850,11 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
     if (!f->pin || !f->pout) {
         (*f->intf)->USBInterfaceClose(f->intf);
         (*f->intf)->Release(f->intf);
+        f->intf = NULL;
+        if (dev_open)
+            (*f->dev)->USBDeviceClose(f->dev);
         (*f->dev)->Release(f->dev);
+        f->dev = NULL;
         return -1;
     }
     return 1;
@@ -2559,7 +2620,7 @@ static int e64_gadget_exec(e64_gadget_t *g, const char *cmd, int to_s, char *out
         fr, fl,
         "printf '__E64%%s_%%s__\\n' B '%s'; (\n%s\n); __rc=$?; printf '\\n__E64%%s_%%s_%%d__\\n' E '%s' \"$__rc\"\n",
         nc, cmd, nc);
-    int wr = gad_write(g, fr, (size_t)n);
+    int wr = (n > 0 && (size_t)n < fl) ? gad_write(g, fr, (size_t)n) : -1;
     free(fr);
     if (wr < 0 || read_until(g, beg, to_s, NULL, 0) < 0 ||
         read_until(g, endp, to_s, out, ocap) < 0 || read_until(g, "__", 10, rcb, sizeof(rcb)) < 0)
@@ -2631,11 +2692,23 @@ static e64_gadget_t *e64_ssh_connect(const char *target, const char *key_path, i
         int cl = snprintf(cmdl, sizeof(cmdl),
                           "ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 "
                           "-o ServerAliveCountMax=3");
-        if (key_path && *key_path)
+        if (cl > 0 && (size_t)cl < sizeof(cmdl) && key_path && *key_path)
             cl += snprintf(cmdl + cl, sizeof(cmdl) - (size_t)cl, " -i \"%s\"", key_path);
-        if (port > 0)
+        if (cl > 0 && (size_t)cl < sizeof(cmdl) && port > 0)
             cl += snprintf(cmdl + cl, sizeof(cmdl) - (size_t)cl, " -p %s", pstr);
-        snprintf(cmdl + cl, sizeof(cmdl) - (size_t)cl, " -- %s \"%s\"", target, rcmd);
+        int cl_end = (cl > 0 && (size_t)cl < sizeof(cmdl))
+                         ? cl + snprintf(cmdl + cl, sizeof(cmdl) - (size_t)cl, " -- %s \"%s\"",
+                                         target, rcmd)
+                         : (int)sizeof(cmdl);
+        if (cl_end <= 0 || (size_t)cl_end >= sizeof(cmdl)) {
+            CloseHandle(in_rd);
+            CloseHandle(out_wr);
+            CloseHandle(in_wr);
+            CloseHandle(out_rd);
+            free(g);
+            e64_err(err, cap, "SSH command line too long");
+            return NULL;
+        }
         STARTUPINFOA si;
         PROCESS_INFORMATION pi;
         memset(&si, 0, sizeof(si));
@@ -3042,6 +3115,59 @@ static void derive_host(const char *nm, char out[64]) {
     out[o] = '\0';
 }
 
+static int check_country_code(char cc[8]) {
+    if (!cc[0])
+        return 0;
+    if (strlen(cc) != 2 || !isalpha((unsigned char)cc[0]) || !isalpha((unsigned char)cc[1]))
+        return -1;
+    cc[0] = (char)toupper((unsigned char)cc[0]);
+    cc[1] = (char)toupper((unsigned char)cc[1]);
+    return 0;
+}
+
+static int build_world_packages(const char *board_name, const char *pkgs, char *world, size_t cap) {
+    world[0] = '\0';
+    if (!pkgs || !*pkgs)
+        return 0;
+    int wl = snprintf(world, cap, "echo64-board-%s\n", board_name);
+    if (wl <= 0 || (size_t)wl >= cap)
+        return -1;
+    bool tok_start = true;
+    int n_tok = 0;
+    for (const char *p = pkgs; *p; p++) {
+        if (*p == ',') {
+            if (!tok_start) {
+                if ((size_t)wl + 2u >= cap)
+                    return -1;
+                world[wl++] = '\n';
+                tok_start = true;
+            }
+            continue;
+        }
+        if (tok_start) {
+            if (!isalnum((unsigned char)*p))
+                return -1;
+            tok_start = false;
+            n_tok++;
+        } else if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_' && *p != '.' &&
+                   *p != '+') {
+            return -1;
+        }
+        if ((size_t)wl + 2u >= cap)
+            return -1;
+        world[wl++] = *p;
+    }
+    if (!n_tok)
+        return -1;
+    if (!tok_start) {
+        if ((size_t)wl + 1u >= cap)
+            return -1;
+        world[wl++] = '\n';
+    }
+    world[wl] = '\0';
+    return 0;
+}
+
 static int check_host(const char *h) {
     size_t n = strlen(h);
     if (!n || n > 63 || h[0] == '-' || h[n - 1] == '-')
@@ -3340,8 +3466,13 @@ static int run_backup(const char *ws, const e64_board_t *b, e64_gadget_t *g, con
         fprintf(stderr, "[backup] Pulling %s (%llu B)...\n", v->name, (unsigned long long)sz);
         if (e64_gadget_pull_file(g, v->dev, sz, fp, sha, err, cap) < 0)
             return -1;
-        ml += snprintf(mf + ml, sizeof(mf) - (size_t)ml, "vol=%s|%s.orig.img|%llu|%s\n", v->name,
-                       v->name, (unsigned long long)sz, sha);
+        if (ml > 0 && (size_t)ml < sizeof(mf)) {
+            int add = snprintf(mf + ml, sizeof(mf) - (size_t)ml, "vol=%s|%s.orig.img|%llu|%s\n",
+                               v->name, v->name, (unsigned long long)sz, sha);
+            if (add < 0 || (size_t)ml + (size_t)add >= sizeof(mf))
+                return e64_err(err, cap, "backup manifest too large");
+            ml += add;
+        }
         if (!strcmp(v->name, "uboot_a"))
             *ub_ok = true;
     }
@@ -3465,20 +3596,13 @@ static int exec_install(cli_opts_t *o, bool wiz, char *err, size_t cap) {
     }
     snprintf(sfn, sizeof(sfn), "system-%s-%s.sqfs", b->name,
              o->pkgs[0] ? "base" : (o->profile[0] ? o->profile : "techo5"));
-    if (o->pkgs[0]) {
-        int wl = snprintf(world, sizeof(world), "echo64-board-%s\n", b->name);
-        for (const char *p = o->pkgs; *p && wl < (int)sizeof(world) - 2; p++) {
-            if (*p == ',')
-                world[wl++] = '\n';
-            else if (isalnum((unsigned char)*p) || *p == '-' || *p == '_' || *p == '.' || *p == '+')
-                world[wl++] = *p;
-            else {
-                e64_err(err, cap, "invalid package name in --packages");
-                goto out;
-            }
-        }
-        world[wl++] = '\n';
-        world[wl] = '\0';
+    if (build_world_packages(b->name, o->pkgs, world, sizeof(world)) < 0) {
+        e64_err(err, cap, "invalid package name in --packages");
+        goto out;
+    }
+    if (check_country_code(o->wifi_cc) < 0) {
+        e64_err(err, cap, "invalid --wifi-country (expected 2-letter ISO code)");
+        goto out;
     }
     if (load_fit(o->ws_dir, b, o->boot_path, &fit, &fl, err, cap) < 0)
         goto out;
@@ -3771,26 +3895,19 @@ static int exec_migrate(cli_opts_t *o, char *err, size_t cap) {
     const e64_board_t *b = &E64_BOARDS[0];
     uint8_t *fit = NULL, *sqfs = NULL, *orig_ub = NULL, *nand_ub = NULL, *ram_ub = NULL,
             *ubb = NULL;
-    char *skeys = NULL, sfn[64], world[512] = "", bdir[1024] = "", orig_p[1100], pat_p[1100],
-         mf_p[1100], osha[65] = "", psha[65] = "";
+    char *skeys = NULL, sfn[64], world[512] = "", bdir[1152] = "", orig_p[1216], pat_p[1216],
+         mf_p[1216], osha[65] = "", psha[65] = "";
     size_t fl = 0, sl = 0, ubl = 0, ul = 0;
     int ret = -1;
     e64_gadget_t *g = NULL;
 
-    if (o->pkgs[0]) {
-        int wl = snprintf(world, sizeof(world), "echo64-board-cannoli\n");
-        for (const char *p = o->pkgs; *p && wl < (int)sizeof(world) - 2; p++) {
-            if (*p == ',')
-                world[wl++] = '\n';
-            else if (isalnum((unsigned char)*p) || *p == '-' || *p == '_' || *p == '.' || *p == '+')
-                world[wl++] = *p;
-            else {
-                e64_err(err, cap, "invalid package name in --packages");
-                goto out;
-            }
-        }
-        world[wl++] = '\n';
-        world[wl] = '\0';
+    if (build_world_packages("cannoli", o->pkgs, world, sizeof(world)) < 0) {
+        e64_err(err, cap, "invalid package name in --packages");
+        goto out;
+    }
+    if (check_country_code(o->wifi_cc) < 0) {
+        e64_err(err, cap, "invalid --wifi-country (expected 2-letter ISO code)");
+        goto out;
     }
     if (o->ssh_key_path[0]) {
         size_t kl = 0;
@@ -4069,10 +4186,15 @@ static int run_wizard(cli_opts_t *o, char *err, size_t cap) {
         for (int i = 0; i < 7; i++)
             fprintf(stderr, "  %d) %s\n", i + 1, P[i]);
         ask("Select numbers (e.g. 1,2,4)", "1,2,3,4", false, a, sizeof(a));
+        bool picked[7] = {false};
         for (size_t l = 0, k = 0; a[k]; k++)
-            if (a[k] >= '1' && a[k] <= '7')
-                l += (size_t)snprintf(o->pkgs + l, sizeof(o->pkgs) - l, "%s%s", l ? "," : "",
-                                      P[a[k] - '1']);
+            if (a[k] >= '1' && a[k] <= '7' && !picked[a[k] - '1']) {
+                picked[a[k] - '1'] = true;
+                int add = snprintf(o->pkgs + l, sizeof(o->pkgs) - l, "%s%s", l ? "," : "",
+                                   P[a[k] - '1']);
+                if (add > 0 && l + (size_t)add < sizeof(o->pkgs))
+                    l += (size_t)add;
+            }
     } else
         snprintf(o->profile, sizeof(o->profile), "techo5");
     ask("Wi-Fi (1 = reuse /data Wi-Fi, 2 = configure new)", "1", false, a, sizeof(a));
@@ -4133,14 +4255,22 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         bool hit = false;
         for (int s = 0; SF[s].f; s++)
-            if (!strcmp(a, SF[s].f) && i + 1 < argc) {
+            if (!strcmp(a, SF[s].f)) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "error: %s requires a value\n", a);
+                    return 2;
+                }
                 snprintf(SF[s].d, SF[s].c, "%s", argv[++i]);
                 hit = true;
                 break;
             }
         if (hit)
             continue;
-        if ((!strcmp(a, "--ssh-port") || !strcmp(a, "-p")) && i + 1 < argc) {
+        if (!strcmp(a, "--ssh-port") || !strcmp(a, "-p")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: %s requires a value\n", a);
+                return 2;
+            }
             o.ssh_port = atoi(argv[++i]);
             continue;
         }
@@ -4246,6 +4376,10 @@ int main(int argc, char **argv) {
             return 1;
         }
         return 0;
+    }
+    if (strcmp(o.cmd, "ramboot") && strcmp(o.cmd, "rescue") && strcmp(o.cmd, "backup")) {
+        fprintf(stderr, "error: unknown command '%s'\n", o.cmd);
+        return 2;
     }
     const e64_board_t *b = e64_find_board(o.board_arg);
     if (!b) {

@@ -179,6 +179,14 @@ int main(void) {
     ASSERT_STREQ(hn, "kitchen-echo-dot-5");
     ASSERT_TRUE(check_host("kitchen-echo-5") == 0 && check_host("-bad") < 0 &&
                 check_host("BadCaps") < 0);
+    char world[64], cc_ok[8] = "de", cc_bad[8] = "D1";
+    ASSERT_TRUE(build_world_packages("cannoli", "techo5-echod,techo5-airplay2", world,
+                                     sizeof(world)) == 0);
+    ASSERT_STREQ(world, "echo64-board-cannoli\ntecho5-echod\ntecho5-airplay2\n");
+    ASSERT_TRUE(build_world_packages("cannoli", "-badpkg", world, sizeof(world)) < 0);
+    ASSERT_TRUE(build_world_packages("cannoli", "a,b,c", world, 24) < 0);
+    ASSERT_TRUE(check_country_code(cc_ok) == 0 && strcmp(cc_ok, "DE") == 0);
+    ASSERT_TRUE(check_country_code(cc_bad) < 0);
     ASSERT_TRUE(parse_psk("gen", psk) == 0 && strlen(psk) == 44 &&
                 parse_psk("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", psk) < 0);
     ASSERT_TRUE(csv_has("uboot_a", "uboot_a") && !csv_has("uboot_a", "boot_a"));
@@ -455,6 +463,14 @@ int main(void) {
     rb = e64_read_file(p, &rl);
     ASSERT_TRUE(rb && strstr((char *)rb, "echo64-board-cannoli\ntecho5-echod\ntecho5-airplay2\n"));
     free(rb);
+
+    /* Unknown command must fail immediately without attempting release fetch or boot */
+    ASSERT_TRUE(system("./echo64 nonexistent-cmd --board cannoli >/dev/null 2>&1") != 0);
+    snprintf(
+        cmd, sizeof(cmd),
+        "E64_MOCK_DIR='%s' ./echo64 --dir '%s' --mock install --board cannoli --boot '%s' --system '%s' --wifi-reuse --wifi-country \"US';bad\" --yes >/dev/null 2>&1",
+        mdir, ws, fitp, sqfsp);
+    ASSERT_TRUE(system(cmd) != 0);
 
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", td);
     if (system(cmd)) {
