@@ -96,13 +96,6 @@ static double fl_geom_max_spacing(const FLGeometry *g) {
     return d_max;
 }
 
-static inline double fl_ang_dist_deg(double a_deg, double b_deg) {
-    double d = fmod(a_deg - b_deg + 180.0, 360.0);
-    if (d < 0.0)
-        d += 360.0;
-    return d - 180.0;
-}
-
 static void fl_steering_vec(const FLGeometry *g, const double *freqs, int n_freqs, double az_deg,
                             c64 *out) {
     double rad = az_deg * (M_PI / 180.0);
@@ -725,76 +718,8 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
     }
 }
 
-/* ---- Stage 2: Streamlined Multi-Beam microWakeWord + FlushLock ---- */
-/* The pinned Alexa v2 model also scores short soundalikes highly. Check the
- * vowel / sibilant / open vowel sequence on the same beam, using only
- * features already computed by the streaming frontend. No lookahead. */
+/* ---- Streaming multi-beam microWakeWord ---- */
 typedef struct {
-    float low, mid, high;
-} FLBands;
-
-typedef struct {
-    FLBands history[64];
-    unsigned head;
-} FLVerifier;
-
-/* Match the checkpoint pinned in techo5-models. FNV-1a is a selector only.
- * Other words and future frontend calibrations use the normal scorer. */
-static bool fl_is_alexa_v2(const uint8_t *model, uint32_t len) {
-    if (len != 55856)
-        return false;
-    uint32_t hash = 2166136261u;
-    for (uint32_t i = 0; i < len; i++)
-        hash = (hash ^ model[i]) * 16777619u;
-    return hash == 0x3d50a334u;
-}
-
-static void fl_band_step(FLVerifier *v, const uint16_t *f) {
-    unsigned low = 0, mid = 0, high = 0;
-    for (int i = 0; i < 9; i++)
-        low += f[i];
-    for (int i = 9; i < 19; i++)
-        mid += f[i];
-    for (int i = 32; i < 40; i++)
-        high += f[i];
-    v->history[v->head++ & 63] = (FLBands){low / 9.0f, mid / 10.0f, high / 8.0f};
-}
-
-/* Five-hop averages in raw microfrontend units. A final rise concentrated
- * below the mid band suggests a rounded vowel. A weak model candidate
- * needs a distinct earlier vowel as well as a strong final transition.
- * Return a decision score, never a replacement for the live probability. */
-static double fl_verify(const FLVerifier *v, double p) {
-    if (p < 0.03)
-        return 0.0;
-    double vowel = 0, hiss = 0, dip = UINT16_MAX, onset = 0;
-    for (unsigned j = 0; j <= 55; j++) {
-        FLBands z = {0};
-        for (unsigned k = 1; k <= 5; k++) {
-            const FLBands *f = &v->history[(v->head - j - k) & 63];
-            z.mid += f->mid * 0.2f;
-            z.high += f->high * 0.2f;
-            z.low += f->low * 0.2f;
-        }
-        if (j <= 7)
-            vowel = fmax(vowel, 2 * z.mid - z.low);
-        if (j >= 7 && j <= 27) {
-            dip = fmin(dip, z.mid);
-            hiss = fmax(hiss, z.high - z.mid);
-        }
-        if (j >= 26)
-            onset = fmax(onset, z.mid);
-    }
-    double contrast = vowel - dip;
-    if (contrast < 105 || onset < 210 || hiss < 75 || (p < 0.85 && onset < 400))
-        return 0;
-    double support = fmin(contrast / 230, fmin(onset / 310, hiss / 130));
-    return p + (1 - p) * clamp_d(support, 0, 1) * 0.92;
-}
-
-typedef struct {
-    bool verify;
-    FLVerifier verifier[FL_WW_BEAMS];
     int n_beams;
     FLAGC agcs[FL_WW_BEAMS];
     MWWFrontend fe[FL_WW_BEAMS];
@@ -805,22 +730,11 @@ typedef struct {
     int prob_head[FL_WW_BEAMS];
     int prob_cnt[FL_WW_BEAMS];
     double last_p_mean[FL_WW_BEAMS];
-    double last_p_eff[FL_WW_BEAMS];
-    bool last_from_flush[FL_WW_BEAMS];
-    double rms_floor[FL_WW_BEAMS];
-    double feat_floor[FL_WW_BEAMS];
-    int hangover[FL_WW_BEAMS];
-    int64_t step_idx[FL_WW_BEAMS];
-    double last_flush_p[FL_WW_BEAMS];
-    int last_flush_age[FL_WW_BEAMS];
-    uint8_t flush_scratch[MWW_INLINE_VAR_BYTES];
     int sw;
-    int flush_sw;
 } FLWakeBank;
 
 static void fl_ww_clear_stream(FLWakeBank *w) {
     for (int b = 0; b < w->n_beams; b++) {
-        memset(&w->verifier[b], 0, sizeof(FLVerifier));
         fl_agc_reset(&w->agcs[b]);
         mww_frontend_reset(&w->fe[b]);
         mww_instance_reset(&w->inst[b]);
@@ -828,15 +742,7 @@ static void fl_ww_clear_stream(FLWakeBank *w) {
         w->prob_head[b] = 0;
         w->prob_cnt[b] = 0;
         w->last_p_mean[b] = 0.0;
-        w->last_p_eff[b] = 0.0;
-        w->last_from_flush[b] = false;
         memset(w->prob_ring[b], 0, sizeof(w->prob_ring[b]));
-        w->rms_floor[b] = 0.0;
-        w->feat_floor[b] = 0.0;
-        w->hangover[b] = 0;
-        w->step_idx[b] = 0;
-        w->last_flush_p[b] = 0.0;
-        w->last_flush_age[b] = 100;
     }
 }
 
@@ -853,82 +759,16 @@ static void fl_ww_init(FLWakeBank *w, int n_beams) {
     memset(w, 0, sizeof(*w));
     w->n_beams = n_beams;
     w->sw = 8;
-    w->flush_sw = 5;
     for (int b = 0; b < n_beams; b++) {
         fl_agc_init(&w->agcs[b], 0.04, 32.0, -12.0, 1.5e-4, 0.25, 2.0, false);
         mww_frontend_init(&w->fe[b]);
     }
 }
 
-static double fl_ww_flush_probe(FLWakeBank *w, int b, double flush_th) {
-    MWWInstance *inst = &w->inst[b];
-    if (!inst->model || !inst->model->valid)
-        return 0.0;
-    size_t vb = inst->model->total_var_bytes;
-    if (vb == 0 || vb > MWW_INLINE_VAR_BYTES)
-        return 0.0;
-
-    const int flush_k = 12;
-    int sw_f = w->flush_sw;
-    int sw_n = w->sw;
-    memcpy(w->flush_scratch, inst->var_mem, vb);
-
-    double ring[MWW_MAX_SW];
-    memset(ring, 0, sizeof(ring));
-    int cn = w->prob_cnt[b] < sw_f ? w->prob_cnt[b] : sw_f;
-    for (int i = 0; i < cn; i++) {
-        int idx = (w->prob_head[b] - cn + i + sw_n) % sw_n;
-        ring[i] = w->prob_ring[b][idx];
-    }
-    int head = cn % sw_f, cnt = cn;
-    double th_sum = flush_th * (double)sw_f;
-    double best = 0.0, tail_sum = 0.0;
-    int tail_start = flush_k - sw_f + 1;
-
-    for (int k = 1; k <= flush_k; k++) {
-        float pr = mww_instance_invoke_flush_zero(inst, k);
-        ring[head] = (double)pr;
-        head = (head + 1) % sw_f;
-        if (cnt < sw_f)
-            cnt++;
-        if (cnt >= sw_f) {
-            double s = 0.0;
-            for (int j = 0; j < sw_f; j++)
-                s += ring[j];
-            double pm = s / (double)sw_f;
-            if (pm > best)
-                best = pm;
-        }
-        if (k == 6 && best < 0.01 && pr < 0.01f)
-            break;
-        if (k >= tail_start) {
-            tail_sum += (double)pr;
-            if (best < flush_th && (tail_sum + (double)(flush_k - k)) < th_sum)
-                break;
-        }
-    }
-    memcpy(inst->var_mem, w->flush_scratch, vb);
-    return best;
-}
-
-static void fl_ww_step_beam(FLWakeBank *w, int b, const double pcm160[FL_HOP], double th,
-                            double flush_th, bool allow_flush) {
+static void fl_ww_step_beam(FLWakeBank *w, int b, const double pcm160[FL_HOP]) {
     MWWInstance *inst = &w->inst[b];
     if (!inst->model || !inst->model->valid)
         return;
-
-    double hop_e = 0.0;
-    for (int i = 0; i < FL_HOP; i++)
-        hop_e += pcm160[i] * pcm160[i];
-    double hop_rms = sqrt(hop_e / (double)FL_HOP);
-    if (w->rms_floor[b] <= 0.0)
-        w->rms_floor[b] = hop_rms > 1e-5 ? hop_rms : 1e-5;
-    else if (hop_rms < w->rms_floor[b])
-        w->rms_floor[b] = 0.985 * w->rms_floor[b] + 0.015 * hop_rms;
-    else
-        w->rms_floor[b] = 0.997 * w->rms_floor[b] + 0.003 * hop_rms;
-    if (hop_rms > 1.85 * w->rms_floor[b] && hop_rms > 1e-5)
-        w->hangover[b] = 12;
 
     float norm_f[FL_HOP];
     int16_t pcm_s16[FL_HOP];
@@ -941,21 +781,6 @@ static void fl_ww_step_beam(FLWakeBank *w, int b, const double pcm160[FL_HOP], d
     uint16_t feat40[MWW_CHANNELS];
     if (!mww_frontend_feed_160(&w->fe[b], pcm_s16, feat40))
         return;
-
-    if (w->verify)
-        fl_band_step(&w->verifier[b], feat40);
-    uint32_t fsum = 0;
-    for (int c = 0; c < MWW_CHANNELS; c++)
-        fsum += feat40[c];
-    double fmean = (double)fsum * (1.0 / (double)MWW_CHANNELS);
-    if (w->feat_floor[b] <= 0.0)
-        w->feat_floor[b] = fmean;
-    else if (fmean < w->feat_floor[b])
-        w->feat_floor[b] = 0.985 * w->feat_floor[b] + 0.015 * fmean;
-    else
-        w->feat_floor[b] = 0.995 * w->feat_floor[b] + 0.005 * fmean;
-    if (fmean > w->feat_floor[b] + 75.0)
-        w->hangover[b] = 12;
 
     int fc = w->feat_cnt[b];
     memcpy(w->feat_buf[b] + fc * MWW_CHANNELS, feat40, MWW_CHANNELS * sizeof(uint16_t));
@@ -982,33 +807,23 @@ static void fl_ww_step_beam(FLWakeBank *w, int b, const double pcm160[FL_HOP], d
         p_mean = s / (double)sw;
     }
     w->last_p_mean[b] = p_mean;
+}
 
-    double p_eff = p_mean;
-    bool ff = false;
-    if (allow_flush) {
-        int64_t sidx = w->step_idx[b]++;
-        bool active = w->hangover[b] > 0;
-        if (active)
-            w->hangover[b]--;
-        bool hot = (p_raw >= 0.01f) || (w->last_flush_p[b] >= 0.03);
-        if ((active || hot) && p_mean < th && (hot || ((sidx + b) & 1) == 0)) {
-            w->last_flush_p[b] = fl_ww_flush_probe(w, b, flush_th);
-            w->last_flush_age[b] = 0;
-        } else if (w->last_flush_age[b] < 100) {
-            w->last_flush_age[b]++;
-        }
-        if (w->last_flush_age[b] < 2) {
-            double pf = w->last_flush_p[b];
-            double sc = flush_th > 1e-6 ? (th / flush_th) : 1.0;
-            double pfe = (pf >= flush_th) ? pf : (pf * sc);
-            if (pfe > p_eff && p_mean < th) {
-                p_eff = pfe;
-                ff = (pf >= flush_th);
-            }
+/* Each scan beam needs a neighbor or the steered channel to agree.
+ * Use the weaker score of the pair and steer toward the stronger beam. */
+static double fl_consensus(const double p[FL_WW_BEAMS], int *beam) {
+    double best = 0;
+    *beam = 0;
+    for (int b = 0; b < FL_BEAMS; b++) {
+        int next = (b + 1) % FL_BEAMS;
+        int other = p[next] >= p[FL_BEAMS] ? next : FL_BEAMS;
+        double score = fmin(p[b], p[other]);
+        if (score > best) {
+            best = score;
+            *beam = p[b] >= p[other] ? b : other;
         }
     }
-    w->last_p_eff[b] = p_eff;
-    w->last_from_flush[b] = ff;
+    return best;
 }
 
 /* ---- Unified Single-Struct Synchronous Engine State ---- */
@@ -1080,8 +895,6 @@ typedef struct {
     bool ref_ww_active;
     int64_t last_trig_sample;
     int64_t last_ref_wake_sample;
-    int64_t last_ref_near_sample;
-    int nm_streak;
 
     MWWModel *model;
     uint32_t loaded_gen;
@@ -1562,7 +1375,6 @@ int echo_mic_fl_init(uint32_t board_id) {
 
     g_fl.last_trig_sample = -(int64_t)10 * FL_SR;
     g_fl.last_ref_wake_sample = -(int64_t)10 * FL_SR;
-    g_fl.last_ref_near_sample = -(int64_t)10 * FL_SR;
     g_fl.initialized = true;
     return 0;
 }
@@ -1596,7 +1408,6 @@ void echo_mic_fl_unload_model(void) {
         free(g_fl.model);
         g_fl.model = NULL;
     }
-    g_fl.ww.verify = g_fl.ref_ww.verify = false;
     g_fl.loaded_gen = 0;
     g_fl.err_gen = 0;
     g_fl.model_err = false;
@@ -1632,15 +1443,13 @@ void echo_mic_fl_load_model(uint32_t model_gen, uint8_t *owned_buf, uint32_t len
     mww_instance_free(&probe);
 
     int sw = (sliding_window >= 1u && sliding_window <= 32u) ? (int)sliding_window : 8;
-    g_fl.ww.verify = fl_is_alexa_v2(owned_buf, len);
-    g_fl.ref_ww.verify = g_fl.ww.verify;
     g_fl.ww.sw = sw;
-    g_fl.ww.flush_sw = sw < 5 ? sw : 5;
     g_fl.ref_ww.sw = sw;
-    g_fl.ref_ww.flush_sw = sw < 5 ? sw : 5;
 
     fl_ww_bind_model(&g_fl.ww, nm);
     fl_ww_bind_model(&g_fl.ref_ww, nm);
+    g_fl.last_ref_wake_sample = -(int64_t)10 * FL_SR;
+    g_fl.last_trig_sample = -(int64_t)10 * FL_SR;
     if (g_fl.model) {
         mww_model_free(g_fl.model);
         free(g_fl.model);
@@ -1653,8 +1462,8 @@ void echo_mic_fl_load_model(uint32_t model_gen, uint8_t *owned_buf, uint32_t len
 /* Process one synchronous 160-sample (10 ms) step. */
 static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                         const double ref_in[FL_HOP], bool aec_adapt, bool force_lock, bool leveling,
-                        bool wake_en, double wake_th, float out_f32[FL_HOP], bool *from_flush_out,
-                        bool *locked_beam_out, float *trig_score_out, float *live_score_out) {
+                        bool wake_en, double wake_th, float out_f32[FL_HOP], bool *locked_beam_out,
+                        float *trig_score_out, float *live_score_out) {
     /* 1. 80 Hz input HPF + playback reference envelope */
     double mics_hp[FL_HOP * MAX_MICS], ref_hp[FL_HOP];
     fl_hpf_step(&e->hp_mics, mics_in, mics_hp, FL_HOP);
@@ -1998,9 +1807,8 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     memset(e->out_ola + keep, 0, FL_HOP * sizeof(real_t));
     fl_hpf_step(&e->hp_out, target_raw, target_raw, FL_HOP);
 
-    /* 8. Synthesize 8 scan beam time-domain hops & run synchronous microWakeWord + FlushLock */
+    /* 8. Synthesize 8 scan beam time-domain hops & run synchronous microWakeWord */
     bool fired = false;
-    *from_flush_out = false;
     *locked_beam_out = false;
     *trig_score_out = 0.0f;
     *live_score_out = 0.0f;
@@ -2024,180 +1832,49 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         }
 
         double th = (wake_th >= 0.05 && wake_th <= 1.0) ? wake_th : FL_DEFAULT_TH;
-        double fth = clamp_d(th + 0.045, th, 0.999);
 
         for (int b = 0; b < FL_BEAMS; b++)
-            fl_ww_step_beam(&e->ww, b, scan_td[b], th, fth, true);
-        fl_ww_step_beam(&e->ww, FL_BEAMS, target_raw, th, fth, true);
+            fl_ww_step_beam(&e->ww, b, scan_td[b]);
+        fl_ww_step_beam(&e->ww, FL_BEAMS, target_raw);
 
         if (e->ref_rms_ema > 0.0015) {
             if (!e->ref_ww_active) {
                 fl_ww_clear_stream(&e->ref_ww);
                 e->ref_ww_active = true;
             }
-            fl_ww_step_beam(&e->ref_ww, 0, ref_hp, 0.65, 0.72, true);
-            double ref_p = e->ref_ww.last_p_eff[0];
-            if (ref_p >= 0.65 || e->ref_ww.last_p_mean[0] >= 0.60 ||
-                (e->ref_ww.verify && fl_verify(&e->ref_ww.verifier[0], ref_p) >= th))
+            fl_ww_step_beam(&e->ref_ww, 0, ref_hp);
+            if (e->ref_ww.last_p_mean[0] >= fmin(th, 0.60))
                 e->last_ref_wake_sample = sample_cursor;
-            if (e->ref_ww.last_p_eff[0] >= 0.45 || e->ref_ww.last_p_mean[0] >= 0.45)
-                e->last_ref_near_sample = sample_cursor;
         } else {
             e->ref_ww_active = false;
         }
 
-        bool ref_near_veto = (e->ref_rms_ema > 0.002) &&
-                             ((sample_cursor - e->last_ref_near_sample) <= (int64_t)(0.65 * FL_SR));
-        double live_pk = 0.0;
-        if (!ref_near_veto) {
-            if (e->ref_rms_ema > 0.002) {
-                for (int b = 0; b < FL_BEAMS; b++) {
-                    double p0 = e->ww.last_p_mean[b];
-                    double p1 = e->ww.last_p_mean[(b + 1) % FL_BEAMS];
-                    double pm = p0 < p1 ? p0 : p1;
-                    if (pm > live_pk)
-                        live_pk = pm;
-                }
-                if (live_pk >= 0.45) {
-                    if (++e->nm_streak < 2)
-                        live_pk = 0.0;
-                } else {
-                    e->nm_streak = 0;
-                }
-            } else {
-                e->nm_streak = 0;
-                for (int b = 0; b < FL_WW_BEAMS; b++)
-                    if (e->ww.last_p_mean[b] > live_pk)
-                        live_pk = e->ww.last_p_mean[b];
-            }
-        } else {
-            e->nm_streak = 0;
-        }
-        *live_score_out = (float)live_pk;
+        int beam;
+        double score = fl_consensus(e->ww.last_p_mean, &beam);
+        bool veto = sample_cursor - e->last_ref_wake_sample <= (int64_t)(0.65 * FL_SR);
+        *live_score_out = veto ? 0.0f : (float)score;
+        if (!veto && score >= th && sample_cursor - e->last_trig_sample >= FL_SR) {
+            fired = true;
+            e->last_trig_sample = sample_cursor;
+            *locked_beam_out = beam == FL_BEAMS;
+            *trig_score_out = (float)score;
 
-        double scores[FL_WW_BEAMS];
-        for (int b = 0; b < FL_WW_BEAMS; b++) {
-            double p = e->ww.last_p_eff[b];
-            /* Avoid weak retriggers during the request and loud self-playback. */
-            if (e->ww.verify && p < 0.25 && (e->freeze_hops > 220 || e->ref_rms_ema > 0.30))
-                p = 0;
-            scores[b] = e->ww.verify ? fl_verify(&e->ww.verifier[b], p) : p;
-        }
-        int best_b = 0;
-        double best_s = scores[0];
-        double best_scan_s = scores[0];
-        double best_scan_p = e->ww.last_p_eff[0];
-        for (int b = 1; b < FL_WW_BEAMS; b++) {
-            double s = scores[b];
-            if (b < FL_BEAMS) {
-                if (s > best_scan_s)
-                    best_scan_s = s;
-                if (e->ww.last_p_eff[b] > best_scan_p)
-                    best_scan_p = e->ww.last_p_eff[b];
-            }
-            if (s > best_s) {
-                best_s = s;
-                best_b = b;
-            }
-        }
-
-        bool in_refr = (sample_cursor - e->last_trig_sample) < (int64_t)(1.0 * FL_SR);
-        bool ref_veto = (sample_cursor - e->last_ref_wake_sample) <= (int64_t)(0.65 * FL_SR);
-        double ref_db = 20.0 * log10(e->ref_rms_ema + 1e-12);
-
-        if (!in_refr && !ref_veto && ref_db <= -3.0 && best_s >= th) {
-            bool ok = true;
-            if (best_b == FL_BEAMS && ref_db > -52.0 &&
-                (e->wake_hold <= 0.35 ? best_scan_p : best_scan_s) < 0.42)
-                ok = false;
-
-            int doa_b = best_b;
-            if (doa_b >= FL_BEAMS) {
-                double cur_az = fmod(atan2(e->focus_y, e->focus_x) * 180.0 / M_PI + 360.0, 360.0);
-                doa_b = ((int)llround(cur_az / 45.0)) & (FL_BEAMS - 1);
-            }
-            int margin = e->ww.last_from_flush[best_b] ? 4 : 18;
-            double conf = 0.0;
-            double az = fl_whitened_capon_doa(e, true, doa_b, margin, &conf);
-
-            double prev_az = fmod(atan2(e->focus_y, e->focus_x) * 180.0 / M_PI + 360.0, 360.0);
-            double berr =
-                (best_b < FL_BEAMS) ? fabs(fl_ang_dist_deg(az, e->scan_az_deg[best_b])) : 0.0;
-            bool echo_rescue = false;
-            bool verified = e->ww.verify;
-            double candidate = e->ww.last_p_eff[best_b];
-            /* On a cold start the unsteered channel can hear speech before a scan beam. */
-            if (verified && best_b == FL_BEAMS && e->wake_hold <= 0.35 && conf >= 0.40 &&
-                candidate >= 0.30)
-                ok = true;
-            if (ok && best_b < FL_BEAMS) {
-                int on_axis_b = ((int)llround(az / 45.0)) & (FL_BEAMS - 1);
-                double on_s = scores[on_axis_b];
-                if (conf < 0.14) {
-                    ok = (e->wake_hold > 0.35 && best_s >= th + 0.04);
-                    echo_rescue = ok;
-                } else if (berr > 95.0 && on_s < 0.48 * th && on_s < 0.35 * best_s) {
-                    double adj_l = e->ww.last_p_eff[(best_b + FL_BEAMS - 1) & (FL_BEAMS - 1)];
-                    double adj_r = e->ww.last_p_eff[(best_b + 1) & (FL_BEAMS - 1)];
-                    double adj = adj_l > adj_r ? adj_l : adj_r;
-                    bool near_prev = fabs(fl_ang_dist_deg(e->scan_az_deg[best_b], prev_az)) <= 55.0;
-                    if (verified && e->wake_hold > 0.35 && ref_db > -38.0 && conf < 0.35 &&
-                        (adj > 0.08 || near_prev)) {
-                        echo_rescue = true;
-                    } else if (e->wake_hold > 0.35 && conf >= (verified ? 0.14 : 0.28) &&
-                               fabs(fl_ang_dist_deg(az, prev_az)) <= (verified ? 35.0 : 25.0)) {
-                        ok = true;
-                    } else if (e->wake_hold > 0.35 && ref_db > -38.0 &&
-                               ((near_prev && best_s >= th + 0.04) ||
-                                (best_s >= th + 0.02 && adj >= 0.50))) {
-                        ok = true;
-                        echo_rescue = true;
-                    } else {
-                        ok = false;
-                    }
-                }
-            }
-
-            /* Require directional evidence for weak candidates away from playback.
-             * Under playback the reference veto and previous focus protect the lock. */
-            if (verified && candidate < 0.25 && ref_db < -38.0 &&
-                conf < (candidate < 0.12 ? 0.45 : 0.22))
-                ok = false;
-            if (verified && candidate < 0.90 && ref_db >= -38.0 && berr > 95.0 &&
-                conf < 0.40 && !echo_rescue && fabs(fl_ang_dist_deg(az, prev_az)) > 35.0)
-                ok = false;
-            if (ok) {
-                fired = true;
-                e->last_trig_sample = sample_cursor;
-                *from_flush_out = e->ww.last_from_flush[best_b];
-                *locked_beam_out = (best_b == FL_BEAMS);
-                *trig_score_out = (float)best_s;
-
-                if (best_b == FL_BEAMS && e->wake_hold > 0.35) {
-                    e->wake_hold = 1.0;
-                    e->freeze_hops = 520;
-                    fl_update_tar_weights(e);
-                } else if (echo_rescue && e->wake_hold > 0.35) {
-                    e->wake_hold = 1.0;
-                    e->freeze_hops = 520;
-                    fl_update_tar_weights(e);
-                } else if (conf >= 0.14) {
-                    bool keep_prev = (e->wake_hold > 0.35 && ref_db > -38.0 &&
-                                      (berr > 75.0 ||
-                                       (conf < (verified ? 0.36 : 0.26) &&
-                                        fabs(fl_ang_dist_deg(az, prev_az)) > 50.0)));
-                    e->wake_hold = 1.0;
-                    e->freeze_hops = 520;
-                    if (!keep_prev) {
-                        e->focus_x = cos(az * M_PI / 180.0);
-                        e->focus_y = sin(az * M_PI / 180.0);
-                        fl_set_geom_focus(e, az);
-                        e->live_doa_deg = az;
-                    }
-                    fl_update_tar_weights(e);
+            /* Direction affects request capture only, never wake acceptance. */
+            if (beam != FL_BEAMS || e->wake_hold <= 0.35) {
+                double conf = 0;
+                int scan = beam == FL_BEAMS ? -1 : beam;
+                double az = fl_whitened_capon_doa(e, true, scan, 18, &conf);
+                if (conf >= 0.14) {
+                    e->focus_x = cos(az * M_PI / 180.0);
+                    e->focus_y = sin(az * M_PI / 180.0);
+                    fl_set_geom_focus(e, az);
+                    e->live_doa_deg = az;
                     e->has_doa = true;
                 }
             }
+            e->wake_hold = 1.0;
+            e->freeze_hops = 520;
+            fl_update_tar_weights(e);
         }
     }
 
@@ -2241,7 +1918,7 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
     g_fl.was_listening = wake_en;
     double wake_th = (double)echo_mic_clamp_threshold(ctrl->wake_threshold);
 
-    bool any_wake = false, any_flush = false, any_lbeam = false;
+    bool any_wake = false, any_lbeam = false;
     float trig_score = 0.0f, live_score = 0.0f;
 
     if (want_muted) {
@@ -2259,12 +1936,11 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
             const double *r_hop = ref_valid ? (ref_320 + off) : zero_ref;
 
             float f_hop[FL_HOP];
-            bool ff = false, lb = false;
+            bool lb = false;
             float ts = 0.0f, ls = 0.0f;
             if (fl_step_160(&g_fl, m_hop, r_hop, ctrl->aec_adapt != 0, fl_pulse,
-                            ctrl->leveling != 0, wake_en, wake_th, f_hop, &ff, &lb, &ts, &ls)) {
+                            ctrl->leveling != 0, wake_en, wake_th, f_hop, &lb, &ts, &ls)) {
                 any_wake = true;
-                any_flush = ff;
                 any_lbeam = lb;
                 trig_score = ts;
             }
@@ -2295,8 +1971,6 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
         cf |= ECHO_MIC_CLN_FIRED;
         if (any_lbeam)
             cf |= ECHO_MIC_CLN_LOCKED_BEAM;
-        if (any_flush)
-            cf |= ECHO_MIC_CLN_FLUSH;
     }
     if (g_fl.wake_hold >= 0.25 || hypot(g_fl.focus_x, g_fl.focus_y) >= 0.55)
         cf |= ECHO_MIC_CLN_LOCKED;

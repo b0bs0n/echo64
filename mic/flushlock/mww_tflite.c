@@ -416,16 +416,6 @@ typedef struct {
     int32_t output_zp;
     int output_type;
 
-    /* Verified streaming flush-probe constant-prefix shortcut (bit-exact for zero input) */
-    int flush_opt_ready;
-    int flush_c1_start_op; /* first op of stage-1 prefix (10) */
-    int flush_c1_end_op;   /* last op of stage-1 prefix (14, CONV2D) */
-    int flush_c1_tensor;   /* output tensor of op 14 */
-    int flush_c1_bytes;
-    int flush_c2_end_op;   /* last op of stage-2 prefix (20, CONV2D) */
-    int flush_c2_tensor;   /* output tensor of op 20 */
-    int flush_c2_bytes;
-    int flush_c2_min_k;    /* first flush step k where stage-2 output is constant (6) */
 } MWWModel;
 
 static int mww_model_find_or_add_var(MWWModel *m, const char *name) {
@@ -1064,73 +1054,6 @@ static int mww_model_parse(MWWModel *m, const uint8_t *data, size_t size) {
         return -1;
     }
 
-    /* Detect standard microWakeWord streaming prefix (ops 10..20) for bit-exact flush-probe caching.
-     * Stage 1 (ops 10..14): READ_VAR(v0) -> CONCAT(v0,in) -> SLICE -> ASSIGN(v0) -> CONV2D(t1)
-     *   Constant on zero-input flush steps k >= 2 when v0.dims[1] <= input_stride.
-     * Stage 2 (ops 15..20): READ_VAR(v1) -> CONCAT(v1,t1) -> SLICE -> ASSIGN(v1) -> DWCONV -> CONV2D(t2)
-     *   Constant on zero-input flush steps k >= 2 + v1.dims[1] (typically k >= 6). */
-    m->flush_opt_ready = 0;
-    if (sg0->n_ops >= 21 &&
-        sg0->ops[10].opcode == TFL_OP_READ_VARIABLE &&
-        sg0->ops[11].opcode == TFL_OP_CONCAT &&
-        sg0->ops[12].opcode == TFL_OP_STRIDED_SLICE &&
-        sg0->ops[13].opcode == TFL_OP_ASSIGN_VARIABLE &&
-        sg0->ops[14].opcode == TFL_OP_CONV_2D &&
-        sg0->ops[15].opcode == TFL_OP_READ_VARIABLE &&
-        sg0->ops[16].opcode == TFL_OP_CONCAT &&
-        sg0->ops[17].opcode == TFL_OP_STRIDED_SLICE &&
-        sg0->ops[18].opcode == TFL_OP_ASSIGN_VARIABLE &&
-        sg0->ops[19].opcode == TFL_OP_DEPTHWISE_CONV &&
-        sg0->ops[20].opcode == TFL_OP_CONV_2D) {
-        const TFLTensorDesc *v0_t = &sg0->tensors[sg0->ops[10].outs[0]];
-        const TFLTensorDesc *c1_t = &sg0->tensors[sg0->ops[14].outs[0]];
-        const TFLTensorDesc *v1_t = &sg0->tensors[sg0->ops[15].outs[0]];
-        const TFLTensorDesc *c2_t = &sg0->tensors[sg0->ops[20].outs[0]];
-        int c1_bytes = c1_t->numel * c1_t->elem_size;
-        int c2_bytes = c2_t->numel * c2_t->elem_size;
-        int v0_id = sg0->ops[10].resolved_var_id;
-        int v1_id = sg0->ops[15].resolved_var_id;
-        if (v0_id >= 0 && v0_id == sg0->ops[13].resolved_var_id &&
-            v1_id >= 0 && v1_id == sg0->ops[18].resolved_var_id &&
-            v0_t->ndim >= 2 && v0_t->dims[1] <= m->input_stride &&
-            v1_t->ndim >= 2 && v1_t->dims[1] >= 1 &&
-            c1_bytes > 0 && c1_bytes <= 64 &&
-            c2_bytes > 0 && c2_bytes <= 128) {
-            /* Verify no later op (>14) reads intermediate tensors of 10..13 or v0,
-             * and no later op (>20) reads intermediate tensors of 15..19 or v1. */
-            int ok = 1;
-            for (int o = 15; o < sg0->n_ops && ok; o++) {
-                const TFLOpDesc *op = &sg0->ops[o];
-                if (op->resolved_var_id == v0_id) ok = 0;
-                for (int i = 0; i < op->n_in; i++) {
-                    int ti = op->ins[i];
-                    if (ti == sg0->ops[10].outs[0] || ti == sg0->ops[11].outs[0] || ti == sg0->ops[12].outs[0]) ok = 0;
-                }
-            }
-            for (int o = 21; o < sg0->n_ops && ok; o++) {
-                const TFLOpDesc *op = &sg0->ops[o];
-                if (op->resolved_var_id == v1_id) ok = 0;
-                for (int i = 0; i < op->n_in; i++) {
-                    int ti = op->ins[i];
-                    if (ti == sg0->ops[14].outs[0] || ti == sg0->ops[15].outs[0] ||
-                        ti == sg0->ops[16].outs[0] || ti == sg0->ops[17].outs[0] ||
-                        ti == sg0->ops[19].outs[0]) ok = 0;
-                }
-            }
-            if (ok) {
-                m->flush_opt_ready = 1;
-                m->flush_c1_start_op = 10;
-                m->flush_c1_end_op = 14;
-                m->flush_c1_tensor = sg0->ops[14].outs[0];
-                m->flush_c1_bytes = c1_bytes;
-                m->flush_c2_end_op = 20;
-                m->flush_c2_tensor = sg0->ops[20].outs[0];
-                m->flush_c2_bytes = c2_bytes;
-                m->flush_c2_min_k = 2 + v1_t->dims[1]; /* 2 + 4 = 6 for alexa.tflite */
-            }
-        }
-    }
-
     m->valid = 1;
     return 0;
 
@@ -1173,10 +1096,6 @@ typedef struct {
     bool arena_heap;
     bool var_heap;
     int initialized_once;
-    int flush_c1_valid;
-    int flush_c2_valid;
-    uint8_t flush_c1[64];
-    uint8_t flush_c2[128];
     uint8_t inline_arena[MWW_INLINE_ARENA_BYTES];
     uint8_t inline_vars[MWW_INLINE_VAR_BYTES];
 } MWWInstance;
@@ -1269,7 +1188,7 @@ static TFLQuantIO tfl_quant_io(const TFLTensorDesc *tin, const TFLTensorDesc *to
     return q;
 }
 
-static int mww_run_subgraph_ex(MWWInstance *inst, int sg_idx, int flush_step);
+static int mww_run_subgraph(MWWInstance *inst, int sg_idx);
 
 static void tfl_op_concat(MWWInstance *inst, const TFLSubgraph *sg, const TFLOpDesc *od) {
     const TFLTensorDesc *tout = &sg->tensors[od->outs[0]];
@@ -1744,35 +1663,17 @@ static void tfl_op_quantize(MWWInstance *inst, const TFLSubgraph *sg, const TFLO
     }
 }
 
-static int mww_run_subgraph_ex(MWWInstance *inst, int sg_idx, int flush_step) {
+static int mww_run_subgraph(MWWInstance *inst, int sg_idx) {
     const MWWModel *m = inst->model;
     if (sg_idx < 0 || sg_idx >= m->n_subgraphs) return -1;
     const TFLSubgraph *sg = &m->subgraphs[sg_idx];
-    int use_flush_opt = (sg_idx == 0 && flush_step >= 2 && m->flush_opt_ready);
-
     for (int o = 0; o < sg->n_ops; o++) {
-        /* Bit-exact constant-prefix skip during silence-flush probe */
-        if (use_flush_opt && o == m->flush_c1_start_op) {
-            if (flush_step >= m->flush_c2_min_k && inst->flush_c2_valid) {
-                memcpy(tfl_tensor_ptr(inst, &sg->tensors[m->flush_c2_tensor]),
-                       inst->flush_c2, (size_t)m->flush_c2_bytes);
-                o = m->flush_c2_end_op;
-                continue;
-            }
-            if (inst->flush_c1_valid) {
-                memcpy(tfl_tensor_ptr(inst, &sg->tensors[m->flush_c1_tensor]),
-                       inst->flush_c1, (size_t)m->flush_c1_bytes);
-                o = m->flush_c1_end_op;
-                continue;
-            }
-        }
-
         const TFLOpDesc *od = &sg->ops[o];
         switch (od->opcode) {
             case TFL_OP_CALL_ONCE:
                 if (!inst->initialized_once) {
                     inst->initialized_once = 1;
-                    if (mww_run_subgraph_ex(inst, od->init_subgraph_idx, 0) != 0) return -1;
+                    if (mww_run_subgraph(inst, od->init_subgraph_idx) != 0) return -1;
                 }
                 break;
             case TFL_OP_VAR_HANDLE:
@@ -1834,26 +1735,8 @@ static int mww_run_subgraph_ex(MWWInstance *inst, int sg_idx, int flush_step) {
                 return -1;
         }
 
-        /* Populate one-time constant flush caches on first probe */
-        if (use_flush_opt) {
-            if (!inst->flush_c1_valid && o == m->flush_c1_end_op) {
-                memcpy(inst->flush_c1,
-                       tfl_tensor_ptr(inst, &sg->tensors[m->flush_c1_tensor]),
-                       (size_t)m->flush_c1_bytes);
-                inst->flush_c1_valid = 1;
-            } else if (!inst->flush_c2_valid && flush_step >= m->flush_c2_min_k && o == m->flush_c2_end_op) {
-                memcpy(inst->flush_c2,
-                       tfl_tensor_ptr(inst, &sg->tensors[m->flush_c2_tensor]),
-                       (size_t)m->flush_c2_bytes);
-                inst->flush_c2_valid = 1;
-            }
-        }
     }
     return 0;
-}
-
-static int mww_run_subgraph(MWWInstance *inst, int sg_idx) {
-    return mww_run_subgraph_ex(inst, sg_idx, 0);
 }
 
 static void mww_instance_free(MWWInstance *inst) {
@@ -1959,26 +1842,6 @@ static float mww_instance_invoke_raw_u16(MWWInstance *inst, const uint16_t *raw_
     }
 
     if (mww_run_subgraph(inst, 0) != 0) return 0.0f;
-    return mww_output_prob(inst);
-}
-
-/* Zero-feature streaming invocation for silence-flush probes (flush_step = 1..K).
- * Bit-identical to mww_instance_invoke_raw_u16(inst, zeros) while skipping constant
- * early Conv/DWConv stages once their ring buffers have saturated with zeros. */
-static float mww_instance_invoke_flush_zero(MWWInstance *inst, int flush_step) {
-    const MWWModel *m = inst->model;
-    const TFLSubgraph *sg0 = &m->subgraphs[0];
-    const TFLTensorDesc *tin = &sg0->tensors[sg0->input_tensor];
-
-    uint8_t *in_p = tfl_tensor_ptr(inst, tin);
-    int n = tin->numel;
-    if (m->input_type == TFL_UINT8) {
-        memset(in_p, (uint8_t)tfl_clamp_i32(m->input_zp, 0, 255), (size_t)n);
-    } else {
-        memset(in_p, (uint8_t)(int8_t)tfl_clamp_i32(m->input_zp, -128, 127), (size_t)n);
-    }
-
-    if (mww_run_subgraph_ex(inst, 0, flush_step) != 0) return 0.0f;
     return mww_output_prob(inst);
 }
 

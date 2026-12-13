@@ -102,8 +102,6 @@ static void test_counter_wrap(void) {
     g_fl.echo_updates = start;
     g_fl.bg_elev_hops = start;
     g_fl.aec.blk_cnt = start;
-    for (int b = 0; b < FL_WW_BEAMS; b++)
-        g_fl.ww.step_idx[b] = start;
 
     /* 30 blocks = 60 hops past the bump. */
     int peak = 0;
@@ -367,7 +365,7 @@ static int mww_model_load_buffer(MWWModel *m, const uint8_t *data, size_t len) {
     return mww_model_load_owned_buffer(m, copy, len);
 }
 
-/* Load an untrusted buffer; if accepted, run inference and flush probes like the wake path. */
+/* Load an untrusted buffer; if accepted, run streaming inference like the wake path. */
 static int load_and_run(const uint8_t *buf, size_t len) {
     if (mww_model_load_buffer(g_model, buf, len) != 0)
         return -1;
@@ -378,8 +376,9 @@ static int load_and_run(const uint8_t *buf, size_t len) {
             feats[i] = (uint16_t)(rng_u32() & 0x3FFu);
         for (int k = 0; k < 4; k++)
             (void)mww_instance_invoke_raw_u16(&g_inst, feats);
-        for (int k = 1; k <= 8; k++)
-            (void)mww_instance_invoke_flush_zero(&g_inst, k);
+        memset(feats, 0, sizeof(feats));
+        for (int k = 0; k < 8; k++)
+            (void)mww_instance_invoke_raw_u16(&g_inst, feats);
         mww_instance_reset(&g_inst);
         (void)mww_instance_invoke_raw_u16(&g_inst, feats);
     }
@@ -624,7 +623,6 @@ static void test_hot_swap_parse(const uint8_t *buf, size_t len, const char *name
             float p = 0.0f;
             for (int k = 0; k < 4; k++)
                 p = mww_instance_invoke_raw_u16(inst, feats);
-            (void)mww_instance_invoke_flush_zero(inst, 2);
             if (first < 0.0f)
                 first = p;
             CHECK(p == first, "%s: swap %d output %g != %g", name, it, (double)p, (double)first);
@@ -655,8 +653,9 @@ static void test_hot_swap_pipeline(const uint8_t *buf, size_t len, const char *n
     uint64_t t = 0;
     for (int it = 0; it < HOT_SWAPS; it++) {
         echo_mic_fl_load_model((uint32_t)it + 1u, dup_buf(buf, len), (uint32_t)len, 8);
-        CHECK(g_fl.ww.verifier[0].head == 0, "features survived model swap");
-        g_fl.ww.verifier[0].head = 1;
+        CHECK(!g_fl.ww.last_p_mean[0] && !g_fl.ref_ww.last_p_mean[0],
+              "wake scores survived model swap");
+        g_fl.ww.last_p_mean[0] = g_fl.ref_ww.last_p_mean[0] = 1;
         fill_block(mics, ref, &t);
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
         CHECK(!(meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR), "%s: model error after swap %d", name,
@@ -664,16 +663,14 @@ static void test_hot_swap_pipeline(const uint8_t *buf, size_t len, const char *n
     }
     CHECK(g_fl.model && g_fl.model->valid && g_fl.loaded_gen == (uint32_t)HOT_SWAPS,
           "%s: last swap not applied", name);
-    CHECK(g_fl.ww.verify == fl_is_alexa_v2(buf, (uint32_t)len) &&
-              g_fl.ww.verify == g_fl.ref_ww.verify, "wrong verifier after model swap");
     ctrl.enable_wake = 0;
     echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
-    CHECK(g_fl.ww.verifier[0].head == 0 && !g_fl.ww.prob_cnt[0], "stale wake after disable");
-    g_fl.ww.verifier[0].head = g_fl.ref_ww.verifier[0].head = 1;
+    CHECK(!g_fl.ww.last_p_mean[0] && !g_fl.ww.prob_cnt[0], "stale wake after disable");
+    g_fl.ww.last_p_mean[0] = g_fl.ref_ww.last_p_mean[0] = 1;
     echo_mic_fl_reset_queues();
-    CHECK(!g_fl.ww.verifier[0].head && !g_fl.ref_ww.verifier[0].head, "stale wake after reset");
+    CHECK(!g_fl.ww.last_p_mean[0] && !g_fl.ref_ww.last_p_mean[0], "stale wake after reset");
     echo_mic_fl_unload_model();
-    CHECK(!g_fl.ww.verify && !g_fl.ref_ww.verify, "verifier survived unload");
+    CHECK(!g_fl.ww.inst[0].model && !g_fl.ref_ww.inst[0].model, "model survived unload");
     echo_mic_fl_deinit();
     printf("hot-swap pipeline %s: %d swaps\n", name, HOT_SWAPS);
 }
@@ -862,39 +859,28 @@ static void test_echo_bg_huber_clamp(void) {
     echo_mic_fl_deinit();
 }
 
-static void test_wake_verifier(void) {
-    for (unsigned missing = 0; missing <= 3; missing++) {
-        FLVerifier v = {.head = UINT_MAX - 25u};
-        for (int age = 63; age >= 0; age--) {
-            uint16_t frame[MWW_CHANNELS] = {0};
-            for (int i = 9; i < 19; i++) {
-                if (missing != 1 && age >= 35 && age <= 45)
-                    frame[i] = 460;
-                if (missing != 3 && age < 7)
-                    frame[i] = 300;
-            }
-            if (missing != 2 && age >= 10 && age <= 18)
-                for (int i = 32; i < MWW_CHANNELS; i++)
-                    frame[i] = 220;
-            if (missing == 3 && age < 7)
-                for (int i = 0; i < 9; i++)
-                    frame[i] = 320;
-            fl_band_step(&v, frame);
-        }
-        CHECK(fl_verify(&v, 0.01) == 0, "features alone caused a wake");
-        if (!missing) {
-            double score = fl_verify(&v, 0.4);
-            CHECK(score > 0.9 && score <= 1, "weak candidate lost (%.3f)", score);
-        } else {
-            CHECK(fl_verify(&v, 0.99) == 0, "missing cue %u accepted", missing);
-        }
-    }
+static void test_beam_agreement(void) {
+    double p[FL_WW_BEAMS] = {0};
+    int beam;
+    p[0] = 0.99;
+    CHECK(fl_consensus(p, &beam) == 0, "isolated beam fired");
+    p[4] = 0.98;
+    CHECK(fl_consensus(p, &beam) == 0, "opposite beams agreed");
+    p[7] = 0.80;
+    CHECK(fl_consensus(p, &beam) == 0.80 && beam == 0, "wraparound pair");
+    p[3] = 0.92;
+    CHECK(fl_consensus(p, &beam) == 0.92 && beam == 4, "strongest pair");
+    memset(p, 0, sizeof(p));
+    p[FL_BEAMS] = 0.98;
+    CHECK(fl_consensus(p, &beam) == 0, "isolated target fired");
+    p[5] = 0.91;
+    CHECK(fl_consensus(p, &beam) == 0.91 && beam == FL_BEAMS, "target and scan");
 }
 
 int main(void) {
     printf("sizeof: FLEngine=%zu MWWModel=%zu\n", sizeof(FLEngine), sizeof(MWWModel));
     CHECK(sizeof(MWWModel) < 256u * 1024u, "MWWModel is %zu bytes (>= 256 KB)", sizeof(MWWModel));
-    test_wake_verifier();
+    test_beam_agreement();
     test_dot4();
     test_counter_wrap();
     test_playback_and_focus_decay();

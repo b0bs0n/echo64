@@ -114,14 +114,21 @@ echo-mic-ctl load <model.tflite> [--window N] [--threshold F]  # hot-load microW
 echo-mic-ctl unload                                      # unload wake word model
 ```
 
-The pinned Alexa v2 model uses a second check on the existing 10 ms frontend
-frames. Each beam keeps 640 ms of three band averages. A candidate needs an
-earlier vowel, a sibilant, and a final rise in the mid band. The playback
-reference also checks for this sequence to veto self-triggers. The fired
-score combines acoustic evidence and model output. The live score still
-uses the original model probabilities. Other checkpoints keep their original
-scoring. Model swaps, capture discontinuities and disabling wake clear the
-detector history.
+### Nine-beam wake decision
+
+All microWakeWord v2 models, including custom words, use the same live
+scores. Each beam averages the configured number of model outputs. Two
+adjacent scan beams (including 7 and 0), or the target and any scan beam,
+must reach the configured threshold together. The reported score is the
+highest pair minimum. A lone peak cannot fire. The detector uses only
+recorded samples and never sets the legacy FLUSH flag.
+
+The same model runs on the playback reference while it is active. A
+reference hit at the lower of the configured threshold and 0.60 suppresses
+wakes for 650 ms. Accepted wakes have a one-second cooldown. Direction
+estimation steers request capture after acceptance. Changing models clears
+both streams and the timers. Recheck threshold, window and request pre-roll
+when switching models. Live scoring can trigger later than silence probes.
 
 ---
 
