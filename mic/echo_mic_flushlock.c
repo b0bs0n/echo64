@@ -9,8 +9,9 @@
  *      - Zero 320<->256 FIFO queues and zero PCM remainder buffers.
  *   2. 4x COLA zero-padded STFT (W=640, N=1024, H=160): 30 ms algorithmic latency,
  *      15.625 Hz bin spacing, and 24 ms linear-convolution guard band.
- *   3. Volume-invariant physical Hammerstein + Kalman PBFDAF NL-AEC (N=512, B=160, 250 ms tail):
- *      - Physical r^2 and |r|r excursion basis stays invariant across playback ducking.
+ *   3. Hammerstein + Kalman PBFDAF NL-AEC (N=512, B=160, 250 ms linear + 10 ms NL tail):
+ *      - Centered quadratic (r^2) and projected cubic (2*r^3) terms use the unfiltered reference.
+ *      - Scale-invariant covariance floors with 5-block loud-echo acoustic-coupling prior seeding.
  *   4. Shared WNG-bounded 6x6 2-tap (40 ms lag) WPD MVDR scan/target beamformers.
  *   5. Closed-form 3x3 Cholesky Whitened Capon DOA + continuous exponential directional focus.
  */
@@ -51,7 +52,7 @@
 #define FL_AEC_N      512
 #define FL_AEC_K      (FL_AEC_N / 2 + 1) /* 257 */
 #define FL_AEC_PLIN   25                 /* 25 * 10 ms = 250 ms linear room echo tail */
-#define FL_AEC_PNL    3                  /* 3 * 10 ms = 30 ms nonlinear driver/enclosure */
+#define FL_AEC_PNL    1                  /* 10 ms nonlinear direct speaker path */
 #define FL_AEC_PTOT   (FL_AEC_PLIN + 2 * FL_AEC_PNL)
 
 #define FL_DIAG_REG   0.003
@@ -445,6 +446,10 @@ typedef struct {
     double e_shad_pwr[MAX_MICS];
     double y_pwr[MAX_MICS];
     bool use_shad;
+    bool p_seeded;
+    int seed_cnt;
+    double seed_y;
+    double seed_x;
     int64_t blk_cnt;
     int silent_blks;
 } FLAEC;
@@ -473,26 +478,30 @@ static void fl_aec_reset(FLAEC *a) {
 
     for (int m = 0; m < MAX_MICS; m++) {
         for (int p = 0; p < FL_AEC_PLIN; p++) {
-            /* A ~390 ms RT60 prior favors the direct path during startup.
-             * All 250 ms of the linear filter remain adaptive. */
-            real_t v = (real_t)(0.5 * pow(0.70, (double)p));
+            /* A ~390 ms RT60 prior favors the direct path during startup;
+             * auto-seeded from measured acoustic coupling on first loud echo. */
+            real_t v = (real_t)(0.05 * pow(0.70, (double)p));
             for (int k = 0; k < FL_AEC_K; k++)
                 a->P_cov[m][p][k] = v;
         }
         for (int p = 0; p < FL_AEC_PNL; p++) {
-            real_t v = (real_t)(0.08 * pow(0.60, (double)p));
+            real_t v = (real_t)(0.008 * pow(0.60, (double)p));
             for (int k = 0; k < FL_AEC_K; k++) {
                 a->P_cov[m][FL_AEC_PLIN + p][k] = v;
                 a->P_cov[m][FL_AEC_PLIN + FL_AEC_PNL + p][k] = v;
             }
         }
         for (int k = 0; k < FL_AEC_K; k++)
-            a->psi_s[m][k] = 1e-8f;
+            a->psi_s[m][k] = 1e-10f;
         a->e_main_pwr[m] = 1e-10;
         a->e_shad_pwr[m] = 1e-10;
         a->y_pwr[m] = 1e-10;
     }
     a->use_shad = false;
+    a->p_seeded = false;
+    a->seed_cnt = 0;
+    a->seed_y = 0.0;
+    a->seed_x = 0.0;
     a->blk_cnt = 0;
     a->silent_blks = FL_AEC_PLIN + 4;
 }
@@ -529,7 +538,7 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
     for (int i = 0; i < FL_HOP; i++) {
         double r = clamp_d(ref[i], -1.0, 1.0);
         double re = r * r;
-        double ro = fabs(r) * r;
+        double ro = 2.0 * r * re;
         m_ev += re;
         m_or += ro * r;
         m_r2 += re;
@@ -586,9 +595,40 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
         Xa_tbl[FL_AEC_PLIN + FL_AEC_PNL + p] = a->X_od_abs2[idx];
     }
 
-    if (!freeze_adapt)
+    if (!freeze_adapt) {
         a->blk_cnt++;
-    const real_t A = 0.9998f, A2 = A * A, omA2 = 1.0f - A2, q_min = 1e-9f;
+        /* Seed P_cov from the measured mic-to-ref acoustic coupling over the first 50 ms of
+         * loud playback (>= -30 dBFS) so convergence matches both 0 dB and +20 dB mic scales. */
+        if (!a->p_seeded && m_r2 > 1e-3) {
+            double y_tot = 0.0;
+            for (int i = 0; i < FL_HOP * MAX_MICS; i++)
+                y_tot += mics[i] * mics[i];
+            a->seed_y += y_tot / (double)(FL_HOP * MAX_MICS);
+            a->seed_x += m_r2;
+            a->seed_cnt++;
+            if (a->seed_cnt >= 5) {
+                double g2 = clamp_d(a->seed_y / (a->seed_x + 1e-12), 5e-4, 0.15);
+                double p0_lin = clamp_d(8.0 * g2, 0.006, 0.50);
+                double p0_nl = p0_lin * 0.16;
+                for (int m = 0; m < MAX_MICS; m++) {
+                    for (int p = 0; p < FL_AEC_PLIN; p++) {
+                        real_t v = (real_t)(p0_lin * pow(0.70, (double)p));
+                        for (int k = 0; k < FL_AEC_K; k++)
+                            a->P_cov[m][p][k] = v;
+                    }
+                    for (int p = 0; p < FL_AEC_PNL; p++) {
+                        real_t v = (real_t)(p0_nl * pow(0.60, (double)p));
+                        for (int k = 0; k < FL_AEC_K; k++) {
+                            a->P_cov[m][FL_AEC_PLIN + p][k] = v;
+                            a->P_cov[m][FL_AEC_PLIN + FL_AEC_PNL + p][k] = v;
+                        }
+                    }
+                }
+                a->p_seeded = true;
+            }
+        }
+    }
+    const real_t A = 0.99998f, A2 = A * A, omA2 = 1.0f - A2, q_min = 1e-11f;
     const real_t alpha_s = 0.72f, omas = 1.0f - alpha_s;
 
     double e_sh[MAX_MICS][FL_HOP], e_mn[MAX_MICS][FL_HOP];
@@ -673,9 +713,9 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
         for (int k = 0; k < FL_AEC_K; k++) {
             real_t e2 = c64_abs2(E_s[k]);
             a->psi_s[m][k] =
-                (a->blk_cnt == 1) ? (0.5f * e2 + 1e-10f) : (alpha_s * a->psi_s[m][k] + omas * e2);
-            real_t pe = a->psi_s[m][k] > 1e-12f ? a->psi_s[m][k] : 1e-12f;
-            inv_S[k] = 1.0f / (uncert[k] + 2.0f * pe + 1e-12f);
+                (a->blk_cnt == 1) ? (0.5f * e2 + 1e-12f) : (alpha_s * a->psi_s[m][k] + omas * e2);
+            real_t pe = a->psi_s[m][k] > 1e-14f ? a->psi_s[m][k] : 1e-14f;
+            inv_S[k] = 1.0f / (uncert[k] + 2.0f * pe + 1e-14f);
         }
 
         for (int p = 0; p < FL_AEC_PTOT; p++) {
@@ -690,13 +730,13 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
                 real_t mu = Pp[k] * inv_S[k];
                 Hd[k].r = Hp[k].r * A + (Xp[k].r * E_s[k].r + Xp[k].i * E_s[k].i) * mu;
                 Hd[k].i = Hp[k].i * A + (Xp[k].r * E_s[k].i - Xp[k].i * E_s[k].r) * mu;
-                real_t sh = 1.0f - 0.5f * mu * Xa[k];
+                real_t sh = 1.0f - 0.20f * mu * Xa[k];
                 if (sh < 0.1f)
                     sh = 0.1f;
                 if (sh > 1.0f)
                     sh = 1.0f;
                 real_t pn = sh * Pp[k];
-                Pc[k] = pn < 1e-7f ? 1e-7f : (pn > 1.0f ? 1.0f : pn);
+                Pc[k] = pn < 1e-9f ? 1e-9f : (pn > 1.0f ? 1.0f : pn);
             }
             if (do_con) {
                 real_t h_td[FL_AEC_N];
@@ -1322,8 +1362,12 @@ static void fl_lk_select_wake_hop(FLEngine *e, c64 Z_scan[FL_BEAMS][FL_BINS], in
 
     for (int b = 0; b < FL_BEAMS; b++) {
         double sum = 0.0;
-        for (int f = f0; f < f1; f++)
-            sum += (double)c64_abs2(Z_scan[b][f]);
+        /* Normalize by instantaneous echo residual and bound any single bin's vote. */
+        for (int f = f0; f < f1; f++) {
+            double p = (double)c64_abs2(Z_scan[b][f]);
+            double bg = e->scan_res[f][b] * e->echo_ema[f];
+            sum += echo_res_on ? p / (bg + 1e-9 + 0.005 * p) : p;
+        }
         double eb = (isfinite(sum) && sum >= 0.0) ? (sum * inv_nb) : 1e-12;
         if (eb < 1e-12)
             eb = 1e-12;
@@ -1819,9 +1863,9 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     else
         e->ref_rms_ema = 0.975 * e->ref_rms_ema + 0.025 * ref_rms;
 
-    /* 2. Multi-channel Kalman + volume-invariant Hammerstein NL-AEC */
+    /* 2. Multi-channel Kalman + Hammerstein NL-AEC (unfiltered ref avoids HPF bass phase shift) */
     double mics_aec[FL_HOP * MAX_MICS], echo_hat[FL_HOP * MAX_MICS];
-    fl_aec_step(&e->aec, mics_hp, ref_hp, !aec_adapt, mics_aec, echo_hat);
+    fl_aec_step(&e->aec, mics_hp, ref_in, !aec_adapt, mics_aec, echo_hat);
 
     /* 3. 4x COLA zero-padded STFT (W=640 in N=1024, H=160) straight into the ring */
     const int keep = FL_WIN - FL_HOP;
@@ -2155,12 +2199,9 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                               echo_res_on ? lk_gr_lo : NULL, echo_res_on ? lk_gr_hi : NULL,
                               e->ref_rms_ema > 0.0015, wake_raw);
 
-        /* Dedicated detector AGC on wake_raw so wake scaling is independent of ctrl->leveling. */
-        bool idle_echo = (e->ref_rms_ema > 0.0015 && e->freeze_hops == 0 &&
-                          !(e->wake_hold >= 0.25 && speech_active));
+        /* Dedicated detector AGC on wake_raw (no idle_echo cap so weak barge-in keeps full headroom). */
         float lk_hop[FL_HOP];
-        fl_agc_step(&e->lk_agc, wake_raw, lk_hop, FL_HOP, 256.0, idle_echo ? 10.0 : 0.0,
-                    idle_echo ? 63.1 : 0.0);
+        fl_agc_step(&e->lk_agc, wake_raw, lk_hop, FL_HOP, 256.0, 0.0, 0.0);
 
         /*
          * Phase-locked playback reference veto: runs on the exact same 80 ms chunk boundary
