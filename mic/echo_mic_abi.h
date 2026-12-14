@@ -55,7 +55,7 @@
 #define ECHO_MIC_RAW_MAX_BLOCK  1920u /* raw frames per 20 ms block @ 96 kHz (largest rate) */
 #define ECHO_MIC_RAW_SLOTS      32u   /* 640 ms @ 20 ms/slot (power of 2) */
 #define ECHO_MIC_CLEAN_SLOTS    128u  /* 2.56 s @ 20 ms/slot (power of 2) */
-#define ECHO_MIC_MAX_MODEL_SIZE (4u * 1024u * 1024u)
+#define ECHO_MIC_MAX_MODEL_SIZE (8u * 1024u * 1024u)
 
 /* State bitmask (echo_mic_state_t.flags) */
 #define ECHO_MIC_ST_RUNNING      (1u << 0)

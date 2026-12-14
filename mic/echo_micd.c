@@ -2,13 +2,15 @@
 /*
  * echo_micd.c — Unified resident capture daemon for echo64 (cannoli & churro).
  *
- * Three-thread zero-stall architecture:
+ * Four-thread zero-stall architecture:
  *   Thread 0 (Capture RT): owns hw:0,9 (UL9), canonicalizes 5-ch S32_LE -> raw.ring.
  *   Thread 2 (Processor):  reads raw.ring, decimates 96/48->16 kHz (240/120-tap Kaiser FIR),
  *                          runs in-process FlushLock (NEON Kalman NL-AEC + 6x6 WPD +
- *                          quiet-idle 1-MWW / noisy 8-9-MWW wake) -> clean.ring + state.
+ *                          1-Conformer SNR-selected .lkww or 9-beam .tflite wake) -> clean.ring + state.
  *   Thread 1 (Control):    single owner of ctl.sock, per-client wakeups (eventfd/pipe),
- *                          evdev SW_MUTE_DEVICE, and model uploads.
+ *                          evdev SW_MUTE_DEVICE, and control mutations.
+ *   Thread 3 (Model Prep): offloads wake-model parsing and warmup off Thread 1 so uploads
+ *                          never delay hardware mute handling.
  */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
@@ -136,13 +138,20 @@ typedef struct {
 	int      clean_scrub_req;    /* consumed by Thread 2 */
 	uint32_t xruns;              /* written by Thread 0 */
 
-	/* Pre-parsed model handoff (Thread 1 -> Thread 2 -> FlushLock), under model_mu. */
+	/* Async model preparation & handoff (Thread 1 -> Prep -> Thread 2), under model_mu. */
 	pthread_mutex_t model_mu;
+	pthread_cond_t  model_cv;
+	uint8_t        *prep_req_buf;
+	uint32_t        prep_req_len;
+	uint32_t        prep_req_sw;
+	uint32_t        prep_req_gen;
+	int             prep_req_pending;
 	echo_mic_fl_prepared_t *pending_model_prep;
-	int      pending_model_unload;
-	int      pending_model_dirty;
-	uint32_t active_model_gen;
-	uint32_t next_model_gen;
+	uint32_t        pending_model_gen;
+	int             pending_model_unload;
+	int             pending_model_dirty;
+	uint32_t        active_model_gen;
+	uint32_t        next_model_gen;
 } daemon_t;
 
 static daemon_t *g_daemon = NULL;
@@ -233,23 +242,105 @@ static void store_threshold(daemon_t *d, float th)
 	__atomic_store_n(&d->wake_threshold_bits, bits, __ATOMIC_RELEASE);
 }
 
-/* Prepare a model off the audio thread (buf == NULL -> unload) and hand to Thread 2. */
-static uint32_t queue_model(daemon_t *d, uint8_t *buf, uint32_t len, uint32_t sliding_window)
+/* Prepare a model synchronously before worker threads start (--model startup preload). */
+static uint32_t queue_model_sync(daemon_t *d, uint8_t *buf, uint32_t len, uint32_t sliding_window)
 {
-	echo_mic_fl_prepared_t *prep = NULL;
-	int is_unload = (buf == NULL);
-	if (!is_unload)
-		prep = echo_mic_fl_prepare_model(buf, len, sliding_window);
+	echo_mic_fl_prepared_t *prep = echo_mic_fl_prepare_model(buf, len, sliding_window);
 
 	pthread_mutex_lock(&d->model_mu);
 	echo_mic_fl_free_prepared(d->pending_model_prep);
+	uint32_t gen            = ++d->next_model_gen;
+	d->active_model_gen     = gen;
 	d->pending_model_prep   = prep;
-	d->pending_model_unload = is_unload;
+	d->pending_model_gen    = gen;
+	d->pending_model_unload = 0;
 	d->pending_model_dirty  = 1;
-	d->active_model_gen     = is_unload ? 0u : ++d->next_model_gen;
-	uint32_t gen = d->active_model_gen;
+	if (prep != NULL)
+		__atomic_store_n(&d->sliding_window, sliding_window, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&d->model_mu);
 	return gen;
+}
+
+/*
+ * Queue a model load/unload from Thread 1 without blocking evdev mute handling.
+ * Unloads take effect directly; loads hand off to Thread 3 for off-thread parsing/warmup.
+ */
+static uint32_t queue_model_async(daemon_t *d, uint8_t *buf, uint32_t len, uint32_t sliding_window)
+{
+	pthread_mutex_lock(&d->model_mu);
+	free(d->prep_req_buf);
+	d->prep_req_buf = NULL;
+	d->prep_req_len = 0;
+
+	if (buf == NULL) {
+		d->prep_req_pending     = 0;
+		echo_mic_fl_free_prepared(d->pending_model_prep);
+		d->pending_model_prep   = NULL;
+		d->active_model_gen     = 0u;
+		d->pending_model_gen    = 0u;
+		d->pending_model_unload = 1;
+		d->pending_model_dirty  = 1;
+		__atomic_store_n(&d->sliding_window, 0u, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&d->model_mu);
+		return 0u;
+	}
+
+	uint32_t gen        = ++d->next_model_gen;
+	d->active_model_gen = gen;
+	d->prep_req_buf     = buf;
+	d->prep_req_len     = len;
+	d->prep_req_sw      = sliding_window;
+	d->prep_req_gen     = gen;
+	d->prep_req_pending = 1;
+	pthread_cond_signal(&d->model_cv);
+	pthread_mutex_unlock(&d->model_mu);
+	return gen;
+}
+
+/* ==================== Thread 3: Model Preparation Worker ==================== */
+
+static void *prep_thread_main(void *arg)
+{
+	daemon_t *d = (daemon_t *)arg;
+	for (;;) {
+		pthread_mutex_lock(&d->model_mu);
+		while (!d->prep_req_pending && !stop_requested(d))
+			pthread_cond_wait(&d->model_cv, &d->model_mu);
+		if (stop_requested(d)) {
+			free(d->prep_req_buf);
+			d->prep_req_buf     = NULL;
+			d->prep_req_len     = 0;
+			d->prep_req_pending = 0;
+			pthread_mutex_unlock(&d->model_mu);
+			break;
+		}
+		uint8_t *buf = d->prep_req_buf;
+		uint32_t len = d->prep_req_len;
+		uint32_t sw  = d->prep_req_sw;
+		uint32_t gen = d->prep_req_gen;
+		d->prep_req_buf     = NULL;
+		d->prep_req_len     = 0;
+		d->prep_req_pending = 0;
+		pthread_mutex_unlock(&d->model_mu);
+
+		echo_mic_fl_prepared_t *prep = echo_mic_fl_prepare_model(buf, len, sw);
+
+		pthread_mutex_lock(&d->model_mu);
+		if (gen != d->active_model_gen || stop_requested(d)) {
+			pthread_mutex_unlock(&d->model_mu);
+			echo_mic_fl_free_prepared(prep);
+			continue;
+		}
+		echo_mic_fl_free_prepared(d->pending_model_prep);
+		d->pending_model_prep   = prep;
+		d->pending_model_gen    = gen;
+		d->pending_model_unload = 0;
+		d->pending_model_dirty  = 1;
+		if (prep != NULL)
+			__atomic_store_n(&d->sliding_window, sw, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&d->model_mu);
+	}
+	return NULL;
 }
 
 static void state_store_words(daemon_t *d, const echo_mic_state_words_t *st, size_t lo, size_t hi)
@@ -385,6 +476,7 @@ static void *proc_thread_main(void *arg)
 	echo_mic_state_words_t pub; /* wake history persists across blocks */
 	memset(&pub, 0, sizeof(pub));
 	uint64_t next_block = 0;
+	uint32_t installed_gen = 0;
 	int pending_discont = 0;
 
 	while (!stop_requested(d)) {
@@ -406,8 +498,7 @@ static void *proc_thread_main(void *arg)
 		if (rr == 0)
 			continue;
 		if (rr < 0) {
-			uint64_t cur = echo_mic_ring_latest(&raw_rd);
-			next_block = (cur > 0) ? (cur - 1u) : 0u;
+			next_block = echo_mic_ring_latest(&raw_rd);
 			pending_discont = 1;
 			continue;
 		}
@@ -439,11 +530,11 @@ static void *proc_thread_main(void *arg)
 		echo_mic_fl_prepared_t *new_prep = NULL;
 		int model_dirty = 0, model_unload = 0;
 		pthread_mutex_lock(&d->model_mu);
-		uint32_t mgen = d->active_model_gen;
 		if (d->pending_model_dirty) {
-			model_dirty  = 1;
-			model_unload = d->pending_model_unload;
-			new_prep     = d->pending_model_prep;
+			model_dirty   = 1;
+			model_unload  = d->pending_model_unload;
+			new_prep      = d->pending_model_prep;
+			installed_gen = model_unload ? 0u : d->pending_model_gen;
 			d->pending_model_prep   = NULL;
 			d->pending_model_unload = 0;
 			d->pending_model_dirty  = 0;
@@ -453,7 +544,7 @@ static void *proc_thread_main(void *arg)
 			if (model_unload)
 				echo_mic_fl_unload_model();
 			else
-				echo_mic_fl_install_prepared(mgen, new_prep);
+				echo_mic_fl_install_prepared(installed_gen, new_prep);
 		}
 
 		uint32_t th_bits = __atomic_load_n(&d->wake_threshold_bits, __ATOMIC_RELAXED);
@@ -488,7 +579,7 @@ static void *proc_thread_main(void *arg)
 			pub.s.wake_seq++;
 
 		uint64_t cid = echo_mic_ring_write(&d->clean_ring, clean_s16, cflags, pub.s.wake_seq,
-						   mgen, score, fout.doa_deg, fout.gain_db);
+						   installed_gen, score, fout.doa_deg, fout.gain_db);
 		if (fired) {
 			pub.s.last_wake_frame = (cid + 1u) * (uint64_t)ECHO_MIC_CLEAN_BLOCK;
 			pub.s.last_wake_score = score;
@@ -503,7 +594,7 @@ static void *proc_thread_main(void *arg)
 		pub.s.doa_deg       = fout.doa_deg;
 		pub.s.gain_db       = fout.gain_db;
 		pub.s.peak_score    = score;
-		pub.s.model_gen     = mgen;
+		pub.s.model_gen     = installed_gen;
 		pub.s.model_err_gen = fout.model_err_gen;
 		state_publish(d, &pub, ctl_pub);
 
@@ -739,8 +830,7 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 			break;
 		}
 		memcpy(mbuf, body + sizeof(mhdr), mhdr.model_bytes);
-		rep.model_gen = queue_model(d, mbuf, mhdr.model_bytes, mhdr.sliding_window);
-		__atomic_store_n(&d->sliding_window, mhdr.sliding_window, __ATOMIC_RELEASE);
+		rep.model_gen = queue_model_async(d, mbuf, mhdr.model_bytes, mhdr.sliding_window);
 		float load_th = echo_mic_clamp_threshold(mhdr.threshold);
 		if (load_th > 0.0f)
 			store_threshold(d, load_th);
@@ -749,7 +839,7 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 	}
 
 	case ECHO_MIC_MSG_UNLOAD_MODEL:
-		rep.model_gen = queue_model(d, NULL, 0, 0);
+		rep.model_gen = queue_model_async(d, NULL, 0, 0);
 		break;
 
 	case ECHO_MIC_MSG_SUB_EVENTS:
@@ -983,7 +1073,7 @@ static void usage(void)
 		"  --pcm <alsa_pcm>             ALSA capture PCM (default hw:0,9)\n"
 		"  --gain <0..59>               initial mic gain dB (default 20)\n"
 		"  --start-muted                start soft-muted until cleared via ctl.sock\n"
-		"  --model <path.tflite>        preload wake word model at startup\n"
+		"  --model <path.lkww|.tflite>  preload wake word model at startup\n"
 		"  --threshold <0.01..0.99>     initial wake threshold (0 = model default)\n"
 		"  --mock-rate <Hz>             host mock mode (96000, 48000, or 16000)\n"
 		"  --mock-file <raw_5ch_s32>    raw 5-ch S32_LE file for mock mode\n"
@@ -1021,7 +1111,7 @@ static int preload_model_file(daemon_t *d, const char *path)
 		got += (size_t)r;
 	}
 	close(fd);
-	(void)queue_model(d, mbuf, (uint32_t)need, 0u);
+	(void)queue_model_sync(d, mbuf, (uint32_t)need, 0u);
 	return 0;
 }
 
@@ -1040,6 +1130,7 @@ int main(int argc, char **argv)
 	d->notify_ctl[0] = d->notify_ctl[1] = -1;
 	d->listen_fd = -1;
 	pthread_mutex_init(&d->model_mu, NULL);
+	pthread_cond_init(&d->model_cv, NULL);
 
 	echo_mic_hw_cfg_t hw_cfg;
 	memset(&hw_cfg, 0, sizeof(hw_cfg));
@@ -1249,16 +1340,22 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	pthread_t th_cap, th_proc;
-	int rc_proc = pthread_create(&th_proc, &th_attr, proc_thread_main, d);
+	pthread_t th_cap, th_proc, th_prep;
+	int rc_prep = pthread_create(&th_prep, &th_attr, prep_thread_main, d);
+	int rc_proc = (rc_prep == 0) ? pthread_create(&th_proc, &th_attr, proc_thread_main, d) : -1;
 	int rc_cap = (rc_proc == 0) ? pthread_create(&th_cap, &th_attr, capture_thread_main, d) : -1;
 	pthread_attr_destroy(&th_attr);
-	if (rc_proc != 0 || rc_cap != 0) {
+	if (rc_prep != 0 || rc_proc != 0 || rc_cap != 0) {
 		perror("pthread_create");
-		if (rc_proc == 0) {
-			request_stop(d);
-			pthread_join(th_proc, NULL);
+		request_stop(d);
+		if (rc_prep == 0) {
+			pthread_mutex_lock(&d->model_mu);
+			pthread_cond_broadcast(&d->model_cv);
+			pthread_mutex_unlock(&d->model_mu);
+			pthread_join(th_prep, NULL);
 		}
+		if (rc_proc == 0)
+			pthread_join(th_proc, NULL);
 		return 1;
 	}
 
@@ -1266,6 +1363,10 @@ int main(int argc, char **argv)
 	run_ctl_loop(d);
 
 	request_stop(d);
+	pthread_mutex_lock(&d->model_mu);
+	pthread_cond_broadcast(&d->model_cv);
+	pthread_mutex_unlock(&d->model_mu);
+	pthread_join(th_prep, NULL);
 	pthread_join(th_cap, NULL);
 	pthread_join(th_proc, NULL);
 
@@ -1279,6 +1380,7 @@ int main(int argc, char **argv)
 	}
 
 	echo_mic_fl_deinit();
+	free(d->prep_req_buf);
 	echo_mic_fl_free_prepared(d->pending_model_prep);
 	echo_mic_ring_writer_close(&d->raw_ring);
 	echo_mic_ring_writer_close(&d->clean_ring);
@@ -1292,6 +1394,7 @@ int main(int argc, char **argv)
 	if (d->notify_ctl[1] >= 0) close(d->notify_ctl[1]);
 	if (d->state_fd >= 0) close(d->state_fd);
 	if (d->lock_fd >= 0) close(d->lock_fd);
+	pthread_cond_destroy(&d->model_cv);
 	pthread_mutex_destroy(&d->model_mu);
 	free(d);
 	return 0;

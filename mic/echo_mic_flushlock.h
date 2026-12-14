@@ -9,7 +9,8 @@
  *   - 4x COLA zero-padded STFT (W=640, N=1024, H=160; 30 ms algorithmic latency)
  *   - Shared WNG-bounded 6x6 2-tap (40 ms lag) WPD MVDR scan/target beamformers
  *   - Closed-form 3x3 Cholesky Whitened Capon DOA + continuous exponential directional focus
- *   - Always-on 9-beam NEON INT8 microWakeWord v2 + beam agreement & hot-swap
+ *   - 1-Conformer STFT SNR-selected LiveKit wake engine (.lkww) with 9-beam microWakeWord v2
+ *     (.tflite) fallback and hot-swap
  */
 #ifndef ECHO_MIC_FLUSHLOCK_H
 #define ECHO_MIC_FLUSHLOCK_H

@@ -752,13 +752,21 @@ static void fl_ww_clear_stream(FLWakeBank *w) {
     }
 }
 
-static void fl_ww_bind_model(FLWakeBank *w, const MWWModel *m) {
-    for (int b = 0; b < w->n_beams; b++) {
+static int fl_ww_bind_model(FLWakeBank *w, const MWWModel *m) {
+    for (int b = 0; b < w->n_beams; b++)
         mww_instance_free(&w->inst[b]);
-        if (m && m->valid)
-            (void)mww_instance_init(&w->inst[b], m);
+    if (m && m->valid) {
+        for (int b = 0; b < w->n_beams; b++) {
+            if (mww_instance_init(&w->inst[b], m) != 0) {
+                for (int k = 0; k < b; k++)
+                    mww_instance_free(&w->inst[k]);
+                fl_ww_clear_stream(w);
+                return -1;
+            }
+        }
     }
     fl_ww_clear_stream(w);
+    return 0;
 }
 
 static void fl_ww_init(FLWakeBank *w, int n_beams) {
@@ -994,7 +1002,8 @@ static double fl_whitened_capon_doa(const FLEngine *e, bool use_ring_win, int wi
             double bg_bp[FL_BINS];
             for (int f = e->sb_f0; f < e->sb_f1; f++)
                 bg_bp[f] =
-                    fl_quad_herm_lower(FL_WPD_DIM, e->R_cov[f], e->W_scan[f][win_beam]) + 1e-15;
+                    fmax(fl_quad_herm_lower(FL_WPD_DIM, e->R_cov[f], e->W_scan[f][win_beam]), 0.0) +
+                    1e-15;
             int pos_cnt = 0;
             double w_sum = 0.0;
             int n_sb = e->sb_f1 - e->sb_f0;
@@ -1955,12 +1964,23 @@ void echo_mic_fl_install_prepared(uint32_t model_gen, echo_mic_fl_prepared_t *pr
         return;
     }
 
-    bool was_lk = (g_fl.lk_model != NULL);
     fl_lk_free(&g_fl);
     g_fl.ww.sw = prep->sw;
     g_fl.ref_ww.sw = prep->sw;
-    fl_ww_bind_model(&g_fl.ww, prep->mww);
-    fl_ww_bind_model(&g_fl.ref_ww, prep->mww);
+    if (fl_ww_bind_model(&g_fl.ww, prep->mww) != 0 ||
+        fl_ww_bind_model(&g_fl.ref_ww, prep->mww) != 0) {
+        fl_ww_bind_model(&g_fl.ww, NULL);
+        fl_ww_bind_model(&g_fl.ref_ww, NULL);
+        if (g_fl.model) {
+            mww_model_free(g_fl.model);
+            free(g_fl.model);
+            g_fl.model = NULL;
+        }
+        echo_mic_fl_free_prepared(prep);
+        g_fl.model_err = true;
+        g_fl.err_gen = model_gen;
+        return;
+    }
     g_fl.last_ref_wake_sample = -(int64_t)10 * FL_SR;
     g_fl.last_trig_sample = -(int64_t)10 * FL_SR;
     if (g_fl.model) {
@@ -1972,10 +1992,6 @@ void echo_mic_fl_install_prepared(uint32_t model_gen, echo_mic_fl_prepared_t *pr
     free(prep);
     g_fl.model_err = false;
     g_fl.err_gen = 0;
-    if (was_lk) {
-        memset(g_fl.scan_res, 0, sizeof(g_fl.scan_res));
-        fl_update_all_weights(&g_fl);
-    }
 }
 
 void echo_mic_fl_load_model(uint32_t model_gen, uint8_t *owned_buf, uint32_t len,
@@ -2366,7 +2382,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             if (e->lk_companion_mode) {
                 if (wake_th >= 0.05 && wake_th <= 1.0)
                     eff_th = clamp_d(eff_th + (wake_th - 0.90) * 1.5, 0.10, 0.85);
-            } else if (wake_th >= 0.05 && wake_th <= 1.0) {
+            } else if (wake_th > 0.0 && wake_th <= 1.0) {
                 eff_th = wake_th;
             }
 

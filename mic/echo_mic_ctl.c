@@ -280,7 +280,7 @@ static int cmd_watch(const char *run_dir)
 static int cmd_load_model(const char *run_dir, int argc, char **argv)
 {
 	if (argc < 1) {
-		fprintf(stderr, "usage: echo-mic-ctl load <model.tflite> [--window N] [--threshold F]\n");
+		fprintf(stderr, "usage: echo-mic-ctl load <model.lkww|.tflite> [--window N] [--threshold F]\n");
 		return 2;
 	}
 	const char *path = argv[0];
