@@ -63,6 +63,7 @@
 #define FL_AEC_PTOT   (FL_AEC_PLIN + 2 * FL_AEC_PNL)
 
 #define FL_DEFAULT_TH 0.87
+#define FL_DIAG_REG   0.003
 
 static inline int fl_ring_idx(int pos) {
     int r = pos % FL_RING;
@@ -421,6 +422,32 @@ static void fl_agc_step(FLAGC *a, const double *x, float *out, int n, double ref
     }
 }
 
+static void fl_leveler_agc_init(FLAGC *a) {
+    fl_agc_init(a, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
+}
+
+static void fl_ola_hop(real_t ola[FL_WIN], const real_t td[FL_FFT], const real_t win_f[FL_WIN],
+                       double out[FL_HOP], bool sanitize) {
+    const int keep = FL_WIN - FL_HOP;
+    if (sanitize) {
+        for (int n = 0; n < FL_WIN; n++) {
+            real_t s = td[n] * win_f[n];
+            ola[n] += isfinite((double)s) ? s : (real_t)0.0;
+        }
+        for (int n = 0; n < FL_HOP; n++) {
+            double v = (double)ola[n];
+            out[n] = isfinite(v) ? v : 0.0;
+        }
+    } else {
+        for (int n = 0; n < FL_WIN; n++)
+            ola[n] += td[n] * win_f[n];
+        for (int n = 0; n < FL_HOP; n++)
+            out[n] = (double)ola[n];
+    }
+    memmove(ola, ola + FL_HOP, (size_t)keep * sizeof(real_t));
+    memset(ola + keep, 0, FL_HOP * sizeof(real_t));
+}
+
 /* ---- Stage 1: Kalman PBFDAF + Volume-Invariant Physical Hammerstein NL-AEC ---- */
 typedef struct {
     RealFFTPlan fft;
@@ -431,7 +458,16 @@ typedef struct {
     double odd_proj_num;
     double odd_proj_den;
 
-    c64 X_all[FL_AEC_PTOT][FL_AEC_K];
+    /* Ring-indexed reference spectra + cached power (avoids 57 KB/hop shift & 32 KB stack). */
+    c64 X_lin[FL_AEC_PLIN][FL_AEC_K];
+    c64 X_ev[FL_AEC_PNL][FL_AEC_K];
+    c64 X_od[FL_AEC_PNL][FL_AEC_K];
+    real_t X_lin_abs2[FL_AEC_PLIN][FL_AEC_K];
+    real_t X_ev_abs2[FL_AEC_PNL][FL_AEC_K];
+    real_t X_od_abs2[FL_AEC_PNL][FL_AEC_K];
+    int lin_head;
+    int nl_head;
+
     c64 H_shad[MAX_MICS][FL_AEC_PTOT][FL_AEC_K];
     c64 H_main[MAX_MICS][FL_AEC_PTOT][FL_AEC_K];
     real_t P_cov[MAX_MICS][FL_AEC_PTOT][FL_AEC_K];
@@ -445,14 +481,25 @@ typedef struct {
     int silent_blks;
 } FLAEC;
 
-static void fl_aec_reset(FLAEC *a) {
+static void fl_aec_clear_ref(FLAEC *a) {
     memset(a->ref_win, 0, sizeof(a->ref_win));
     memset(a->even_win, 0, sizeof(a->even_win));
     memset(a->odd_win, 0, sizeof(a->odd_win));
+    memset(a->X_lin, 0, sizeof(a->X_lin));
+    memset(a->X_ev, 0, sizeof(a->X_ev));
+    memset(a->X_od, 0, sizeof(a->X_od));
+    memset(a->X_lin_abs2, 0, sizeof(a->X_lin_abs2));
+    memset(a->X_ev_abs2, 0, sizeof(a->X_ev_abs2));
+    memset(a->X_od_abs2, 0, sizeof(a->X_od_abs2));
+    a->lin_head = 0;
+    a->nl_head = 0;
+}
+
+static void fl_aec_reset(FLAEC *a) {
+    fl_aec_clear_ref(a);
     a->even_mean_ema = 0.0;
     a->odd_proj_num = 0.0;
     a->odd_proj_den = 1e-6;
-    memset(a->X_all, 0, sizeof(a->X_all));
     memset(a->H_shad, 0, sizeof(a->H_shad));
     memset(a->H_main, 0, sizeof(a->H_main));
 
@@ -504,12 +551,8 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
             return;
         }
     } else {
-        if (a->silent_blks > FL_AEC_PLIN + 3) {
-            memset(a->X_all, 0, sizeof(a->X_all));
-            memset(a->ref_win, 0, sizeof(a->ref_win));
-            memset(a->even_win, 0, sizeof(a->even_win));
-            memset(a->odd_win, 0, sizeof(a->odd_win));
-        }
+        if (a->silent_blks > FL_AEC_PLIN + 3)
+            fl_aec_clear_ref(a);
         a->silent_blks = 0;
     }
 
@@ -545,29 +588,40 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
         a->odd_win[keep + i] = (real_t)(3.0 * (odd_blk[i] - beta * ref[i]));
     }
 
-    for (int p = FL_AEC_PLIN - 1; p >= 1; p--)
-        memcpy(a->X_all[p], a->X_all[p - 1], FL_AEC_K * sizeof(c64));
-    rfft_forward(&a->fft, a->ref_win, a->X_all[0]);
-
-    int be = FL_AEC_PLIN, bo = FL_AEC_PLIN + FL_AEC_PNL;
-    for (int p = FL_AEC_PNL - 1; p >= 1; p--) {
-        memcpy(a->X_all[be + p], a->X_all[be + p - 1], FL_AEC_K * sizeof(c64));
-        memcpy(a->X_all[bo + p], a->X_all[bo + p - 1], FL_AEC_K * sizeof(c64));
+    a->lin_head = (a->lin_head == 0) ? (FL_AEC_PLIN - 1) : (a->lin_head - 1);
+    a->nl_head = (a->nl_head == 0) ? (FL_AEC_PNL - 1) : (a->nl_head - 1);
+    rfft_forward(&a->fft, a->ref_win, a->X_lin[a->lin_head]);
+    rfft_forward(&a->fft, a->even_win, a->X_ev[a->nl_head]);
+    rfft_forward(&a->fft, a->odd_win, a->X_od[a->nl_head]);
+    for (int k = 0; k < FL_AEC_K; k++) {
+        a->X_lin_abs2[a->lin_head][k] = c64_abs2(a->X_lin[a->lin_head][k]);
+        a->X_ev_abs2[a->nl_head][k] = c64_abs2(a->X_ev[a->nl_head][k]);
+        a->X_od_abs2[a->nl_head][k] = c64_abs2(a->X_od[a->nl_head][k]);
     }
-    rfft_forward(&a->fft, a->even_win, a->X_all[be]);
-    rfft_forward(&a->fft, a->odd_win, a->X_all[bo]);
+
+    const c64 *Xp_tbl[FL_AEC_PTOT];
+    const real_t *Xa_tbl[FL_AEC_PTOT];
+    for (int p = 0; p < FL_AEC_PLIN; p++) {
+        int idx = a->lin_head + p;
+        if (idx >= FL_AEC_PLIN)
+            idx -= FL_AEC_PLIN;
+        Xp_tbl[p] = a->X_lin[idx];
+        Xa_tbl[p] = a->X_lin_abs2[idx];
+    }
+    for (int p = 0; p < FL_AEC_PNL; p++) {
+        int idx = a->nl_head + p;
+        if (idx >= FL_AEC_PNL)
+            idx -= FL_AEC_PNL;
+        Xp_tbl[FL_AEC_PLIN + p] = a->X_ev[idx];
+        Xa_tbl[FL_AEC_PLIN + p] = a->X_ev_abs2[idx];
+        Xp_tbl[FL_AEC_PLIN + FL_AEC_PNL + p] = a->X_od[idx];
+        Xa_tbl[FL_AEC_PLIN + FL_AEC_PNL + p] = a->X_od_abs2[idx];
+    }
 
     if (!freeze_adapt)
         a->blk_cnt++;
     const real_t A = 0.9998f, A2 = A * A, omA2 = 1.0f - A2, q_min = 1e-9f;
     const real_t alpha_s = 0.72f, omas = 1.0f - alpha_s;
-
-    real_t X_abs2[FL_AEC_PTOT][FL_AEC_K];
-    if (!freeze_adapt) {
-        for (int p = 0; p < FL_AEC_PTOT; p++)
-            for (int k = 0; k < FL_AEC_K; k++)
-                X_abs2[p][k] = c64_abs2(a->X_all[p][k]);
-    }
 
     double e_sh[MAX_MICS][FL_HOP], e_mn[MAX_MICS][FL_HOP];
     double d_sh[MAX_MICS][FL_HOP], d_mn[MAX_MICS][FL_HOP];
@@ -578,7 +632,7 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
         memset(D_s, 0, sizeof(D_s));
         memset(D_m, 0, sizeof(D_m));
         for (int p = 0; p < FL_AEC_PTOT; p++) {
-            const c64 *Hs = a->H_shad[m][p], *Hm = a->H_main[m][p], *Xp = a->X_all[p];
+            const c64 *Hs = a->H_shad[m][p], *Hm = a->H_main[m][p], *Xp = Xp_tbl[p];
             int k = 0;
 #if FL_NEON_F32
             for (; k + 4 <= FL_AEC_K; k += 4) {
@@ -640,7 +694,7 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
         memset(uncert, 0, sizeof(uncert));
         for (int p = 0; p < FL_AEC_PTOT; p++) {
             const c64 *Hp = a->H_shad[m][p];
-            const real_t *Pc = a->P_cov[m][p], *Xa = X_abs2[p];
+            const real_t *Pc = a->P_cov[m][p], *Xa = Xa_tbl[p];
             for (int k = 0; k < FL_AEC_K; k++) {
                 real_t pp = A2 * Pc[k] + omA2 * c64_abs2(Hp[k]) + q_min;
                 P_pred[p][k] = pp;
@@ -659,8 +713,8 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
         for (int p = 0; p < FL_AEC_PTOT; p++) {
             c64 *Hp = a->H_shad[m][p];
             real_t *Pc = a->P_cov[m][p];
-            const c64 *Xp = a->X_all[p];
-            const real_t *Pp = P_pred[p], *Xa = X_abs2[p];
+            const c64 *Xp = Xp_tbl[p];
+            const real_t *Pp = P_pred[p], *Xa = Xa_tbl[p];
             bool do_con = (p < 3) || (((a->blk_cnt + p) & 3) == 0);
             c64 H_new[FL_AEC_K];
             c64 *Hd = do_con ? H_new : Hp;
@@ -847,14 +901,12 @@ typedef struct {
     double freqs[FL_BINS];
     double win[FL_WIN];
     real_t win_f[FL_WIN];
-    double scan_az_deg[FL_BEAMS];
     double doa_grid_deg[FL_DOA_GRID];
     c64 D_scan[FL_BINS][FL_BEAMS][MAX_MICS];
     c64 D_grid[FL_DOA_BINS][FL_DOA_GRID][MAX_MICS];
     c64 gamma_diff[FL_BINS][MAX_MICS * MAX_MICS];
     double max_norm2[FL_BINS];
     double max_norm2_scan[FL_BINS];
-    double diag_reg[FL_BINS];
     int sb_f0, sb_f1;
     int doa_f0, doa_f1;
     int omni_ref_mic;
@@ -968,6 +1020,14 @@ static void fl_set_geom_focus(FLEngine *e, double az_deg) {
     for (int f = 0; f < FL_BINS; f++)
         for (int m = 0; m < MAX_MICS; m++)
             e->d_focus[f][m] = tmp_sv[f * MAX_MICS + m];
+}
+
+static void fl_apply_doa(FLEngine *e, double az_deg) {
+    e->focus_x = cos(az_deg * M_PI / 180.0);
+    e->focus_y = sin(az_deg * M_PI / 180.0);
+    fl_set_geom_focus(e, az_deg);
+    e->live_doa_deg = az_deg;
+    e->has_doa = true;
 }
 
 /* Closed-form 3x3 lower-triangular Whitened Capon DOA (zero Jacobi eigh, zero invert_hpd). */
@@ -1170,12 +1230,11 @@ static double fl_whitened_capon_doa(const FLEngine *e, bool use_ring_win, int wi
     return fmod(e->doa_grid_deg[best_g] + delta * 5.0 + 360.0, 360.0);
 }
 
-/* Solve n_beams WNG-bounded WPD MVDR beamformers W_out[0..n_beams-1] from R_in and D_in. */
-static void fl_solve_beams_bin(const c64 *R_in, int n_beams, const c64 (*D_in)[MAX_MICS],
-                               const c64 *gamma_diff, double diag_reg, double max_norm2_lim,
-                               c64 (*W_out)[FL_WPD_DIM]) {
+/* Prepare regularized lower-triangular covariance R_base and initial diagonal loading for bin f. */
+static void fl_cov_prep_bin(const c64 *R_in, const c64 *gamma_diff, double diag_reg,
+                            c64 R_base[FL_WPD_DIM * FL_WPD_DIM], real_t bdiag[FL_WPD_DIM],
+                            double *tr_out, double *extra_out) {
     const int K = FL_WPD_DIM, M = MAX_MICS;
-    c64 R_base[FL_WPD_DIM * FL_WPD_DIM];
     double tr = 0.0;
     for (int i = 0; i < K; i++) {
         for (int j = 0; j <= i; j++)
@@ -1209,11 +1268,63 @@ static void fl_solve_beams_bin(const c64 *R_in, int n_beams, const c64 (*D_in)[M
 
     double eta = clamp_d(((double)M * frob0 / (tr0 * tr0 + 1e-36) - 1.0) / 2.0, 0.0, 1.0);
     double u_iso = clamp_d(1.0 - eta / 0.32, 0.0, 1.0);
-    double extra = diag_reg + 0.50 * u_iso * u_iso;
-
-    real_t bdiag[FL_WPD_DIM];
     for (int i = 0; i < K; i++)
         bdiag[i] = R_base[i * K + i].r;
+    *tr_out = tr;
+    *extra_out = diag_reg + 0.50 * u_iso * u_iso;
+}
+
+static bool fl_apply_basis_beams(const c64 U_cols[MAX_MICS * FL_WPD_DIM], int n_beams,
+                                 const c64 (*D_in)[MAX_MICS], double max_norm2_lim,
+                                 c64 (*W_out)[FL_WPD_DIM]) {
+    const int K = FL_WPD_DIM, M = MAX_MICS;
+    for (int b = 0; b < n_beams; b++) {
+        const c64 *db = D_in[b];
+        c64 v[FL_WPD_DIM];
+        for (int k = 0; k < K; k++) {
+            real_t vr = 0.0f, vi = 0.0f;
+            for (int m = 0; m < M; m++) {
+                c64 u = U_cols[m * K + k], d = db[m];
+                vr += u.r * d.r - u.i * d.i;
+                vi += u.r * d.i + u.i * d.r;
+            }
+            v[k].r = vr;
+            v[k].i = vi;
+        }
+        real_t den = 1e-12f;
+        for (int m = 0; m < M; m++)
+            den += db[m].r * v[m].r + db[m].i * v[m].i;
+        real_t iden = 1.0f / den, n2 = 0.0f;
+        for (int k = 0; k < K; k++) {
+            real_t wr = v[k].r * iden, wi = v[k].i * iden;
+            W_out[b][k].r = wr;
+            W_out[b][k].i = wi;
+            n2 += wr * wr + wi * wi;
+        }
+        if (!(n2 <= (real_t)max_norm2_lim))
+            return false;
+    }
+    return true;
+}
+
+static void fl_das_fallback(int n_beams, const c64 (*D_in)[MAX_MICS], c64 (*W_out)[FL_WPD_DIM]) {
+    for (int b = 0; b < n_beams; b++) {
+        for (int m = 0; m < MAX_MICS; m++)
+            W_out[b][m] = c64_scale(D_in[b][m], 1.0 / (double)MAX_MICS);
+        for (int k = MAX_MICS; k < FL_WPD_DIM; k++)
+            W_out[b][k] = c64_make(0.0, 0.0);
+    }
+}
+
+/* Solve n_beams WNG-bounded WPD MVDR beamformers W_out[0..n_beams-1] from R_in and D_in. */
+static void fl_solve_beams_bin(const c64 *R_in, int n_beams, const c64 (*D_in)[MAX_MICS],
+                               const c64 *gamma_diff, double diag_reg, double max_norm2_lim,
+                               c64 (*W_out)[FL_WPD_DIM]) {
+    const int K = FL_WPD_DIM, M = MAX_MICS;
+    c64 R_base[FL_WPD_DIM * FL_WPD_DIM];
+    real_t bdiag[FL_WPD_DIM];
+    double tr = 0.0, extra = 0.0;
+    fl_cov_prep_bin(R_in, gamma_diff, diag_reg, R_base, bdiag, &tr, &extra);
 
     c64 L[FL_WPD_DIM * FL_WPD_DIM];
     c64 U_cols[MAX_MICS * FL_WPD_DIM];
@@ -1225,46 +1336,18 @@ static void fl_solve_beams_bin(const c64 *R_in, int n_beams, const c64 (*D_in)[M
         }
         if (fl_cholesky_invd(K, R_base, L, inv_d) == 0) {
             fl_solve_basis_cols(K, M, L, inv_d, U_cols);
-            bool bad = false;
-            for (int b = 0; b < n_beams; b++) {
-                const c64 *db = D_in[b];
-                c64 v[FL_WPD_DIM];
-                for (int k = 0; k < K; k++) {
-                    real_t vr = 0.0f, vi = 0.0f;
-                    for (int m = 0; m < M; m++) {
-                        c64 u = U_cols[m * K + k], d = db[m];
-                        vr += u.r * d.r - u.i * d.i;
-                        vi += u.r * d.i + u.i * d.r;
-                    }
-                    v[k].r = vr;
-                    v[k].i = vi;
-                }
-                real_t den = 1e-12f;
-                for (int m = 0; m < M; m++)
-                    den += db[m].r * v[m].r + db[m].i * v[m].i;
-                real_t iden = 1.0f / den, n2 = 0.0f;
-                for (int k = 0; k < K; k++) {
-                    real_t wr = v[k].r * iden, wi = v[k].i * iden;
-                    W_out[b][k].r = wr;
-                    W_out[b][k].i = wi;
-                    n2 += wr * wr + wi * wi;
-                }
-                if (!(n2 <= (real_t)max_norm2_lim)) {
-                    bad = true;
-                    break;
-                }
-            }
-            if (!bad)
+            if (fl_apply_basis_beams(U_cols, n_beams, D_in, max_norm2_lim, W_out))
                 return;
         }
         extra *= 3.5;
     }
+    fl_das_fallback(n_beams, D_in, W_out);
+}
 
-    for (int b = 0; b < n_beams; b++) {
-        for (int m = 0; m < M; m++)
-            W_out[b][m] = c64_scale(D_in[b][m], 1.0 / (double)M);
-        for (int k = M; k < K; k++)
-            W_out[b][k] = c64_make(0.0, 0.0);
+static void fl_build_tar_sv(const FLEngine *e, double rho, int f, c64 d_eff[MAX_MICS]) {
+    for (int m = 0; m < MAX_MICS; m++) {
+        c64 do_ = (m == e->omni_ref_mic) ? c64_make(1.0, 0.0) : c64_make(0.0, 0.0);
+        d_eff[m] = c64_add(c64_scale(e->d_focus[f][m], rho), c64_scale(do_, 1.0 - rho));
     }
 }
 
@@ -1273,21 +1356,55 @@ static void fl_update_tar_weights(FLEngine *e) {
     double rho = clamp_d(e->wake_hold > f_mag ? e->wake_hold : f_mag, 0.0, 1.0);
     for (int f = 0; f < FL_BINS; f++) {
         c64 d_eff[MAX_MICS];
-        for (int m = 0; m < MAX_MICS; m++) {
-            c64 do_ = (m == e->omni_ref_mic) ? c64_make(1.0, 0.0) : c64_make(0.0, 0.0);
-            d_eff[m] = c64_add(c64_scale(e->d_focus[f][m], rho), c64_scale(do_, 1.0 - rho));
-        }
+        fl_build_tar_sv(e, rho, f, d_eff);
         fl_solve_beams_bin(e->R_cov[f], 1, (const c64(*)[MAX_MICS]) & d_eff, e->gamma_diff[f],
-                           e->diag_reg[f], e->max_norm2[f], (c64(*)[FL_WPD_DIM]) & e->W_tar[f]);
+                           FL_DIAG_REG, e->max_norm2[f], (c64(*)[FL_WPD_DIM]) & e->W_tar[f]);
     }
 }
 
+/* Factor R_cov[f] once per bin and solve both W_scan[f] and W_tar[f] from the same Cholesky. */
 static void fl_update_all_weights(FLEngine *e) {
+    const int K = FL_WPD_DIM, M = MAX_MICS;
+    double f_mag = hypot(e->focus_x, e->focus_y);
+    double rho = clamp_d(e->wake_hold > f_mag ? e->wake_hold : f_mag, 0.0, 1.0);
     for (int f = 0; f < FL_BINS; f++) {
-        fl_solve_beams_bin(e->R_cov[f], FL_BEAMS, e->D_scan[f], e->gamma_diff[f], e->diag_reg[f],
-                           e->max_norm2_scan[f], e->W_scan[f]);
+        c64 d_eff[MAX_MICS];
+        fl_build_tar_sv(e, rho, f, d_eff);
+
+        c64 R_base[FL_WPD_DIM * FL_WPD_DIM];
+        real_t bdiag[FL_WPD_DIM];
+        double tr = 0.0, extra = 0.0;
+        fl_cov_prep_bin(e->R_cov[f], e->gamma_diff[f], FL_DIAG_REG, R_base, bdiag, &tr, &extra);
+
+        c64 L[FL_WPD_DIM * FL_WPD_DIM];
+        c64 U_cols[MAX_MICS * FL_WPD_DIM];
+        real_t inv_d[FL_WPD_DIM];
+        bool done_scan = false, done_tar = false;
+        for (int att = 0; att <= 5; att++) {
+            for (int i = 0; i < K; i++) {
+                double sc = (att == 0 && K > M && i >= M) ? 2.0 : 1.0;
+                R_base[i * K + i].r = bdiag[i] + (real_t)(extra * tr * sc);
+            }
+            if (fl_cholesky_invd(K, R_base, L, inv_d) == 0) {
+                fl_solve_basis_cols(K, M, L, inv_d, U_cols);
+                if (!done_scan)
+                    done_scan = fl_apply_basis_beams(U_cols, FL_BEAMS, e->D_scan[f],
+                                                     e->max_norm2_scan[f], e->W_scan[f]);
+                if (!done_tar)
+                    done_tar = fl_apply_basis_beams(U_cols, 1, (const c64(*)[MAX_MICS]) & d_eff,
+                                                    e->max_norm2[f],
+                                                    (c64(*)[FL_WPD_DIM]) & e->W_tar[f]);
+                if (done_scan && done_tar)
+                    break;
+            }
+            extra *= 3.5;
+        }
+        if (!done_scan)
+            fl_das_fallback(FL_BEAMS, e->D_scan[f], e->W_scan[f]);
+        if (!done_tar)
+            fl_das_fallback(1, (const c64(*)[MAX_MICS]) & d_eff,
+                            (c64(*)[FL_WPD_DIM]) & e->W_tar[f]);
     }
-    fl_update_tar_weights(e);
 }
 
 static void fl_lk_sel_reset(FLEngine *e) {
@@ -1303,15 +1420,81 @@ static void fl_lk_sel_reset(FLEngine *e) {
     fl_hpf_init(&e->lk_sel.hp_wake, 115.0, 1);
 }
 
+static inline double fl_scan_res_raw(const FLEngine *e, int f, int b, c64 z) {
+    double phi_r = 1.25 * e->scan_res[f][b] * e->echo_ema[f];
+    double zp = (double)c64_abs2(z) + 1e-15;
+    double fl = e->freqs[f] < 250.0 ? 0.04 : 0.16;
+    /* Preserve weak speech when the residual estimate approaches beam power. */
+    return fl + (1.0 - fl) * zp / (zp + phi_r);
+}
+
+static inline c64 fl_eval_scan_beam_bin(const FLEngine *e, const int tap_idx[FL_WPD_TAPS], int b,
+                                        int f) {
+    c64 yc[FL_WPD_DIM];
+    for (int t = 0; t < FL_WPD_TAPS; t++) {
+        const c64 *ys = e->Y_ring[tap_idx[t]][f];
+        for (int m = 0; m < MAX_MICS; m++)
+            yc[t * MAX_MICS + m] = ys[m];
+    }
+    return fl_dot6_conj_a(e->W_scan[f][b], yc);
+}
+
+/* Fill out-of-band bins [0, sb_f0) and [sb_f1, FL_BINS) for one active scan beam lazily (bit-exact). */
+static void fl_lk_fill_beam_oob(const FLEngine *e, c64 z_beam[FL_BINS],
+                                const int tap_idx[FL_WPD_TAPS], int b, bool echo_res_on,
+                                const double gr_lo[2], const double gr_hi[2]) {
+    const int f0 = e->sb_f0;
+    const int f1 = e->sb_f1;
+    const int sb_lo = (f0 > 0) ? (f0 - 1) : 0;
+    const int sb_hi = (f1 < FL_BINS) ? (f1 + 1) : FL_BINS;
+    const int z_f0 = echo_res_on ? sb_lo : f0;
+    const int z_f1 = echo_res_on ? sb_hi : f1;
+
+    for (int f = 0; f < z_f0; f++)
+        z_beam[f] = fl_eval_scan_beam_bin(e, tap_idx, b, f);
+    for (int f = z_f1; f < FL_BINS; f++)
+        z_beam[f] = fl_eval_scan_beam_bin(e, tap_idx, b, f);
+
+    if (echo_res_on) {
+        double gr[FL_BINS];
+        if (f0 > 0) {
+            for (int f = 0; f < sb_lo; f++)
+                gr[f] = fl_scan_res_raw(e, f, b, z_beam[f]);
+            gr[sb_lo] = gr_lo[0];
+            gr[f0] = gr_lo[1];
+            for (int f = 0; f < f0; f++) {
+                double gs = (f > 0 && f < FL_BINS - 1)
+                                ? (0.2 * gr[f - 1] + 0.6 * gr[f] + 0.2 * gr[f + 1])
+                                : gr[f];
+                z_beam[f] = c64_scale(z_beam[f], gs);
+            }
+        }
+        if (f1 < FL_BINS) {
+            gr[f1 - 1] = gr_hi[0];
+            gr[sb_hi - 1] = gr_hi[1];
+            for (int f = sb_hi; f < FL_BINS; f++)
+                gr[f] = fl_scan_res_raw(e, f, b, z_beam[f]);
+            for (int f = f1; f < FL_BINS; f++) {
+                double gs = (f > 0 && f < FL_BINS - 1)
+                                ? (0.2 * gr[f - 1] + 0.6 * gr[f] + 0.2 * gr[f + 1])
+                                : gr[f];
+                z_beam[f] = c64_scale(z_beam[f], gs);
+            }
+        }
+    }
+}
+
 /*
  * STFT SNR beam selector for the single-Conformer wake stream.
  * Ranks the 8 post-RES WPD MVDR scan beams by speech-band SNR over a 1.5 s sliding
- * minimum floor, synthesizes only the winning beam's local 3-beam neighborhood
- * (avoiding summing opposite beams around the circular array), and blends smoothly
- * with the reference omni mic in quiet idle rooms while staying beamformed during playback.
+ * minimum floor, lazily evaluates out-of-band bins only for beams with nonzero weight
+ * in the winning beam's local 3-beam neighborhood (0 in quiet idle, 1 in steady speech),
+ * and blends smoothly with the reference omni mic in quiet idle rooms.
  */
-static void fl_lk_select_wake_hop(FLEngine *e, const c64 Z_scan[FL_BEAMS][FL_BINS + 8], int cur,
-                                  bool echo_res_on, bool ref_active, double wake_raw[FL_HOP]) {
+static void fl_lk_select_wake_hop(FLEngine *e, c64 Z_scan[FL_BEAMS][FL_BINS], int cur,
+                                  const int tap_idx[FL_WPD_TAPS], bool echo_res_on,
+                                  const double gr_lo[FL_BEAMS][2], const double gr_hi[FL_BEAMS][2],
+                                  bool ref_active, double wake_raw[FL_HOP]) {
     const int f0 = e->sb_f0;
     const int f1 = e->sb_f1;
     const double inv_nb = (f1 > f0) ? (1.0 / (double)(f1 - f0)) : 1.0;
@@ -1408,36 +1591,69 @@ static void fl_lk_select_wake_hop(FLEngine *e, const c64 Z_scan[FL_BEAMS][FL_BIN
     const int om_m = e->omni_ref_mic;
 
     c64 S_wake[FL_BINS];
-    for (int f = 0; f < FL_BINS; f++) {
-        real_t sr = wm * Z_scan[bm][f].r + w0 * Z_scan[b0][f].r + wp * Z_scan[bp][f].r;
-        real_t si = wm * Z_scan[bm][f].i + w0 * Z_scan[b0][f].i + wp * Z_scan[bp][f].i;
-        if (om_f > (real_t)1e-4) {
+    if (rho_f == (real_t)0.0) {
+        for (int f = 0; f < FL_BINS; f++) {
             c64 yo = e->Y_ring[cur][f][om_m];
-            sr = rho_f * sr + om_f * yo.r;
-            si = rho_f * si + om_f * yo.i;
+            if (!isfinite((double)yo.r) || !isfinite((double)yo.i)) {
+                S_wake[f].r = (real_t)0.0;
+                S_wake[f].i = (real_t)0.0;
+            } else {
+                S_wake[f] = yo;
+            }
         }
-        if (!isfinite((double)sr) || !isfinite((double)si)) {
-            sr = (real_t)0.0;
-            si = (real_t)0.0;
+    } else {
+        if (tap_idx) {
+            const int cand[3] = {bm, b0, bp};
+            const real_t cw[3] = {wm, w0, wp};
+            for (int c = 0; c < 3; c++) {
+                if (cw[c] > (real_t)0.0) {
+                    int b = cand[c];
+                    fl_lk_fill_beam_oob(e, Z_scan[b], tap_idx, b, echo_res_on,
+                                        gr_lo ? gr_lo[b] : NULL, gr_hi ? gr_hi[b] : NULL);
+                }
+            }
         }
-        S_wake[f].r = sr;
-        S_wake[f].i = si;
+        for (int f = 0; f < FL_BINS; f++) {
+            real_t sr = (real_t)0.0, si = (real_t)0.0;
+            if (wm > (real_t)0.0) {
+                sr += wm * Z_scan[bm][f].r;
+                si += wm * Z_scan[bm][f].i;
+            }
+            if (w0 > (real_t)0.0) {
+                sr += w0 * Z_scan[b0][f].r;
+                si += w0 * Z_scan[b0][f].i;
+            }
+            if (wp > (real_t)0.0) {
+                sr += wp * Z_scan[bp][f].r;
+                si += wp * Z_scan[bp][f].i;
+            }
+            if (om_f > (real_t)1e-4) {
+                c64 yo = e->Y_ring[cur][f][om_m];
+                sr = rho_f * sr + om_f * yo.r;
+                si = rho_f * si + om_f * yo.i;
+            }
+            if (!isfinite((double)sr) || !isfinite((double)si)) {
+                sr = (real_t)0.0;
+                si = (real_t)0.0;
+            }
+            S_wake[f].r = sr;
+            S_wake[f].i = si;
+        }
     }
 
     real_t td_wake[FL_FFT];
     rfft_inverse(&e->fft1024, S_wake, td_wake);
-    for (int n = 0; n < FL_WIN; n++) {
-        real_t s = td_wake[n] * e->win_f[n];
-        e->lk_sel.wake_ola[n] += isfinite((double)s) ? s : (real_t)0.0;
-    }
-    for (int n = 0; n < FL_HOP; n++) {
-        double v = (double)e->lk_sel.wake_ola[n];
-        wake_raw[n] = isfinite(v) ? v : 0.0;
-    }
-    const int keep = FL_WIN - FL_HOP;
-    memmove(e->lk_sel.wake_ola, e->lk_sel.wake_ola + FL_HOP, (size_t)keep * sizeof(real_t));
-    memset(e->lk_sel.wake_ola + keep, 0, FL_HOP * sizeof(real_t));
+    fl_ola_hop(e->lk_sel.wake_ola, td_wake, e->win_f, wake_raw, true);
     fl_hpf_step(&e->lk_sel.hp_wake, wake_raw, wake_raw, FL_HOP);
+}
+
+static void fl_lk_reset_state_fields(FLEngine *e) {
+    fl_lk_sel_reset(e);
+    fl_leveler_agc_init(&e->lk_agc);
+    e->lk_pcm_fill = 0;
+    e->lk_ref_tail_hops = 0;
+    e->lk_last_score = 0.0f;
+    e->lk_rearmed = true;
 }
 
 static void fl_lk_reset_streams(FLEngine *e) {
@@ -1447,12 +1663,7 @@ static void fl_lk_reset_streams(FLEngine *e) {
         if (e->lk_ref_state)
             lk_state_reset_warm(e->lk_model, e->lk_ref_state);
     }
-    fl_lk_sel_reset(e);
-    fl_agc_init(&e->lk_agc, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
-    e->lk_pcm_fill = 0;
-    e->lk_ref_tail_hops = 0;
-    e->lk_last_score = 0.0f;
-    e->lk_rearmed = true;
+    fl_lk_reset_state_fields(e);
 }
 
 static void fl_lk_free(FLEngine *e) {
@@ -1465,13 +1676,19 @@ static void fl_lk_free(FLEngine *e) {
     e->lk_state = NULL;
     free(e->lk_ref_state);
     e->lk_ref_state = NULL;
-    fl_lk_sel_reset(e);
-    fl_agc_init(&e->lk_agc, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
-    e->lk_pcm_fill = 0;
-    e->lk_ref_tail_hops = 0;
-    e->lk_last_score = 0.0f;
-    e->lk_rearmed = true;
+    fl_lk_reset_state_fields(e);
     e->lk_companion_mode = false;
+}
+
+static void fl_free_all_models(FLEngine *e) {
+    fl_ww_bind_model(&e->ww, NULL);
+    fl_ww_bind_model(&e->ref_ww, NULL);
+    if (e->model) {
+        mww_model_free(e->model);
+        free(e->model);
+        e->model = NULL;
+    }
+    fl_lk_free(e);
 }
 
 /* FIPS 180-4 SHA-256 used to detect the pinned default MWW checkpoint for companion upgrade. */
@@ -1707,13 +1924,11 @@ int echo_mic_fl_init(uint32_t board_id) {
         double wng_s = (1.0 - rs) * (-10.0) + rs * (-12.0);
         g_fl.max_norm2[f] = pow(10.0, -wng_l / 10.0);
         g_fl.max_norm2_scan[f] = pow(10.0, -wng_s / 10.0);
-        g_fl.diag_reg[f] = 0.003;
     }
 
     c64 tmp_sv[FL_BINS * MAX_MICS];
     for (int b = 0; b < FL_BEAMS; b++) {
         double az = 360.0 * (double)b / (double)FL_BEAMS;
-        g_fl.scan_az_deg[b] = az;
         fl_steering_vec(&g_fl.geom, g_fl.freqs, FL_BINS, az, tmp_sv);
         for (int f = 0; f < FL_BINS; f++)
             for (int m = 0; m < MAX_MICS; m++)
@@ -1750,8 +1965,8 @@ int echo_mic_fl_init(uint32_t board_id) {
     fl_hpf_init(&g_fl.hp_ref, 80.0, 1);
     fl_hpf_init(&g_fl.hp_out, 115.0, 1);
     fl_aec_init(&g_fl.aec);
-    fl_agc_init(&g_fl.out_agc, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
-    fl_agc_init(&g_fl.lk_agc, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
+    fl_leveler_agc_init(&g_fl.out_agc);
+    fl_leveler_agc_init(&g_fl.lk_agc);
     fl_lk_sel_reset(&g_fl);
     fl_ww_init(&g_fl.ww, FL_WW_BEAMS);
     fl_ww_init(&g_fl.ref_ww, 1);
@@ -1766,14 +1981,7 @@ int echo_mic_fl_init(uint32_t board_id) {
 void echo_mic_fl_deinit(void) {
     if (!g_fl.initialized)
         return;
-    fl_ww_bind_model(&g_fl.ww, NULL);
-    fl_ww_bind_model(&g_fl.ref_ww, NULL);
-    if (g_fl.model) {
-        mww_model_free(g_fl.model);
-        free(g_fl.model);
-        g_fl.model = NULL;
-    }
-    fl_lk_free(&g_fl);
+    fl_free_all_models(&g_fl);
     g_fl.initialized = false;
 }
 
@@ -1786,14 +1994,7 @@ void echo_mic_fl_reset_queues(void) {
 void echo_mic_fl_unload_model(void) {
     if (!g_fl.initialized)
         return;
-    fl_ww_bind_model(&g_fl.ww, NULL);
-    fl_ww_bind_model(&g_fl.ref_ww, NULL);
-    if (g_fl.model) {
-        mww_model_free(g_fl.model);
-        free(g_fl.model);
-        g_fl.model = NULL;
-    }
-    fl_lk_free(&g_fl);
+    fl_free_all_models(&g_fl);
     g_fl.loaded_gen = 0;
     g_fl.err_gen = 0;
     g_fl.model_err = false;
@@ -1937,22 +2138,11 @@ void echo_mic_fl_install_prepared(uint32_t model_gen, echo_mic_fl_prepared_t *pr
     }
 
     if (prep->is_lk) {
-        fl_ww_bind_model(&g_fl.ww, NULL);
-        fl_ww_bind_model(&g_fl.ref_ww, NULL);
-        if (g_fl.model) {
-            mww_model_free(g_fl.model);
-            free(g_fl.model);
-            g_fl.model = NULL;
-        }
-        fl_lk_free(&g_fl);
+        fl_free_all_models(&g_fl);
         g_fl.lk_model = prep->lk_model;
         g_fl.lk_state = prep->lk_state;
         g_fl.lk_ref_state = prep->lk_ref_state;
         g_fl.lk_companion_mode = prep->companion;
-        g_fl.lk_pcm_fill = 0;
-        g_fl.lk_ref_tail_hops = 0;
-        g_fl.lk_last_score = 0.0f;
-        g_fl.lk_rearmed = true;
         prep->lk_model = NULL;
         prep->lk_state = NULL;
         prep->lk_ref_state = NULL;
@@ -1969,13 +2159,7 @@ void echo_mic_fl_install_prepared(uint32_t model_gen, echo_mic_fl_prepared_t *pr
     g_fl.ref_ww.sw = prep->sw;
     if (fl_ww_bind_model(&g_fl.ww, prep->mww) != 0 ||
         fl_ww_bind_model(&g_fl.ref_ww, prep->mww) != 0) {
-        fl_ww_bind_model(&g_fl.ww, NULL);
-        fl_ww_bind_model(&g_fl.ref_ww, NULL);
-        if (g_fl.model) {
-            mww_model_free(g_fl.model);
-            free(g_fl.model);
-            g_fl.model = NULL;
-        }
+        fl_free_all_models(&g_fl);
         echo_mic_fl_free_prepared(prep);
         g_fl.model_err = true;
         g_fl.err_gen = model_gen;
@@ -2028,14 +2212,14 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     double mics_aec[FL_HOP * MAX_MICS], echo_hat[FL_HOP * MAX_MICS];
     fl_aec_step(&e->aec, mics_hp, ref_hp, !aec_adapt, mics_aec, echo_hat);
 
-    /* 3. 4x COLA zero-padded STFT (W=640 in N=1024, H=160) */
+    /* 3. 4x COLA zero-padded STFT (W=640 in N=1024, H=160) straight into the ring */
     const int keep = FL_WIN - FL_HOP;
+    const int cur = e->ring_ptr;
     memmove(&e->in_buf[0][0], &e->in_buf[FL_HOP][0], (size_t)(keep * MAX_MICS) * sizeof(double));
     for (int n = 0; n < FL_HOP; n++)
         for (int m = 0; m < MAX_MICS; m++)
             e->in_buf[keep + n][m] = mics_aec[n * MAX_MICS + m];
 
-    c64 Y[FL_BINS][MAX_MICS];
     real_t fft_in[FL_FFT];
     memset(fft_in + FL_WIN, 0, (FL_FFT - FL_WIN) * sizeof(real_t));
     for (int m = 0; m < MAX_MICS; m++) {
@@ -2044,11 +2228,11 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             fft_in[n] = (real_t)(e->in_buf[n][m] * e->win[n]);
         rfft_forward(&e->fft1024, fft_in, tmp);
         for (int f = 0; f < FL_BINS; f++)
-            Y[f][m] = tmp[f];
+            e->Y_ring[cur][f][m] = tmp[f];
     }
 
-    float echo_pwr[FL_BINS];
-    memset(echo_pwr, 0, sizeof(echo_pwr));
+    float *echo_pwr = e->echo_pwr_ring[cur];
+    memset(echo_pwr, 0, FL_BINS * sizeof(float));
     double e_pk = 0.0;
     for (int i = 0; i < FL_HOP * MAX_MICS; i++) {
         double a = fabs(echo_hat[i]);
@@ -2079,7 +2263,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     double sp_tr = 0.0, bg_tr = 0.0;
     for (int f = e->doa_f0; f < e->doa_f1; f++) {
         int df = f - FL_DOA_LO;
-        const c64 *y = Y[f];
+        const c64 *y = e->Y_ring[cur][f];
         for (int i = 0; i < 3; i++) {
             for (int j = 0; j <= i; j++) {
                 c64 o = c64_mul_conj_b(y[i], y[j]);
@@ -2091,14 +2275,8 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         }
     }
 
-    /* 4. Push post-AEC STFT frame into the ring */
+    /* 4. Advance STFT ring pointer */
     bool speech_active = (sp_tr > 1.75 * (bg_tr + 1e-12) && sp_tr > 1e-8);
-    int cur = e->ring_ptr;
-    for (int f = 0; f < FL_BINS; f++) {
-        for (int m = 0; m < MAX_MICS; m++)
-            e->Y_ring[cur][f][m] = Y[f][m];
-        e->echo_pwr_ring[cur][f] = echo_pwr[f];
-    }
     e->ring_ptr = (cur + 1) % FL_RING;
     e->hop_count++;
     int64_t sample_cursor = e->hop_count * FL_HOP;
@@ -2243,14 +2421,10 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         double conf = 0.0;
         double az = fl_whitened_capon_doa(e, true, -1, 4, &conf);
         if (conf >= 0.14) {
-            e->focus_x = cos(az * M_PI / 180.0);
-            e->focus_y = sin(az * M_PI / 180.0);
+            fl_apply_doa(e, az);
             e->wake_hold = 1.0;
             e->freeze_hops = 520;
-            fl_set_geom_focus(e, az);
             fl_update_tar_weights(e);
-            e->live_doa_deg = az;
-            e->has_doa = true;
         }
     } else if (speech_active && e->freeze_hops > 0 && e->wake_hold > 0.45 && max_ec <= 1e-8 &&
                ((e->hop_count & 7) == 0)) {
@@ -2273,8 +2447,8 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         }
     }
 
-    /* 7. Evaluate 8 scan beams + synthesize continuous WNG-bounded target ASR stream */
-    c64 Z_scan[FL_BEAMS][FL_BINS + 8];
+    /* 7. Evaluate scan beams (in-band only for LK, full-band for MWW) + target ASR stream */
+    c64 Z_scan[FL_BEAMS][FL_BINS];
     c64 S_hat[FL_BINS];
     int tap_idx[FL_WPD_TAPS];
     for (int t = 0; t < FL_WPD_TAPS; t++)
@@ -2285,7 +2459,13 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     bool run_wake = wake_en && !e->model_err && (use_lk || (e->model && e->model->valid));
     int scan_count = run_wake ? FL_BEAMS : 0;
     bool echo_res_on = (e->echo_updates > 5 && max_ec > 1e-8);
+    const int sb_lo = (e->sb_f0 > 0) ? (e->sb_f0 - 1) : 0;
+    const int sb_hi = (e->sb_f1 < FL_BINS) ? (e->sb_f1 + 1) : FL_BINS;
+    const int z_f0 = use_lk ? (echo_res_on ? sb_lo : e->sb_f0) : 0;
+    const int z_f1 = use_lk ? (echo_res_on ? sb_hi : e->sb_f1) : FL_BINS;
     double G_res_raw[FL_BINS];
+    double lk_gr_lo[FL_BEAMS][2];
+    double lk_gr_hi[FL_BEAMS][2];
 
     for (int f = 0; f < FL_BINS; f++) {
         c64 yc[FL_WPD_DIM];
@@ -2294,8 +2474,10 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             for (int m = 0; m < MAX_MICS; m++)
                 yc[t * MAX_MICS + m] = ys[m];
         }
-        for (int b = 0; b < scan_count; b++)
-            Z_scan[b][f] = fl_dot6_conj_a(e->W_scan[f][b], yc);
+        if (scan_count > 0 && f >= z_f0 && f < z_f1) {
+            for (int b = 0; b < scan_count; b++)
+                Z_scan[b][f] = fl_dot6_conj_a(e->W_scan[f][b], yc);
+        }
 
         c64 z_bf = fl_dot6_conj_a(e->W_tar[f], yc);
         S_hat[f] = z_bf;
@@ -2315,20 +2497,33 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     }
 
     if (echo_res_on) {
-        for (int b = 0; b < scan_count; b++) {
-            double gr[FL_BINS];
-            for (int f = 0; f < FL_BINS; f++) {
-                double phi_r = 1.25 * e->scan_res[f][b] * e->echo_ema[f];
-                double zp = (double)c64_abs2(Z_scan[b][f]) + 1e-15;
-                double fl = e->freqs[f] < 250.0 ? 0.04 : 0.16;
-                /* Preserve weak speech when the residual estimate approaches beam power. */
-                gr[f] = fl + (1.0 - fl) * zp / (zp + phi_r);
+        if (use_lk && scan_count > 0) {
+            for (int b = 0; b < scan_count; b++) {
+                double gr[FL_BINS];
+                for (int f = sb_lo; f < sb_hi; f++)
+                    gr[f] = fl_scan_res_raw(e, f, b, Z_scan[b][f]);
+                lk_gr_lo[b][0] = gr[sb_lo];
+                lk_gr_lo[b][1] = gr[e->sb_f0];
+                lk_gr_hi[b][0] = gr[e->sb_f1 - 1];
+                lk_gr_hi[b][1] = gr[sb_hi - 1];
+                for (int f = e->sb_f0; f < e->sb_f1; f++) {
+                    double gs = (f > 0 && f < FL_BINS - 1)
+                                    ? (0.2 * gr[f - 1] + 0.6 * gr[f] + 0.2 * gr[f + 1])
+                                    : gr[f];
+                    Z_scan[b][f] = c64_scale(Z_scan[b][f], gs);
+                }
             }
-            for (int f = 0; f < FL_BINS; f++) {
-                double gs = (f > 0 && f < FL_BINS - 1)
-                                ? (0.2 * gr[f - 1] + 0.6 * gr[f] + 0.2 * gr[f + 1])
-                                : gr[f];
-                Z_scan[b][f] = c64_scale(Z_scan[b][f], gs);
+        } else {
+            for (int b = 0; b < scan_count; b++) {
+                double gr[FL_BINS];
+                for (int f = 0; f < FL_BINS; f++)
+                    gr[f] = fl_scan_res_raw(e, f, b, Z_scan[b][f]);
+                for (int f = 0; f < FL_BINS; f++) {
+                    double gs = (f > 0 && f < FL_BINS - 1)
+                                    ? (0.2 * gr[f - 1] + 0.6 * gr[f] + 0.2 * gr[f + 1])
+                                    : gr[f];
+                    Z_scan[b][f] = c64_scale(Z_scan[b][f], gs);
+                }
             }
         }
         for (int f = 0; f < FL_BINS; f++) {
@@ -2347,12 +2542,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     real_t td_out[FL_FFT];
     rfft_inverse(&e->fft1024, S_hat, td_out);
     double target_raw[FL_HOP];
-    for (int n = 0; n < FL_WIN; n++)
-        e->out_ola[n] += td_out[n] * e->win_f[n];
-    for (int n = 0; n < FL_HOP; n++)
-        target_raw[n] = (double)e->out_ola[n];
-    memmove(e->out_ola, e->out_ola + FL_HOP, (size_t)keep * sizeof(real_t));
-    memset(e->out_ola + keep, 0, FL_HOP * sizeof(real_t));
+    fl_ola_hop(e->out_ola, td_out, e->win_f, target_raw, false);
     fl_hpf_step(&e->hp_out, target_raw, target_raw, FL_HOP);
 
     /* 8. Wake detection (1-Conformer SNR-selected LiveKit or 9-beam microWakeWord) */
@@ -2365,7 +2555,9 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         if (run_wake) {
             /* Synthesize the SNR-selected 3-beam wake stream independent of post-wake ASR lock. */
             double wake_raw[FL_HOP];
-            fl_lk_select_wake_hop(e, Z_scan, cur, echo_res_on, e->ref_rms_ema > 0.0015, wake_raw);
+            fl_lk_select_wake_hop(e, Z_scan, cur, tap_idx, echo_res_on,
+                                  echo_res_on ? lk_gr_lo : NULL, echo_res_on ? lk_gr_hi : NULL,
+                                  e->ref_rms_ema > 0.0015, wake_raw);
 
             /* Dedicated detector AGC on wake_raw so wake scaling is independent of ctrl->leveling. */
             bool idle_echo = (e->ref_rms_ema > 0.0015 && e->freeze_hops == 0 &&
@@ -2475,13 +2667,8 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                             conf = conf0;
                         }
                     }
-                    if (conf >= 0.14) {
-                        e->focus_x = cos(az * M_PI / 180.0);
-                        e->focus_y = sin(az * M_PI / 180.0);
-                        fl_set_geom_focus(e, az);
-                        e->live_doa_deg = az;
-                        e->has_doa = true;
-                    }
+                    if (conf >= 0.14)
+                        fl_apply_doa(e, az);
                     e->wake_hold = 1.0;
                     e->freeze_hops = 520;
                     fl_update_tar_weights(e);
@@ -2496,15 +2683,8 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             rfft_inverse_x4(&e->fft1024, Z_scan[b], Z_scan[b + 1], Z_scan[b + 2], Z_scan[b + 3], t0,
                             t1, t2, t3);
             real_t *ts[4] = {t0, t1, t2, t3};
-            for (int u = 0; u < 4; u++) {
-                real_t *ola = e->scan_ola[b + u];
-                for (int n = 0; n < FL_WIN; n++)
-                    ola[n] += ts[u][n] * e->win_f[n];
-                for (int n = 0; n < FL_HOP; n++)
-                    scan_td[b + u][n] = (double)ola[n];
-                memmove(ola, ola + FL_HOP, (size_t)keep * sizeof(real_t));
-                memset(ola + keep, 0, FL_HOP * sizeof(real_t));
-            }
+            for (int u = 0; u < 4; u++)
+                fl_ola_hop(e->scan_ola[b + u], ts[u], e->win_f, scan_td[b + u], false);
         }
 
         double th = (wake_th >= 0.05 && wake_th <= 1.0) ? wake_th : FL_DEFAULT_TH;
@@ -2540,13 +2720,8 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                 double conf = 0;
                 int scan = beam == FL_BEAMS ? -1 : beam;
                 double az = fl_whitened_capon_doa(e, true, scan, 18, &conf);
-                if (conf >= 0.14) {
-                    e->focus_x = cos(az * M_PI / 180.0);
-                    e->focus_y = sin(az * M_PI / 180.0);
-                    fl_set_geom_focus(e, az);
-                    e->live_doa_deg = az;
-                    e->has_doa = true;
-                }
+                if (conf >= 0.14)
+                    fl_apply_doa(e, az);
             }
             e->wake_hold = 1.0;
             e->freeze_hops = 520;
