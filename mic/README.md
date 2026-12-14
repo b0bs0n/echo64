@@ -6,7 +6,7 @@ Just as `dsp/` provides a single shared playback sink for every Linux audio clie
 
 1. **Raw stream (`pcm.echo_mic_raw` / `/run/echo-mic/raw.ring`)**: native sample rate (`96 kHz` on `cannoli`, `48 kHz` on `churro`), 5 canonical `S32_LE` channels (`ch0..ch2` live microphones + `ch3..ch4` sample-locked hardware `DL2` AEC reference).
 2. **Clean stream (`pcm.echo_mic_clean`, default capture via `asym` / `/run/echo-mic/clean.ring`)**: `16 kHz` mono `S16_LE` voice stream processed in-process by the synchronous single-threaded NEON **FlushLock** engine (10 ms / 160-sample step, input PGA normalization, volume-invariant Kalman PBFDAF + Hammerstein nonlinear AEC, shared WNG-bounded 6×6 2-tap / 40 ms convolutional WPD beamformer with continuous directional focus, noise-gated output AGC, and multi-slot STFT SNR-selected LiveKit v2 Conformer `.lkww` wake detection).
-3. **Wake, heading (DOA), and control sideband**: lock-free 128-byte seqlock state snapshot (`/run/echo-mic/state`), per-block wake/DOA metadata in `clean.ring`, and `AF_UNIX` binary RPC socket (`/run/echo-mic/ctl.sock`).
+3. **Wake, heading (DOA), and control sideband**: lock-free 192-byte ABI v2 seqlock state snapshot (`/run/echo-mic/state`), per-block wake/DOA metadata in `clean.ring`, and `AF_UNIX` binary RPC socket (`/run/echo-mic/ctl.sock`).
 
 ---
 
@@ -86,7 +86,7 @@ All runtime artifacts live under `/run/echo-mic/` (override with `--run-dir <dir
 | File | Mode | Purpose |
 |---|---|---|
 | `lock` | `0644` | Exclusive `flock(LOCK_EX)` held by the live `echo-micd` instance. |
-| `state` | `0644` | 128-byte lock-free seqlock telemetry & config snapshot (`echo_mic_state_t` in [echo_mic_abi.h](echo_mic_abi.h)). |
+| `state` | `0644` | 192-byte ABI v2 lock-free seqlock telemetry & config snapshot (`echo_mic_state_t` in [echo_mic_abi.h](echo_mic_abi.h)), with symmetric per-slot `slot_gen[4]`, `slot_err_gen[4]`, and `slot_threshold[4]`. |
 | `raw.ring` | `0600` | Versioned SPMC block ring (`32 × 20 ms`, `5 ch` `S32_LE`). Read-only FDs are handed out via `SCM_RIGHTS` over `ctl.sock`. |
 | `clean.ring` | `0600` | Versioned SPMC block ring (`128 × 20 ms`, `1 ch` `16 kHz` `S16_LE` + per-block `WAKE`/`DOA`/gain metadata). |
 | `ctl.sock` | `0600` | `AF_UNIX` `SOCK_STREAM` for ring subscriptions (`SCM_RIGHTS`), controls, and `.lkww` model uploads. Peer UID is checked via `SO_PEERCRED` at `accept()` (root only unless started with `--allow-unprivileged-ctl`). |
@@ -111,7 +111,7 @@ echo-mic-ctl wake <0|1>                                  # enable/disable wake w
 echo-mic-ctl aec-adapt <0|1>                             # enable/freeze AEC filter adaptation
 echo-mic-ctl leveling <0|1>                              # enable/disable speech-gated output leveler
 echo-mic-ctl gain <0..59>                                # set hardware ADC gain in dB
-echo-mic-ctl threshold <0.0..1.0>                        # set live wake threshold (0 = model default)
+echo-mic-ctl threshold <0.0..1.0>                             # set slot 0 wake threshold (0 = model default)
 echo-mic-ctl force-lock                                       # trigger one-shot directional beamformer lock
 echo-mic-ctl load <model.lkww> [--slot 0..3] [--threshold F]  # hot-load LiveKit v2 Conformer model
 echo-mic-ctl unload [--slot 0..3|all]                         # unload wake word model slot (default 0)

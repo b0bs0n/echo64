@@ -325,13 +325,13 @@ static void test_lkww_fuzz_and_multislot(void) {
     }
     CHECK(fired_slot1 == 1, "enabled slot 1 fired %d times (expected 1)", fired_slot1);
 
-    /* Error in slot 2 sets slot_mask error bit 2 without setting legacy slot-0 CLN_MODEL_ERR */
+    /* Error in slot 2 sets slot_err_gen[2] and error bit 2 without touching slot 0 */
     uint8_t *bad = dup_buf((const uint8_t *)"BAD_LKWW", 8);
     echo_mic_fl_load_model(2u, 3u, bad, 8u);
     echo_mic_fl_process(mics, ref, 0, &ctrl, out, &meta);
-    CHECK((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) == 0u && meta.model_err_gen == 0u,
-          "slot 2 error leaked into legacy slot-0 error (flags=0x%x err_gen=%u)",
-          meta.clean_flags, meta.model_err_gen);
+    CHECK(meta.slot_err_gen[0] == 0u && meta.slot_err_gen[2] == 3u,
+          "slot 2 error tracking mismatch (err0=%u err2=%u)",
+          meta.slot_err_gen[0], meta.slot_err_gen[2]);
     CHECK((meta.slot_mask & ECHO_MIC_SLOT_LOADED_BIT(0u)) != 0u &&
               (meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(2u)) != 0u,
           "slot 2 error broke slot 0 state (slot_mask=0x%x)", meta.slot_mask);

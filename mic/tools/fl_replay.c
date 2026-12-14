@@ -347,14 +347,16 @@ static void hash_block(sha256_t *sh, const int16_t out[ECHO_MIC_CLEAN_BLOCK],
     put_f32(sh, meta->doa_deg);
     put_u32(sh, (meta->clean_flags & ECHO_MIC_CLN_LOCKED) ? 1u : 0u);
     put_f32(sh, meta->gain_db);
-    put_u32(sh, meta->model_err_gen);
+    put_u32(sh, meta->slot_mask);
+    for (uint32_t s = 0u; s < ECHO_MIC_WAKE_SLOTS; s++)
+        put_u32(sh, meta->slot_err_gen[s]);
 
     st->blocks++;
     if (meta->clean_flags & ECHO_MIC_CLN_LOCKED)
         st->locked_blocks++;
     if (meta->clean_flags & ECHO_MIC_CLN_HAS_DOA)
         st->doa_blocks++;
-    if (meta->clean_flags & ECHO_MIC_CLN_MODEL_ERR)
+    if ((meta->slot_mask & (0xFu << 16)) != 0u)
         st->model_err_blocks++;
     if (meta->score > st->max_score)
         st->max_score = meta->score;
@@ -441,7 +443,6 @@ static void fl_case(const char *name, uint32_t board, double echo_db, const mode
         ctrl.muted = cut;
         ctrl.force_lock = (b == 470);
         ctrl.mic_gain_db = (b >= 540) ? 35 : 20;
-        ctrl.wake_threshold = 0.0f;
 
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
         if (meta.clean_flags & ECHO_MIC_CLN_FIRED) {
@@ -520,11 +521,10 @@ static int raw_replay(const char *path, uint32_t board, uint32_t channels, const
         if (meta.clean_flags & ECHO_MIC_CLN_FIRED) {
             wake_seq++;
             st.fired++;
-            printf("# wake t=%.2fs score=%.3f doa=%.1f%s%s\n",
-                   (double)st.blocks / (double)BLOCKS_PER_S, (double)meta.score,
+            printf("# wake t=%.2fs slot=%u score=%.3f doa=%.1f%s\n",
+                   (double)st.blocks / (double)BLOCKS_PER_S, meta.wake_slot, (double)meta.score,
                    (double)meta.doa_deg,
-                   (meta.clean_flags & ECHO_MIC_CLN_LOCKED_BEAM) ? " locked-beam" : "",
-                   (meta.clean_flags & ECHO_MIC_CLN_FLUSH) ? " flush" : "");
+                   (meta.clean_flags & ECHO_MIC_CLN_LOCKED_BEAM) ? " locked-beam" : "");
         }
         if (meta.clean_flags & ECHO_MIC_CLN_CANCELING) {
             for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {

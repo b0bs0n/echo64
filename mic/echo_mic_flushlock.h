@@ -26,20 +26,19 @@ typedef struct {
     int muted;
     int force_lock; /* one-shot directional lock pulse */
     int leveling;
-    int mic_gain_db;                         /* hardware PGA gain 0..59 dB */
-    float wake_threshold;                    /* slot 0 override: 0 = model default, else [0.01, 0.99] */
-    uint32_t slot_disable_mask;              /* bit s = 1 disables wake slot s (0 = all enabled) */
-    float slot_threshold[ECHO_MIC_WAKE_SLOTS]; /* per-slot override (0 = model default / wake_threshold for slot 0) */
+    int mic_gain_db;                           /* hardware PGA gain 0..59 dB */
+    uint32_t slot_disable_mask;                /* bit s = 1 disables wake slot s (0 = all enabled) */
+    float slot_threshold[ECHO_MIC_WAKE_SLOTS]; /* per-slot threshold override (0 = model default) */
 } echo_mic_fl_ctrl_t;
 
 typedef struct {
-    uint32_t clean_flags;   /* ECHO_MIC_CLN_* bitmask */
+    uint32_t clean_flags;                      /* ECHO_MIC_CLN_* bitmask */
     float score;
     float doa_deg;
     float gain_db;
-    uint32_t wake_slot;     /* firing slot 0..ECHO_MIC_WAKE_SLOTS-1 when ECHO_MIC_CLN_FIRED */
-    uint32_t slot_mask;     /* bits 0..3 loaded, 8..11 enabled, 16..19 model_err */
-    uint32_t model_err_gen; /* non-zero when ECHO_MIC_CLN_MODEL_ERR is set */
+    uint32_t wake_slot;                        /* firing slot 0..ECHO_MIC_WAKE_SLOTS-1 when FIRED */
+    uint32_t slot_mask;                        /* bits 0..3 loaded, 8..11 enabled, 16..19 model_err */
+    uint32_t slot_err_gen[ECHO_MIC_WAKE_SLOTS]; /* rejected model_gen per slot 0..3 */
 } echo_mic_fl_out_t;
 
 /* Initialize global in-process FlushLock engine (MAX_MICS=3) for board_id (CANNOLI/CHURRO). */

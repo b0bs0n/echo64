@@ -25,16 +25,17 @@ MIC_DIR = Path(__file__).resolve().parent
 MICD = MIC_DIR / "echo-micd"
 MICCTL = MIC_DIR / "echo-mic-ctl"
 
+ABI_VERSION = 2
+
 MSG_MAGIC = 0x47534D45
 MSG_REPLY = 1
 MSG_SUB_RING = 2
-MSG_SUB_EVENTS = 3
-MSG_SET_CTL = 4
-MSG_LOAD_MODEL = 6
-MSG_UNLOAD_MODEL = 7
-MSG_SET_SLOT_CTL = 8
+MSG_SET_CTL = 3
+MSG_FORCE_LOCK = 4
+MSG_LOAD_MODEL = 5
+MSG_UNLOAD_MODEL = 6
+MSG_SET_SLOT_CTL = 7
 ERR_INVAL = 1
-ERR_UNSUP = 2
 RING_RAW = 1
 RING_CLEAN = 2
 
@@ -44,12 +45,11 @@ ST_RUNNING = 1 << 0
 ST_HW_MUTED = 1 << 1
 ST_SOFT_MUTED = 1 << 2
 ST_HUSHED = 1 << 3
-CLN_FIRED = 1 << 3
-CLN_LOCKED = 1 << 4
-CLN_FLUSH = 1 << 7
-CLN_HAS_DOA = 1 << 8
-STATE_FMT = "<IIIIQQifIIfffIQffIIIIIII5I"
-assert struct.calcsize(STATE_FMT) == 128
+CLN_FIRED = 1 << 2
+CLN_LOCKED = 1 << 3
+CLN_HAS_DOA = 1 << 6
+STATE_FMT = "<IIIIQQiIIIIIffQfIffIII3I4I4I4f8I"
+assert struct.calcsize(STATE_FMT) == 192
 SLOT_FMT = "<QQQQIIIIfffI"
 assert struct.calcsize(SLOT_FMT) == 64
 
@@ -242,18 +242,18 @@ def test_hush_then_mute_scrubs_raw(tmp: Path) -> None:
 
 
 def test_gain_threshold_clamp(tmp: Path) -> None:
-    """CLI and SET_CTL gain/threshold are clamped so hw, state, and FlushLock agree."""
+    """CLI and control RPC gain/threshold are clamped so hw, state, and FlushLock agree."""
     cases = [
-        (["--gain", "-5", "--threshold", "5.0"], "0dB", "0.990"),
-        (["--gain", "99", "--threshold", "0.001"], "59dB", "0.010"),
+        (["--gain", "-5", "--threshold", "5.0"], "0dB", "0.990,0.000,0.000,0.000"),
+        (["--gain", "99", "--threshold", "0.001"], "59dB", "0.010,0.000,0.000,0.000"),
     ]
-    for i, (args, want_gain, want_th) in enumerate(cases):
+    for i, (args, want_gain, want_ths) in enumerate(cases):
         run_dir = tmp / f"run_clamp{i}"
         daemon = start_daemon(run_dir, "--mock-fast", *args)
         try:
             st = ctl(run_dir, "status")
             assert status_field(st, "gain_hw") == want_gain, st
-            assert status_field(st, "threshold") == want_th, st
+            assert status_field(st, "slot_ths") == want_ths, st
         finally:
             stop_daemon(daemon)
 
@@ -262,19 +262,19 @@ def test_gain_threshold_clamp(tmp: Path) -> None:
     try:
         st = ctl(run_dir, "status")
         assert status_field(st, "gain_hw") == "20dB", st
-        assert status_field(st, "threshold") == "0.000", st
+        assert status_field(st, "slot_ths") == "0.000,0.000,0.000,0.000", st
         ctl(run_dir, "gain", "99")
         ctl(run_dir, "threshold", "5.0")
         time.sleep(0.05)
         st = ctl(run_dir, "status")
         assert status_field(st, "gain_hw") == "59dB", st
-        assert status_field(st, "threshold") == "0.990", st
+        assert status_field(st, "slot_ths") == "0.990,0.000,0.000,0.000", st
         ctl(run_dir, "gain", "-7")
         ctl(run_dir, "threshold", "nan")
         time.sleep(0.05)
         st = ctl(run_dir, "status")
         assert status_field(st, "gain_hw") == "0dB", st
-        assert status_field(st, "threshold") == "0.000", st
+        assert status_field(st, "slot_ths") == "0.000,0.000,0.000,0.000", st
     finally:
         stop_daemon(daemon)
 
@@ -284,22 +284,25 @@ def test_set_ctl_cannot_forge_hw_mute(tmp: Path) -> None:
     run_dir = tmp / "run_forge"
     daemon = start_daemon(run_dir, "--mock-fast")
     try:
-        req = struct.pack("<IIif", 0xFFFFFFFF, 0xFFFFFFFF, 30, 0.5)
+        req = struct.pack("<IIiI", 0xFFFFFFFF, 0xFFFFFFFF, 30, 0)
         assert rpc(run_dir, MSG_SET_CTL, req) == 0
         time.sleep(0.05)
         st = ctl(run_dir, "status")
         assert status_field(st, "hw_muted") == "0", st
         assert status_field(st, "soft_muted") == "1" and status_field(st, "hushed") == "1", st
-        assert status_field(st, "gain_hw") == "30dB" and status_field(st, "threshold") == "0.500", st
+        assert status_field(st, "gain_hw") == "30dB", st
+
+        # Non-zero reserved word must be rejected explicitly.
+        assert rpc(run_dir, MSG_SET_CTL, struct.pack("<IIiI", 0, 0, 20, 1)) == ERR_INVAL
 
         # Clearing every bit must not report (or latch) hardware mute either.
-        assert rpc(run_dir, MSG_SET_CTL, struct.pack("<IIif", 0xFFFFFFFF, 0, 20, 0.0)) == 0
+        assert rpc(run_dir, MSG_SET_CTL, struct.pack("<IIiI", 0xFFFFFFFF, 0, 20, 0)) == 0
         time.sleep(0.05)
         st = ctl(run_dir, "status")
         assert status_field(st, "hw_muted") == "0" and status_field(st, "soft_muted") == "0", st
 
-        # The retired push-event subscription is refused explicitly.
-        assert rpc(run_dir, MSG_SUB_EVENTS) == ERR_UNSUP
+        # Unknown message type returns ERR_INVAL.
+        assert rpc(run_dir, 99) == ERR_INVAL
     finally:
         stop_daemon(daemon)
 
@@ -341,18 +344,24 @@ class FakeDaemon:
 
     def __init__(self, run_dir: Path):
         run_dir.mkdir()
-        self.state_vals = [STATE_MAGIC, 1, 2, ST_RUNNING, 1, 0, 20, 0.0, 0, 0, 0.0, 0.0, 0.0, 0, 0,
-                           0.0, 0.0, 0, 0, 1, 96000, 5, 16000, 0, 0, 0, 0, 0, 0]
+        self.state_vals = [
+            # Cache line 0 (13 fields)
+            STATE_MAGIC, ABI_VERSION, 2, ST_RUNNING, 1, 0, 20, 0, 1, 96000, 5, 16000, 0.0, 0.0,
+            # Cache line 1 (15 fields)
+            0, 0.0, 0, 0.0, 0.0, 0, 0, 0x0F00, 0, 0, 0, 0, 0, 0, 0,
+            # Cache line 2 (16 fields)
+            0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
         (run_dir / "state").write_bytes(struct.pack(STATE_FMT, *self.state_vals))
         self.state_f = open(run_dir / "state", "r+b")
-        self.state = mmap.mmap(self.state_f.fileno(), 128)
+        self.state = mmap.mmap(self.state_f.fileno(), 192)
 
         ring_path = run_dir / "clean.ring"
         ring_path.write_bytes(b"\0" * (128 + self.STRIDE * self.SLOTS))
         self.ring_f = open(ring_path, "r+b")
         self.ring = mmap.mmap(self.ring_f.fileno(), 0)
-        struct.pack_into("<IIIIIIIIIIQ", self.ring, 0, RING_MAGIC, 1, RING_CLEAN, 1, 16000, 1, 2,
-                         self.BLOCK, self.SLOTS, self.STRIDE, 1)
+        struct.pack_into("<IIIIIIIIIIQ", self.ring, 0, RING_MAGIC, ABI_VERSION, RING_CLEAN, 1,
+                         16000, 1, 2, self.BLOCK, self.SLOTS, self.STRIDE, 1)
 
         self.notify_r, self.notify_w = os.pipe()
         os.set_blocking(self.notify_r, False)
@@ -415,14 +424,13 @@ def test_watch_wake_and_doa(tmp: Path) -> None:
         # Same heading within 100 ms collapses; a wake block reports itself and the 5 degree move.
         fake.write_block(0, CLN_HAS_DOA, doa=90.0, gain=3.0, score=0.1)
         fake.write_block(1, CLN_HAS_DOA, doa=90.5, gain=3.0, score=0.2)
-        fake.write_block(2, CLN_FIRED | CLN_HAS_DOA | CLN_LOCKED | CLN_FLUSH, wake_seq=1, score=0.93,
+        fake.write_block(2, CLN_FIRED | CLN_HAS_DOA | CLN_LOCKED, wake_seq=1, score=0.93,
                          doa=95.0, gain=4.0, wake_slot=0)
         fake.notify()
         assert lines.next_event() == {"event": "doa", "doa": 90.0, "locked": 0, "canceling": 0,
                                       "gain_db": 3.0, "score": 0.1}
         assert lines.next_event() == {"event": "wake", "seq": 1, "slot": 0, "frame": 960,
-                                      "score": 0.93, "doa": 95.0, "flush": 1, "locked": 1,
-                                      "locked_beam": 0}
+                                      "score": 0.93, "doa": 95.0, "locked": 1, "locked_beam": 0}
         ev = lines.next_event()
         assert ev["event"] == "doa" and ev["doa"] == 95.0 and ev["locked"] == 1, ev
 
@@ -520,48 +528,70 @@ def main() -> int:
                     peak = max(peak, max(abs(x) for x in s))
             assert peak > 100, f"expected non-zero FlushLock output after unmute, got peak={peak}"
 
-            # 4. Verify invalid .lkww cleanly tracks err_gen, wire back-compat, and per-slot control
+            # 4. Verify invalid .lkww cleanly tracks per-slot err_gen, strict ABI v2 validation, and slot control
             load_bad1 = ctl(run_dir, "load", str(bad_model), "--slot", "0", "--threshold", "0.45")
             assert "slot=0 model_gen=1" in load_bad1, load_bad1
-            st_bad1 = wait_status(run_dir, lambda s: "model_gen=1 err_gen=1" in s, timeout=3.0)
+            st_bad1 = wait_status(
+                run_dir,
+                lambda s: status_field(s, "slot_gens") == "1,0,0,0" and status_field(s, "slot_errs") == "1,0,0,0",
+                timeout=3.0,
+            )
             assert int(status_field(st_bad1, "slots"), 16) == 0x10F00, st_bad1
-            assert status_field(st_bad1, "threshold") == "0.000", st_bad1
+            assert status_field(st_bad1, "slot_ths") == "0.000,0.000,0.000,0.000", st_bad1
 
-            # Legacy v1 wire compatibility: offset 0 = sliding_window=8, offset 12 = wake_slot=0
-            # must still target slot 0 (not fail with ERR_INVAL or land in a wrong slot).
-            legacy_payload = struct.pack("<IfII", 8, 0.45, len(bad_model.read_bytes()), 0) + bad_model.read_bytes()
-            assert rpc(run_dir, MSG_LOAD_MODEL, legacy_payload) == 0
-            st_bad2 = wait_status(run_dir, lambda s: "model_gen=2 err_gen=2" in s, timeout=3.0)
-            assert int(status_field(st_bad2, "slots"), 16) == 0x10F00, st_bad2
-            assert status_field(st_bad2, "threshold") == "0.000", st_bad2
+            # Second invalid load into slot 2 tracks slot_errs[2] independently of slot 0
+            load_bad2 = ctl(run_dir, "load", str(bad_model), "--slot", "2", "--threshold", "0.45")
+            assert "slot=2 model_gen=2" in load_bad2, load_bad2
+            st_bad2 = wait_status(
+                run_dir,
+                lambda s: status_field(s, "slot_gens") == "1,0,2,0" and status_field(s, "slot_errs") == "1,0,2,0",
+                timeout=3.0,
+            )
+            assert int(status_field(st_bad2, "slots"), 16) == 0x50F00, st_bad2
 
-            # Invalid SET_SLOT_CTL & UNLOAD_MODEL payloads must return ERR_INVAL
+            # Strict ABI v2 validation: non-zero reserved, empty UNLOAD_MODEL, empty SET_SLOT_CTL mask
+            bad_bytes = bad_model.read_bytes()
+            assert rpc(run_dir, MSG_LOAD_MODEL, struct.pack("<IfII", 0, 0.45, len(bad_bytes), 1) + bad_bytes) == ERR_INVAL
+            assert rpc(run_dir, MSG_UNLOAD_MODEL, b"") == ERR_INVAL
+            assert rpc(run_dir, MSG_UNLOAD_MODEL, struct.pack("<I", 4)) == ERR_INVAL
+            assert rpc(run_dir, MSG_SET_SLOT_CTL, struct.pack("<IIIf", 1, 0, 0, 0.0)) == ERR_INVAL
             assert rpc(run_dir, MSG_SET_SLOT_CTL, struct.pack("<IIIf", 4, 1, 1, 0.0)) == ERR_INVAL
             assert rpc(run_dir, MSG_SET_SLOT_CTL, struct.pack("<IIIf", 1, 0x10, 1, 0.0)) == ERR_INVAL
             assert rpc(run_dir, MSG_SET_SLOT_CTL, struct.pack("<IIIf", 1, 1, 2, 0.0)) == ERR_INVAL
-            assert rpc(run_dir, MSG_UNLOAD_MODEL, struct.pack("<I", 4)) == ERR_INVAL
+            assert rpc(run_dir, MSG_FORCE_LOCK, b"\x00") == ERR_INVAL
 
-            # Toggle slot 1 enable off/on and verify slot_mask reflects it
+            # Toggle slot 1 enable off/on and verify slot_mask + slot_ths reflect it
             ctl(run_dir, "slot", "1", "--enable", "0", "--threshold", "0.35")
             st_s1_off = wait_status(
-                run_dir, lambda s: int(status_field(s, "slots"), 16) == 0x10D00, timeout=3.0
+                run_dir, lambda s: int(status_field(s, "slots"), 16) == 0x50D00, timeout=3.0
             )
-            assert "slot_gens=0,0,0" in st_s1_off, st_s1_off
+            assert status_field(st_s1_off, "slot_ths") == "0.000,0.350,0.000,0.000", st_s1_off
             ctl(run_dir, "slot", "1", "--enable", "1")
-            wait_status(run_dir, lambda s: int(status_field(s, "slots"), 16) == 0x10F00, timeout=3.0)
+            wait_status(run_dir, lambda s: int(status_field(s, "slots"), 16) == 0x50F00, timeout=3.0)
 
-            # Unload slot 0 clears err_gen and resets threshold
+            # Unload slot 0 clears slot 0 error/threshold while keeping slot 2 error intact
             ctl(run_dir, "threshold", "0.33")
-            wait_status(run_dir, lambda s: status_field(s, "threshold") == "0.330", timeout=3.0)
+            wait_status(run_dir, lambda s: status_field(s, "slot_ths") == "0.330,0.350,0.000,0.000", timeout=3.0)
             ctl(run_dir, "unload")
             st_u0 = wait_status(
                 run_dir,
-                lambda s: "model_gen=0 err_gen=0" in s and int(status_field(s, "slots"), 16) == 0x00F00,
+                lambda s: status_field(s, "slot_gens") == "0,0,2,0"
+                and status_field(s, "slot_errs") == "0,0,2,0"
+                and int(status_field(s, "slots"), 16) == 0x40F00,
                 timeout=3.0,
             )
-            assert status_field(st_u0, "threshold") == "0.000", st_u0
+            assert status_field(st_u0, "slot_ths") == "0.000,0.350,0.000,0.000", st_u0
+            ctl(run_dir, "unload", "--slot", "all")
+            wait_status(
+                run_dir,
+                lambda s: status_field(s, "slot_gens") == "0,0,0,0"
+                and status_field(s, "slot_errs") == "0,0,0,0"
+                and status_field(s, "slot_ths") == "0.000,0.000,0.000,0.000"
+                and int(status_field(s, "slots"), 16) == 0x00F00,
+                timeout=3.0,
+            )
 
-            # 5. Optional real .lkww rapid consecutive & multi-slot hot-loads (incl. slot_gens)
+            # 5. Optional real .lkww rapid consecutive & multi-slot hot-loads (incl. slot_gens & slot_ths)
             real_model = os.environ.get("ECHO_WAKE_MODEL", "")
             if real_model and Path(real_model).is_file():
                 load_ok1 = ctl(run_dir, "load", real_model, "--slot", "0", "--threshold", "0.40")
@@ -572,21 +602,26 @@ def main() -> int:
                 assert "slot=0 model_gen=5" in load_ok3, load_ok3
                 st_ok = wait_status(
                     run_dir,
-                    lambda s: "model_gen=5 err_gen=0" in s and int(status_field(s, "slots"), 16) == 0x00F03,
+                    lambda s: status_field(s, "slot_gens") == "5,4,0,0"
+                    and status_field(s, "slot_errs") == "0,0,0,0"
+                    and int(status_field(s, "slots"), 16) == 0x00F03,
                     timeout=10.0,
                 )
-                assert "wake_en=1" in st_ok and status_field(st_ok, "threshold") == "0.420", st_ok
-                assert status_field(st_ok, "slot_gens") == "4,0,0", st_ok
+                assert "wake_en=1" in st_ok, st_ok
+                assert status_field(st_ok, "slot_ths") == "0.420,0.350,0.000,0.000", st_ok
                 ctl(run_dir, "unload", "--slot", "1")
                 st_ok2 = wait_status(
                     run_dir, lambda s: int(status_field(s, "slots"), 16) == 0x00F01, timeout=3.0
                 )
-                assert "model_gen=5 err_gen=0" in st_ok2 and status_field(st_ok2, "slot_gens") == "0,0,0", st_ok2
+                assert status_field(st_ok2, "slot_gens") == "5,0,0,0", st_ok2
+                assert status_field(st_ok2, "slot_ths") == "0.420,0.000,0.000,0.000", st_ok2
                 ctl(run_dir, "unload", "--slot", "all")
                 st_ok3 = wait_status(
                     run_dir, lambda s: int(status_field(s, "slots"), 16) == 0x00F00, timeout=3.0
                 )
-                assert "model_gen=0 err_gen=0" in st_ok3 and status_field(st_ok3, "slot_gens") == "0,0,0", st_ok3
+                assert status_field(st_ok3, "slot_gens") == "0,0,0,0", st_ok3
+                assert status_field(st_ok3, "slot_errs") == "0,0,0,0", st_ok3
+                assert status_field(st_ok3, "slot_ths") == "0.000,0.000,0.000,0.000", st_ok3
 
             # 6. Verify hush is independent of persistent soft_muted
             ctl(run_dir, "hush", "1")

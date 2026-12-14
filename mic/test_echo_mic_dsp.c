@@ -153,7 +153,7 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 	assert(erle_db > minimum);
 	assert(erle_frz > minimum);
 
-	/* Invalid .lkww must cleanly set ECHO_MIC_CLN_MODEL_ERR and track generation across reloads. */
+	/* Invalid .lkww must cleanly set per-slot error bit and slot_err_gen across reloads. */
 	static const uint8_t bad_model[] = "NOT_A_VALID_LKWW";
 	uint8_t *b7 = malloc(sizeof(bad_model));
 	assert(b7 != NULL);
@@ -166,18 +166,17 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 	bad_ctrl.aec_adapt = 1;
 	bad_ctrl.mic_gain_db = 20;
 	echo_mic_fl_process(mics, ref, 1, &bad_ctrl, out_s16, &meta);
-	assert((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) != 0 && meta.model_err_gen == 7u);
-	assert((meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(0u)) != 0u);
+	assert(meta.slot_err_gen[0] == 7u && (meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(0u)) != 0u);
 
-	/* Second invalid model must advance model_err_gen from 7 to 8 (Bug 3 regression). */
+	/* Second invalid model must advance slot_err_gen[0] from 7 to 8. */
 	uint8_t *b8 = malloc(sizeof(bad_model));
 	assert(b8 != NULL);
 	memcpy(b8, bad_model, sizeof(bad_model));
 	echo_mic_fl_load_model(0u, 8u, b8, sizeof(bad_model));
 	echo_mic_fl_process(mics, ref, 1, &bad_ctrl, out_s16, &meta);
-	assert((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) != 0 && meta.model_err_gen == 8u);
+	assert(meta.slot_err_gen[0] == 8u && (meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(0u)) != 0u);
 
-	/* Invalid model in slot 2 sets its own error bit without hijacking legacy slot 0 model_err_gen. */
+	/* Invalid model in slot 2 sets its own error bit and slot_err_gen[2] independently. */
 	uint8_t *b9 = malloc(sizeof(bad_model));
 	assert(b9 != NULL);
 	memcpy(b9, bad_model, sizeof(bad_model));
@@ -185,19 +184,18 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 	echo_mic_fl_process(mics, ref, 1, &bad_ctrl, out_s16, &meta);
 	assert((meta.slot_mask & (ECHO_MIC_SLOT_ERR_BIT(0u) | ECHO_MIC_SLOT_ERR_BIT(2u))) ==
 	       (ECHO_MIC_SLOT_ERR_BIT(0u) | ECHO_MIC_SLOT_ERR_BIT(2u)));
-	assert((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) != 0 && meta.model_err_gen == 8u);
+	assert(meta.slot_err_gen[0] == 8u && meta.slot_err_gen[1] == 0u &&
+	       meta.slot_err_gen[2] == 9u && meta.slot_err_gen[3] == 0u);
 
-	/* Unload slot 0 clears legacy model_err_gen while leaving slot 2's error bit intact. */
+	/* Unload slot 0 clears slot 0 error while leaving slot 2 intact. */
 	echo_mic_fl_unload_model(0u);
 	echo_mic_fl_process(mics, ref, 1, &bad_ctrl, out_s16, &meta);
-	assert((meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(0u)) == 0u);
-	assert((meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(2u)) != 0u);
-	assert((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) == 0 && meta.model_err_gen == 0u);
+	assert((meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(0u)) == 0u && meta.slot_err_gen[0] == 0u);
+	assert((meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(2u)) != 0u && meta.slot_err_gen[2] == 9u);
 
 	echo_mic_fl_unload_model(ECHO_MIC_SLOT_ALL);
 	echo_mic_fl_process(mics, ref, 1, &bad_ctrl, out_s16, &meta);
-	assert((meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(2u)) == 0u);
-	assert((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) == 0 && meta.model_err_gen == 0u);
+	assert((meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(2u)) == 0u && meta.slot_err_gen[2] == 0u);
 
 	echo_mic_fl_deinit();
 }

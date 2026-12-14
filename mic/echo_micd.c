@@ -82,7 +82,7 @@ static const struct {
 } k_dyn_words[] = {
 	{ ECHO_MIC_STATE_WORD(flags), ECHO_MIC_STATE_WORD(flags) + 1u },
 	{ ECHO_MIC_STATE_WORD(heartbeat_ns), ECHO_MIC_STATE_WORD(board_id) },
-	{ ECHO_MIC_STATE_WORD(slot_mask), ECHO_MIC_STATE_WORD(slot_gen) + (ECHO_MIC_WAKE_SLOTS - 1u) },
+	{ ECHO_MIC_STATE_WORD(doa_deg), ECHO_MIC_STATE_WORD(reserved1) },
 };
 
 #define N_OF(a) (sizeof(a) / sizeof((a)[0]))
@@ -466,17 +466,15 @@ static void state_publish(daemon_t *d, echo_mic_state_words_t *st, uint32_t ctl)
 	}
 	if (echo_mic_hw_ref_valid(d->hw))
 		flags |= ECHO_MIC_ST_REF_VALID;
-	if ((st->s.slot_mask & ((1u << ECHO_MIC_WAKE_SLOTS) - 1u)) != 0u || st->s.model_gen > 0u)
-		flags |= ECHO_MIC_ST_MODEL_LOADED;
-	if (st->s.model_gen > 0u && st->s.model_err_gen == st->s.model_gen)
-		flags |= ECHO_MIC_ST_MODEL_ERR;
 
 	st->s.flags        = flags;
 	st->s.heartbeat_ns = now_mono_ns();
 	st->s.mic_gain_db  = __atomic_load_n(&d->mic_gain_db, __ATOMIC_RELAXED);
 	st->s.xruns        = __atomic_load_n(&d->xruns, __ATOMIC_RELAXED);
-	st->w[ECHO_MIC_STATE_WORD(wake_threshold)] =
-		__atomic_load_n(&d->slot_threshold_bits[0], __ATOMIC_RELAXED);
+	for (uint32_t s = 0u; s < ECHO_MIC_WAKE_SLOTS; s++) {
+		st->w[ECHO_MIC_STATE_WORD(slot_threshold) + s] =
+			__atomic_load_n(&d->slot_threshold_bits[s], __ATOMIC_RELAXED);
+	}
 
 	uint32_t seq = echo_mic_seqlock_begin(d->state_shm);
 	for (size_t r = 0; r < N_OF(k_dyn_words); r++)
@@ -648,7 +646,6 @@ static void *proc_thread_main(void *arg)
 			uint32_t bits = __atomic_load_n(&d->slot_threshold_bits[s], __ATOMIC_RELAXED);
 			memcpy(&fctrl.slot_threshold[s], &bits, sizeof(bits));
 		}
-		fctrl.wake_threshold = fctrl.slot_threshold[0];
 
 		echo_mic_fl_out_t fout;
 		echo_mic_fl_process(mics_320, ref_320, ref_valid, &fctrl, clean_s16, &fout);
@@ -687,14 +684,14 @@ static void *proc_thread_main(void *arg)
 		if (cflags & ECHO_MIC_CLN_LOCKED)    pub.s.flags |= ECHO_MIC_ST_LOCKED;
 		if (cflags & ECHO_MIC_CLN_CANCELING) pub.s.flags |= ECHO_MIC_ST_CANCELING;
 		if (cflags & ECHO_MIC_CLN_HAS_DOA)   pub.s.flags |= ECHO_MIC_ST_HAS_DOA;
-		pub.s.doa_deg       = fout.doa_deg;
-		pub.s.gain_db       = fout.gain_db;
-		pub.s.peak_score    = score;
-		pub.s.model_gen     = installed_gen[0];
-		pub.s.model_err_gen = fout.model_err_gen;
-		pub.s.slot_mask     = fout.slot_mask;
-		for (uint32_t s = 1u; s < ECHO_MIC_WAKE_SLOTS; s++)
-			pub.s.slot_gen[s - 1u] = installed_gen[s];
+		pub.s.doa_deg    = fout.doa_deg;
+		pub.s.gain_db    = fout.gain_db;
+		pub.s.peak_score = score;
+		pub.s.slot_mask  = fout.slot_mask;
+		for (uint32_t s = 0u; s < ECHO_MIC_WAKE_SLOTS; s++) {
+			pub.s.slot_gen[s]     = installed_gen[s];
+			pub.s.slot_err_gen[s] = fout.slot_err_gen[s];
+		}
 		state_publish(d, &pub, ctl_pub);
 
 		notify_pipe_byte(d->notify_ctl[1], 'C');
@@ -853,9 +850,6 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 	memset(&rep, 0, sizeof(rep));
 	rep.status = ECHO_MIC_OK;
 	rep.daemon_gen = d->daemon_gen;
-	pthread_mutex_lock(&d->model_mu);
-	rep.model_gen = d->slots[0].active_gen;
-	pthread_mutex_unlock(&d->model_mu);
 
 	switch (c->rx_hdr.type) {
 	case ECHO_MIC_MSG_SUB_RING: {
@@ -867,7 +861,7 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 		memcpy(&req, body, sizeof(req));
 		int ring_fd = (req.ring_kind == ECHO_MIC_RING_RAW)   ? d->raw_ro_fd :
 			      (req.ring_kind == ECHO_MIC_RING_CLEAN) ? d->clean_ro_fd : -1;
-		if (ring_fd < 0) {
+		if (ring_fd < 0 || req.reserved != 0u) {
 			rep.status = ECHO_MIC_ERR_INVAL;
 			break;
 		}
@@ -891,6 +885,10 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 			break;
 		}
 		memcpy(&req, body, sizeof(req));
+		if (req.reserved != 0u) {
+			rep.status = ECHO_MIC_ERR_INVAL;
+			break;
+		}
 		/* Privacy bits first so capture observes a mute as early as possible. */
 		set_ctl_bits(d, req.mask & ECHO_MIC_SET_BOOL_MASK, req.values);
 		if (req.mask & ECHO_MIC_SET_GAIN_DB) {
@@ -898,16 +896,14 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 			__atomic_store_n(&d->mic_gain_db, g, __ATOMIC_RELEASE);
 			(void)echo_mic_hw_set_gain(d->hw, g);
 		}
-		if (req.mask & ECHO_MIC_SET_THRESHOLD) {
-			pthread_mutex_lock(&d->model_mu);
-			d->slots[0].th_epoch++;
-			store_slot_threshold(d, 0u, echo_mic_clamp_threshold(req.threshold));
-			pthread_mutex_unlock(&d->model_mu);
-		}
 		break;
 	}
 
 	case ECHO_MIC_MSG_FORCE_LOCK:
+		if (len != 0u) {
+			rep.status = ECHO_MIC_ERR_INVAL;
+			break;
+		}
 		__atomic_store_n(&d->force_lock_pending, 1, __ATOMIC_RELEASE);
 		break;
 
@@ -918,7 +914,7 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 			break;
 		}
 		memcpy(&mhdr, body, sizeof(mhdr));
-		if (mhdr.wake_slot >= ECHO_MIC_WAKE_SLOTS) {
+		if (mhdr.wake_slot >= ECHO_MIC_WAKE_SLOTS || mhdr.reserved != 0u) {
 			rep.status = ECHO_MIC_ERR_INVAL;
 			break;
 		}
@@ -939,24 +935,22 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 		break;
 	}
 
-	case ECHO_MIC_MSG_UNLOAD_MODEL:
-		if (len == 0u) {
-			rep.model_gen = queue_model_async(d, 0u, NULL, 0, 0.0f);
-		} else if (len == sizeof(echo_mic_unload_model_req_t)) {
-			echo_mic_unload_model_req_t ureq;
-			memcpy(&ureq, body, sizeof(ureq));
-			if (ureq.wake_slot == ECHO_MIC_SLOT_ALL) {
-				queue_model_unload_all_async(d);
-				rep.model_gen = 0u;
-			} else if (ureq.wake_slot < ECHO_MIC_WAKE_SLOTS) {
-				rep.model_gen = queue_model_async(d, ureq.wake_slot, NULL, 0, 0.0f);
-			} else {
-				rep.status = ECHO_MIC_ERR_INVAL;
-			}
+	case ECHO_MIC_MSG_UNLOAD_MODEL: {
+		echo_mic_unload_model_req_t ureq;
+		if (len != sizeof(ureq)) {
+			rep.status = ECHO_MIC_ERR_INVAL;
+			break;
+		}
+		memcpy(&ureq, body, sizeof(ureq));
+		if (ureq.wake_slot == ECHO_MIC_SLOT_ALL) {
+			queue_model_unload_all_async(d);
+		} else if (ureq.wake_slot < ECHO_MIC_WAKE_SLOTS) {
+			(void)queue_model_async(d, ureq.wake_slot, NULL, 0, 0.0f);
 		} else {
 			rep.status = ECHO_MIC_ERR_INVAL;
 		}
 		break;
+	}
 
 	case ECHO_MIC_MSG_SET_SLOT_CTL: {
 		echo_mic_set_slot_ctl_req_t sreq;
@@ -966,6 +960,7 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 		}
 		memcpy(&sreq, body, sizeof(sreq));
 		if (sreq.wake_slot >= ECHO_MIC_WAKE_SLOTS ||
+		    sreq.mask == 0u ||
 		    (sreq.mask & ~ECHO_MIC_SLOT_CTL_MASK) != 0u ||
 		    ((sreq.mask & ECHO_MIC_SLOT_SET_ENABLE) != 0u && sreq.enable > 1u)) {
 			rep.status = ECHO_MIC_ERR_INVAL;
@@ -981,10 +976,6 @@ static int handle_client_msg(daemon_t *d, client_t *c)
 		}
 		break;
 	}
-
-	case ECHO_MIC_MSG_SUB_EVENTS:
-		rep.status = ECHO_MIC_ERR_UNSUP;
-		break;
 
 	default:
 		rep.status = ECHO_MIC_ERR_INVAL;
@@ -1466,7 +1457,7 @@ int main(int argc, char **argv)
 	{
 		echo_mic_state_words_t init_st;
 		memset(&init_st, 0, sizeof(init_st));
-		init_st.s.model_gen = d->slots[0].active_gen;
+		init_st.s.slot_gen[0] = d->slots[0].active_gen;
 		for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++)
 			init_st.s.slot_mask |= ECHO_MIC_SLOT_ENABLED_BIT(s);
 		if (d->slots[0].active_gen > 0u)

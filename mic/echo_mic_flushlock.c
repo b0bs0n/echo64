@@ -2307,7 +2307,6 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
     uint32_t slot_active_mask = 0u;
     double slot_th[ECHO_MIC_WAKE_SLOTS];
     uint32_t slot_mask = 0u;
-    uint32_t model_err_gen = 0u;
     for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
         FLWakeSlot *sl = &g_fl.slots[s];
         bool slot_en = (ctrl->slot_disable_mask & (1u << s)) == 0u;
@@ -2316,8 +2315,10 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
             slot_mask |= ECHO_MIC_SLOT_LOADED_BIT(s);
         if (slot_en)
             slot_mask |= ECHO_MIC_SLOT_ENABLED_BIT(s);
-        if (sl->model_err)
+        if (sl->model_err) {
             slot_mask |= ECHO_MIC_SLOT_ERR_BIT(s);
+            out_meta->slot_err_gen[s] = sl->err_gen;
+        }
 
         bool active = (ctrl->enable_wake != 0) && !want_muted && slot_en && has_m;
         if (!active && sl->was_active)
@@ -2326,15 +2327,8 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
         if (active)
             slot_active_mask |= (1u << s);
 
-        float raw_th = ctrl->slot_threshold[s];
-        if (s == 0u && raw_th <= 0.0f && ctrl->wake_threshold > 0.0f)
-            raw_th = ctrl->wake_threshold;
-        slot_th[s] = (double)echo_mic_clamp_threshold(raw_th);
+        slot_th[s] = (double)echo_mic_clamp_threshold(ctrl->slot_threshold[s]);
     }
-
-    /* Legacy model_err_gen and ECHO_MIC_CLN_MODEL_ERR track primary slot 0 only;
-     * slots 1..3 report model errors via ECHO_MIC_SLOT_ERR_BIT(s) in slot_mask. */
-    model_err_gen = g_fl.slots[0].model_err ? g_fl.slots[0].err_gen : 0u;
 
     if (slot_active_mask == 0u && g_fl.was_listening)
         fl_lk_reset_frontend(&g_fl);
@@ -2406,8 +2400,6 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
         cf |= ECHO_MIC_CLN_CANCELING;
     if (want_muted)
         cf |= ECHO_MIC_CLN_CUT;
-    if (model_err_gen != 0u)
-        cf |= ECHO_MIC_CLN_MODEL_ERR;
     if (!want_muted && g_fl.has_doa && isfinite(g_fl.live_doa_deg))
         cf |= ECHO_MIC_CLN_HAS_DOA;
 
@@ -2423,5 +2415,4 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
     out_meta->gain_db = isfinite(gain_db) ? gain_db : 0.0f;
     out_meta->wake_slot = any_wake ? trig_slot : 0u;
     out_meta->slot_mask = slot_mask;
-    out_meta->model_err_gen = model_err_gen;
 }

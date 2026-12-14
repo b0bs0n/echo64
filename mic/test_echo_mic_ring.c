@@ -36,7 +36,12 @@ static void test_state_seqlock(void)
 	src.s.slot_gen[0] = 11u;
 	src.s.slot_gen[1] = 22u;
 	src.s.slot_gen[2] = 33u;
-	src.s.reserved = 7u;
+	src.s.slot_gen[3] = 44u;
+	src.s.slot_err_gen[0] = 5u;
+	src.s.slot_err_gen[3] = 9u;
+	src.s.slot_threshold[0] = 0.40f;
+	src.s.slot_threshold[2] = 0.35f;
+	src.s.reserved1[7] = 7u;
 
 	uint32_t seq = echo_mic_seqlock_begin(&shm);
 	assert((shm.s.seq & 1u) == 1u);
@@ -53,7 +58,9 @@ static void test_state_seqlock(void)
 	assert(out.daemon_gen == src.s.daemon_gen && out.last_wake_frame == src.s.last_wake_frame);
 	assert(out.doa_deg == 123.5f && out.slot_mask == 0x0F03u && out.last_wake_slot == 2u &&
 	       out.slot_gen[0] == 11u && out.slot_gen[1] == 22u && out.slot_gen[2] == 33u &&
-	       out.reserved == 7u);
+	       out.slot_gen[3] == 44u && out.slot_err_gen[0] == 5u && out.slot_err_gen[3] == 9u &&
+	       out.slot_threshold[0] == 0.40f && out.slot_threshold[2] == 0.35f &&
+	       out.reserved1[7] == 7u);
 
 	/* A stale odd seq (crashed writer) is skipped by the next writer. */
 	shm.s.seq = 5u;
