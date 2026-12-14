@@ -1316,34 +1316,6 @@ static void fl_das_fallback(int n_beams, const c64 (*D_in)[MAX_MICS], c64 (*W_ou
     }
 }
 
-/* Solve n_beams WNG-bounded WPD MVDR beamformers W_out[0..n_beams-1] from R_in and D_in. */
-static void fl_solve_beams_bin(const c64 *R_in, int n_beams, const c64 (*D_in)[MAX_MICS],
-                               const c64 *gamma_diff, double diag_reg, double max_norm2_lim,
-                               c64 (*W_out)[FL_WPD_DIM]) {
-    const int K = FL_WPD_DIM, M = MAX_MICS;
-    c64 R_base[FL_WPD_DIM * FL_WPD_DIM];
-    real_t bdiag[FL_WPD_DIM];
-    double tr = 0.0, extra = 0.0;
-    fl_cov_prep_bin(R_in, gamma_diff, diag_reg, R_base, bdiag, &tr, &extra);
-
-    c64 L[FL_WPD_DIM * FL_WPD_DIM];
-    c64 U_cols[MAX_MICS * FL_WPD_DIM];
-    real_t inv_d[FL_WPD_DIM];
-    for (int att = 0; att <= 5; att++) {
-        for (int i = 0; i < K; i++) {
-            double sc = (att == 0 && K > M && i >= M) ? 2.0 : 1.0;
-            R_base[i * K + i].r = bdiag[i] + (real_t)(extra * tr * sc);
-        }
-        if (fl_cholesky_invd(K, R_base, L, inv_d) == 0) {
-            fl_solve_basis_cols(K, M, L, inv_d, U_cols);
-            if (fl_apply_basis_beams(U_cols, n_beams, D_in, max_norm2_lim, W_out))
-                return;
-        }
-        extra *= 3.5;
-    }
-    fl_das_fallback(n_beams, D_in, W_out);
-}
-
 static void fl_build_tar_sv(const FLEngine *e, double rho, int f, c64 d_eff[MAX_MICS]) {
     for (int m = 0; m < MAX_MICS; m++) {
         c64 do_ = (m == e->omni_ref_mic) ? c64_make(1.0, 0.0) : c64_make(0.0, 0.0);
@@ -1351,19 +1323,8 @@ static void fl_build_tar_sv(const FLEngine *e, double rho, int f, c64 d_eff[MAX_
     }
 }
 
-static void fl_update_tar_weights(FLEngine *e) {
-    double f_mag = hypot(e->focus_x, e->focus_y);
-    double rho = clamp_d(e->wake_hold > f_mag ? e->wake_hold : f_mag, 0.0, 1.0);
-    for (int f = 0; f < FL_BINS; f++) {
-        c64 d_eff[MAX_MICS];
-        fl_build_tar_sv(e, rho, f, d_eff);
-        fl_solve_beams_bin(e->R_cov[f], 1, (const c64(*)[MAX_MICS]) & d_eff, e->gamma_diff[f],
-                           FL_DIAG_REG, e->max_norm2[f], (c64(*)[FL_WPD_DIM]) & e->W_tar[f]);
-    }
-}
-
-/* Factor R_cov[f] once per bin and solve both W_scan[f] and W_tar[f] from the same Cholesky. */
-static void fl_update_all_weights(FLEngine *e) {
+/* Factor R_cov[f] once per bin and solve requested beam sets (scan and/or target) from it. */
+static void fl_update_weights(FLEngine *e, bool do_scan) {
     const int K = FL_WPD_DIM, M = MAX_MICS;
     double f_mag = hypot(e->focus_x, e->focus_y);
     double rho = clamp_d(e->wake_hold > f_mag ? e->wake_hold : f_mag, 0.0, 1.0);
@@ -1379,7 +1340,7 @@ static void fl_update_all_weights(FLEngine *e) {
         c64 L[FL_WPD_DIM * FL_WPD_DIM];
         c64 U_cols[MAX_MICS * FL_WPD_DIM];
         real_t inv_d[FL_WPD_DIM];
-        bool done_scan = false, done_tar = false;
+        bool done_scan = !do_scan, done_tar = false;
         for (int att = 0; att <= 5; att++) {
             for (int i = 0; i < K; i++) {
                 double sc = (att == 0 && K > M && i >= M) ? 2.0 : 1.0;
@@ -1406,6 +1367,9 @@ static void fl_update_all_weights(FLEngine *e) {
                             (c64(*)[FL_WPD_DIM]) & e->W_tar[f]);
     }
 }
+
+static void fl_update_tar_weights(FLEngine *e) { fl_update_weights(e, false); }
+static void fl_update_all_weights(FLEngine *e) { fl_update_weights(e, true); }
 
 static void fl_lk_sel_reset(FLEngine *e) {
     memset(&e->lk_sel, 0, sizeof(e->lk_sel));
@@ -1787,6 +1751,34 @@ static bool fl_sha256_matches_pinned_default(const uint8_t *data, size_t len) {
     return memcmp(h, want, sizeof(want)) == 0;
 }
 
+/* Take ownership of buf, parse an LKWW model, and allocate/warm its two streaming states. */
+static int fl_init_lk_from_owned(uint8_t *buf, size_t len, LKModel **out_m, LKState **out_st,
+                                 LKState **out_ref) {
+    LKModel *nm = (LKModel *)calloc(1, sizeof(LKModel));
+    if (!nm || lk_model_load_owned_buffer(nm, buf, len) != 0) {
+        if (!nm)
+            free(buf);
+        else
+            free(nm);
+        return -1;
+    }
+    LKState *s0 = (LKState *)calloc(1, sizeof(LKState));
+    LKState *s1 = (LKState *)calloc(1, sizeof(LKState));
+    if (!s0 || !s1) {
+        free(s0);
+        free(s1);
+        lk_model_free(nm);
+        free(nm);
+        return -1;
+    }
+    lk_state_reset_warm(nm, s0);
+    lk_state_reset_warm(nm, s1);
+    *out_m = nm;
+    *out_st = s0;
+    *out_ref = s1;
+    return 0;
+}
+
 static int fl_try_load_lk_file(const char *path, LKModel **out_m, LKState **out_st,
                                LKState **out_ref) {
     if (!path || !path[0])
@@ -1820,30 +1812,7 @@ static int fl_try_load_lk_file(const char *path, LKModel **out_m, LKState **out_
         got += (size_t)r;
     }
     close(fd);
-
-    LKModel *nm = (LKModel *)calloc(1, sizeof(LKModel));
-    if (!nm || lk_model_load_owned_buffer(nm, buf, need) != 0) {
-        if (!nm)
-            free(buf);
-        else
-            free(nm);
-        return -1;
-    }
-    LKState *s0 = (LKState *)calloc(1, sizeof(LKState));
-    LKState *s1 = (LKState *)calloc(1, sizeof(LKState));
-    if (!s0 || !s1) {
-        free(s0);
-        free(s1);
-        lk_model_free(nm);
-        free(nm);
-        return -1;
-    }
-    lk_state_reset_warm(nm, s0);
-    lk_state_reset_warm(nm, s1);
-    *out_m = nm;
-    *out_st = s0;
-    *out_ref = s1;
-    return 0;
+    return fl_init_lk_from_owned(buf, need, out_m, out_st, out_ref);
 }
 
 static void fl_reset_transient(FLEngine *e) {
@@ -2041,34 +2010,15 @@ echo_mic_fl_prepared_t *echo_mic_fl_prepare_model(uint8_t *owned_buf, uint32_t l
 
     /* 1. Direct .lkww (LiveKit Standard Conformer) model */
     if (lk_buffer_is_lkww(owned_buf, len)) {
-        LKModel *nm = (LKModel *)calloc(1, sizeof(LKModel));
-        if (!nm || lk_model_load_owned_buffer(nm, owned_buf, len) != 0) {
-            if (!nm)
-                free(owned_buf);
-            else
-                free(nm);
+        if (fl_init_lk_from_owned(owned_buf, len, &prep->lk_model, &prep->lk_state,
+                                  &prep->lk_ref_state) != 0) {
             free(prep);
             return NULL;
         }
-        LKState *s0 = (LKState *)calloc(1, sizeof(LKState));
-        LKState *s1 = (LKState *)calloc(1, sizeof(LKState));
-        if (!s0 || !s1) {
-            free(s0);
-            free(s1);
-            lk_model_free(nm);
-            free(nm);
-            free(prep);
-            return NULL;
-        }
-        lk_state_reset_warm(nm, s0);
-        lk_state_reset_warm(nm, s1);
         prep->is_lk = true;
         prep->companion = false;
-        prep->lk_model = nm;
-        prep->lk_state = s0;
-        prep->lk_ref_state = s1;
         fprintf(stderr, "echo-micd: prepared LKWW conformer model (%u bytes, dtype=%s, th=%.2f)\n",
-                len, lk_dtype_name(nm->dtype), (double)nm->default_threshold);
+                len, lk_dtype_name(prep->lk_model->dtype), (double)prep->lk_model->default_threshold);
         return prep;
     }
 
@@ -2132,6 +2082,7 @@ void echo_mic_fl_install_prepared(uint32_t model_gen, echo_mic_fl_prepared_t *pr
     }
     g_fl.loaded_gen = model_gen;
     if (!prep) {
+        fl_free_all_models(&g_fl);
         g_fl.model_err = true;
         g_fl.err_gen = model_gen;
         return;
@@ -2766,6 +2717,7 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
         fl_ww_clear_stream(&g_fl.ww);
         fl_ww_clear_stream(&g_fl.ref_ww);
         fl_lk_reset_streams(&g_fl);
+        memset(g_fl.scan_ola, 0, sizeof(g_fl.scan_ola));
     }
     g_fl.was_listening = wake_en;
     double wake_th = (double)echo_mic_clamp_threshold(ctrl->wake_threshold);

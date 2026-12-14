@@ -1008,24 +1008,39 @@ static void test_lk_beam_selector(void) {
                 }
             }
         }
-        fl_lk_sel_reset(&g_fl);
-        g_fl.lk_sel.cur_beam = 2;
-        g_fl.lk_sel.w_sm[1] = 0.25;
-        g_fl.lk_sel.w_sm[2] = 0.60;
-        g_fl.lk_sel.w_sm[3] = 0.15;
-        g_fl.lk_sel.hold_hops = 10;
-        g_fl.lk_sel.rho_sm = 0.8;
-        __typeof__(g_fl.lk_sel) snap_sel = g_fl.lk_sel;
+        const double rho_cases[3] = {1.0, 0.5, 0.0};
+        for (int rc = 0; rc < 3; rc++) {
+            fl_lk_sel_reset(&g_fl);
+            g_fl.lk_sel.cur_beam = 2;
+            g_fl.lk_sel.w_sm[1] = 0.25;
+            g_fl.lk_sel.w_sm[2] = 0.60;
+            g_fl.lk_sel.w_sm[3] = 0.15;
+            g_fl.lk_sel.hold_hops = (rc == 0) ? 10 : 0;
+            g_fl.lk_sel.rho_sm = rho_cases[rc];
+            /* Seed ring_filled > 0 with high slow floor so rho_sm stays at target for rc=1,2. */
+            g_fl.lk_sel.ring_filled = 1;
+            for (int b = 0; b < FL_BEAMS; b++) {
+                g_fl.lk_sel.p_fast[b] = 1.0;
+                g_fl.lk_sel.p_slow[b] = 1.0;
+                g_fl.lk_sel.floor_ring[b][0] = 1.0;
+                g_fl.lk_sel.snr_sm[b] = 1.0;
+            }
+            bool ref_act = (rc == 0);
+            bool res_flag = (res_on != 0) && (rc == 0);
+            if (rc > 0 && res_on != 0)
+                continue; /* echo_res_on forces rho_sm = 1.0, already tested in rc=0 */
+            __typeof__(g_fl.lk_sel) snap_sel = g_fl.lk_sel;
 
-        double out_full[FL_HOP], out_lazy[FL_HOP];
-        fl_lk_select_wake_hop(&g_fl, Z_full, 4, NULL, res_on != 0, NULL, NULL, true, out_full);
-        g_fl.lk_sel = snap_sel;
-        fl_lk_select_wake_hop(&g_fl, Z_lazy, 4, tap_idx, res_on != 0, res_on ? gr_lo : NULL,
-                              res_on ? gr_hi : NULL, true, out_lazy);
-        for (int n = 0; n < FL_HOP; n++) {
-            CHECK(isfinite(out_lazy[n]) && out_lazy[n] == out_full[n],
-                  "S1 lazy mismatch (res=%d, n=%d): lazy=%.17g full=%.17g", res_on, n, out_lazy[n],
-                  out_full[n]);
+            double out_full[FL_HOP], out_lazy[FL_HOP];
+            fl_lk_select_wake_hop(&g_fl, Z_full, 4, NULL, res_flag, NULL, NULL, ref_act, out_full);
+            g_fl.lk_sel = snap_sel;
+            fl_lk_select_wake_hop(&g_fl, Z_lazy, 4, tap_idx, res_flag, res_flag ? gr_lo : NULL,
+                                  res_flag ? gr_hi : NULL, ref_act, out_lazy);
+            for (int n = 0; n < FL_HOP; n++) {
+                CHECK(isfinite(out_lazy[n]) && out_lazy[n] == out_full[n],
+                      "S1 lazy mismatch (res=%d, rc=%d, n=%d): lazy=%.17g full=%.17g", res_on, rc,
+                      n, out_lazy[n], out_full[n]);
+            }
         }
     }
 

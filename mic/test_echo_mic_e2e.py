@@ -509,6 +509,7 @@ def main() -> int:
             st_bad1 = ctl(run_dir, "status")
             assert "model_gen=1 err_gen=1" in st_bad1, st_bad1
             assert status_field(st_bad1, "window") == "0", st_bad1
+            assert status_field(st_bad1, "threshold") == "0.000", st_bad1
 
             load_bad2 = ctl(run_dir, "load", str(bad_model), "--window", "8", "--threshold", "0.85")
             assert "model_gen=2" in load_bad2, load_bad2
@@ -516,6 +517,7 @@ def main() -> int:
             st_bad2 = ctl(run_dir, "status")
             assert "model_gen=2 err_gen=2" in st_bad2, st_bad2
             assert status_field(st_bad2, "window") == "0", st_bad2
+            assert status_field(st_bad2, "threshold") == "0.000", st_bad2
 
             # 5. Optional real .tflite rapid consecutive hot-loads (Bug 2 owned buffer regression)
             real_model = os.environ.get("ECHO_WAKE_MODEL", "")
