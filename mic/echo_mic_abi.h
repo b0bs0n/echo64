@@ -55,7 +55,14 @@
 #define ECHO_MIC_RAW_MAX_BLOCK  1920u /* raw frames per 20 ms block @ 96 kHz (largest rate) */
 #define ECHO_MIC_RAW_SLOTS      32u   /* 640 ms @ 20 ms/slot (power of 2) */
 #define ECHO_MIC_CLEAN_SLOTS    128u  /* 2.56 s @ 20 ms/slot (power of 2) */
+#define ECHO_MIC_WAKE_SLOTS     4u    /* concurrent .lkww wake-word slots (0 = primary) */
+#define ECHO_MIC_SLOT_ALL       0xFFFFFFFFu
 #define ECHO_MIC_MAX_MODEL_SIZE (8u * 1024u * 1024u)
+
+/* Bit helpers for echo_mic_state_t.slot_mask */
+#define ECHO_MIC_SLOT_LOADED_BIT(s)  (1u << (s))
+#define ECHO_MIC_SLOT_ENABLED_BIT(s) (1u << (8u + (s)))
+#define ECHO_MIC_SLOT_ERR_BIT(s)     (1u << (16u + (s)))
 
 /* State bitmask (echo_mic_state_t.flags) */
 #define ECHO_MIC_ST_RUNNING      (1u << 0)
@@ -116,8 +123,10 @@ typedef struct {
 	uint32_t raw_rate;        /* offset  92: native raw sample rate (96000 or 48000) */
 	uint32_t raw_channels;    /* offset  96: 5 */
 	uint32_t clean_rate;      /* offset 100: 16000 */
-	uint32_t sliding_window;  /* offset 104: wake model sliding window (0 = default) */
-	uint32_t reserved[5];     /* offset 108..127: zeroed */
+	uint32_t slot_mask;       /* offset 104: bits 0..3 loaded, 8..11 enabled, 16..19 error */
+	uint32_t last_wake_slot;  /* offset 108: wake slot (0..3) of last wake */
+	uint32_t slot_gen[ECHO_MIC_WAKE_SLOTS - 1u]; /* offset 112..123: installed model_gen for slots 1..3 */
+	uint32_t reserved;        /* offset 124..127: zeroed */
 } echo_mic_state_t;
 
 /* Frozen wire layout shared with the Go reader: pin every field offset at compile time. */
@@ -147,8 +156,10 @@ ECHO_MIC_PIN(echo_mic_state_t, board_id, 88);
 ECHO_MIC_PIN(echo_mic_state_t, raw_rate, 92);
 ECHO_MIC_PIN(echo_mic_state_t, raw_channels, 96);
 ECHO_MIC_PIN(echo_mic_state_t, clean_rate, 100);
-ECHO_MIC_PIN(echo_mic_state_t, sliding_window, 104);
-ECHO_MIC_PIN(echo_mic_state_t, reserved, 108);
+ECHO_MIC_PIN(echo_mic_state_t, slot_mask, 104);
+ECHO_MIC_PIN(echo_mic_state_t, last_wake_slot, 108);
+ECHO_MIC_PIN(echo_mic_state_t, slot_gen, 112);
+ECHO_MIC_PIN(echo_mic_state_t, reserved, 124);
 
 /* Word view of the state page: the seqlock copies it one relaxed 32-bit atomic at a time. */
 typedef union {
@@ -227,7 +238,7 @@ typedef struct {
 	float    score;       /* offset 48: clean ring wake score */
 	float    doa_deg;     /* offset 52: clean ring heading [0, 360) */
 	float    gain_db;     /* offset 56: clean ring applied leveler gain dB */
-	uint32_t reserved;    /* offset 60: zeroed */
+	uint32_t wake_slot;   /* offset 60: firing wake slot (0..3) when FIRED */
 } echo_mic_slot_hdr_t;
 
 _Static_assert(sizeof(echo_mic_slot_hdr_t) == 64, "echo_mic_slot_hdr_t must be 64 bytes");
@@ -242,7 +253,7 @@ ECHO_MIC_PIN(echo_mic_slot_hdr_t, model_gen, 44);
 ECHO_MIC_PIN(echo_mic_slot_hdr_t, score, 48);
 ECHO_MIC_PIN(echo_mic_slot_hdr_t, doa_deg, 52);
 ECHO_MIC_PIN(echo_mic_slot_hdr_t, gain_db, 56);
-ECHO_MIC_PIN(echo_mic_slot_hdr_t, reserved, 60);
+ECHO_MIC_PIN(echo_mic_slot_hdr_t, wake_slot, 60);
 
 /*
  * Control socket framing (AF_UNIX SOCK_STREAM, request/reply). Peers must be root unless
@@ -255,8 +266,9 @@ enum {
 	ECHO_MIC_MSG_SUB_EVENTS  = 3,  /* retired; replies ECHO_MIC_ERR_UNSUP */
 	ECHO_MIC_MSG_SET_CTL     = 4,  /* payload: echo_mic_set_ctl_req_t */
 	ECHO_MIC_MSG_FORCE_LOCK  = 5,  /* payload: empty */
-	ECHO_MIC_MSG_LOAD_MODEL  = 6,  /* payload: echo_mic_load_model_hdr_t + raw .tflite */
-	ECHO_MIC_MSG_UNLOAD_MODEL= 7,  /* payload: empty */
+	ECHO_MIC_MSG_LOAD_MODEL  = 6,  /* payload: echo_mic_load_model_hdr_t + raw .lkww */
+	ECHO_MIC_MSG_UNLOAD_MODEL= 7,  /* payload: empty (slot 0) or echo_mic_unload_model_req_t */
+	ECHO_MIC_MSG_SET_SLOT_CTL= 8,  /* payload: echo_mic_set_slot_ctl_req_t */
 	/* 16..18 reserved (retired push events) */
 };
 
@@ -315,13 +327,37 @@ typedef struct {
 _Static_assert(sizeof(echo_mic_set_ctl_req_t) == 16, "echo_mic_set_ctl_req_t must be 16 bytes");
 
 typedef struct {
-	uint32_t sliding_window; /* 0 = keep default (8), 1..32 */
-	float    threshold;      /* 0 = keep current, else (0, 1] */
-	uint32_t model_bytes;    /* raw .tflite payload bytes following this header */
-	uint32_t reserved;
+	uint32_t reserved;       /* offset  0: ignored (legacy sliding_window slot) */
+	float    threshold;      /* offset  4: 0 = keep current/default, else [0.01, 0.99] */
+	uint32_t model_bytes;    /* offset  8: raw .lkww payload bytes following this header */
+	uint32_t wake_slot;      /* offset 12: 0..ECHO_MIC_WAKE_SLOTS-1 (0 = primary wake word) */
 } echo_mic_load_model_hdr_t;
 
 _Static_assert(sizeof(echo_mic_load_model_hdr_t) == 16, "echo_mic_load_model_hdr_t must be 16 bytes");
+ECHO_MIC_PIN(echo_mic_load_model_hdr_t, reserved, 0);
+ECHO_MIC_PIN(echo_mic_load_model_hdr_t, threshold, 4);
+ECHO_MIC_PIN(echo_mic_load_model_hdr_t, model_bytes, 8);
+ECHO_MIC_PIN(echo_mic_load_model_hdr_t, wake_slot, 12);
+
+typedef struct {
+	uint32_t wake_slot;      /* 0..ECHO_MIC_WAKE_SLOTS-1, or ECHO_MIC_SLOT_ALL */
+} echo_mic_unload_model_req_t;
+
+_Static_assert(sizeof(echo_mic_unload_model_req_t) == 4, "echo_mic_unload_model_req_t must be 4 bytes");
+
+/* Mask bits for ECHO_MIC_MSG_SET_SLOT_CTL */
+#define ECHO_MIC_SLOT_SET_ENABLE    (1u << 0)
+#define ECHO_MIC_SLOT_SET_THRESHOLD (1u << 1)
+#define ECHO_MIC_SLOT_CTL_MASK      (ECHO_MIC_SLOT_SET_ENABLE | ECHO_MIC_SLOT_SET_THRESHOLD)
+
+typedef struct {
+	uint32_t wake_slot;      /* 0..ECHO_MIC_WAKE_SLOTS-1 */
+	uint32_t mask;           /* ECHO_MIC_SLOT_SET_* bits selecting fields to apply */
+	uint32_t enable;         /* 0 or 1 when ECHO_MIC_SLOT_SET_ENABLE set */
+	float    threshold;      /* 0 = model default, else [0.01, 0.99] when SET_THRESHOLD set */
+} echo_mic_set_slot_ctl_req_t;
+
+_Static_assert(sizeof(echo_mic_set_slot_ctl_req_t) == 16, "echo_mic_set_slot_ctl_req_t must be 16 bytes");
 
 #define ECHO_MIC_GAIN_DB_MIN   0
 #define ECHO_MIC_GAIN_DB_MAX   59

@@ -31,7 +31,12 @@ static void test_state_seqlock(void)
 	src.s.daemon_gen = 0x1122334455667788ull;
 	src.s.last_wake_frame = 0x0102030405060708ull;
 	src.s.doa_deg = 123.5f;
-	src.s.reserved[4] = 7u;
+	src.s.slot_mask = 0x0F03u;
+	src.s.last_wake_slot = 2u;
+	src.s.slot_gen[0] = 11u;
+	src.s.slot_gen[1] = 22u;
+	src.s.slot_gen[2] = 33u;
+	src.s.reserved = 7u;
 
 	uint32_t seq = echo_mic_seqlock_begin(&shm);
 	assert((shm.s.seq & 1u) == 1u);
@@ -46,7 +51,9 @@ static void test_state_seqlock(void)
 	assert(echo_mic_state_snapshot(&shm, &out) == 1);
 	assert(out.seq == 2u);
 	assert(out.daemon_gen == src.s.daemon_gen && out.last_wake_frame == src.s.last_wake_frame);
-	assert(out.doa_deg == 123.5f && out.reserved[4] == 7u);
+	assert(out.doa_deg == 123.5f && out.slot_mask == 0x0F03u && out.last_wake_slot == 2u &&
+	       out.slot_gen[0] == 11u && out.slot_gen[1] == 22u && out.slot_gen[2] == 33u &&
+	       out.reserved == 7u);
 
 	/* A stale odd seq (crashed writer) is skipped by the next writer. */
 	shm.s.seq = 5u;
@@ -84,7 +91,7 @@ static void test_ring_wrap_and_torn_read(void)
 		for (int i = 0; i < 320; i++)
 			pcm[i] = (int16_t)((b * 320 + (uint64_t)i) & 0x7fff);
 		uint64_t id = echo_mic_ring_write(&w, pcm, ECHO_MIC_CLN_HAS_DOA, (uint32_t)b, 3,
-						  0.75f, (float)(b * 10), 6.5f);
+						  0.75f, (float)(b * 10), 6.5f, (uint32_t)(b & 3u));
 		assert(id == b);
 	}
 
@@ -96,6 +103,7 @@ static void test_ring_wrap_and_torn_read(void)
 		assert(sh.frame_start == b * 320);
 		assert(sh.wake_seq == (uint32_t)b);
 		assert(sh.model_gen == 3);
+		assert(sh.wake_slot == (uint32_t)(b & 3u));
 		for (int i = 0; i < 320; i++)
 			assert(out[i] == (int16_t)((b * 320 + (uint64_t)i) & 0x7fff));
 	}
@@ -121,7 +129,7 @@ static void test_ring_wrap_and_torn_read(void)
 	assert(echo_mic_ring_read_block(&r, 12, out, &sh) == -1);
 
 	/* Finish writing block 20 cleanly */
-	(void)echo_mic_ring_write(&w, pcm, 0, 0, 0, 0, 0, 0);
+	(void)echo_mic_ring_write(&w, pcm, 0, 0, 0, 0, 0, 0, 0u);
 	assert(echo_mic_ring_read_block(&r, 20, out, &sh) == 1);
 
 	/* Privacy scrub must zero payload and reject reads of previously committed blocks. */
@@ -207,7 +215,7 @@ static void test_concurrent_stress(void)
 		int16_t val = (int16_t)((b * 37u) & 0x7fff);
 		for (int i = 0; i < 320; i++)
 			buf[i] = val;
-		(void)echo_mic_ring_write(&w, buf, 0, 0, 0, 0, 0, 0);
+		(void)echo_mic_ring_write(&w, buf, 0, 0, 0, 0, 0, 0, 0u);
 		if ((b & 31u) == 0)
 			sched_yield();
 	}

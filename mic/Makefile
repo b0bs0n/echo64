@@ -8,7 +8,6 @@ override BASE_CFLAGS := -std=c11 -Wall -Wextra -Werror
 
 FL_DEPS = echo_mic_flushlock.c echo_mic_flushlock.h \
           flushlock/common.h flushlock/fft.c \
-          flushlock/mww_frontend.c flushlock/mww_tflite.c \
           flushlock/lk_conformer.c
 
 # Golden/oracle test binaries live in build/ (gitignored).
@@ -90,7 +89,7 @@ $(TB)/test_echo_mic_dsp_fast: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h 
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=3 \
 		test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
 
-# Counter-wrap + .tflite fuzz safety test; any sanitizer report aborts.
+# Counter-wrap + .lkww fuzz/multi-slot safety test; any sanitizer report aborts.
 $(TB)/test_w1_safety: tests/test_w1_safety.c $(FL_DEPS) echo_mic_abi.h | $(TB)
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -fno-sanitize-recover=all -DMAX_MICS=3 \
 		tests/test_w1_safety.c -lm -lpthread -o $@

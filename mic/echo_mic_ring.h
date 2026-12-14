@@ -169,7 +169,8 @@ static inline const uint8_t *echo_mic_ring_slot_ptr_ro(const echo_mic_ring_reade
  */
 static inline uint64_t echo_mic_ring_write(echo_mic_ring_writer_t *w, const void *pcm,
 					   uint32_t flags, uint32_t wake_seq, uint32_t model_gen,
-					   float score, float doa_deg, float gain_db)
+					   float score, float doa_deg, float gain_db,
+					   uint32_t wake_slot)
 {
 	uint64_t id = w->next_block_id;
 	uint8_t *slot_mem = echo_mic_ring_slot_ptr_mut(w, id);
@@ -195,7 +196,7 @@ static inline uint64_t echo_mic_ring_write(echo_mic_ring_writer_t *w, const void
 	sh->score       = score;
 	sh->doa_deg     = doa_deg;
 	sh->gain_db     = gain_db;
-	sh->reserved    = 0;
+	sh->wake_slot   = wake_slot;
 
 	/* Step 3: publish slot completion, then advance latest_block. */
 	__atomic_store_n(&sh->seq_end, id * 2u + 2u, __ATOMIC_RELEASE);

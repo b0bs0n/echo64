@@ -5,7 +5,7 @@ Resident capture daemon (`echo-micd`), ALSA `ioplug` capture plugin (`libasound_
 Just as `dsp/` provides a single shared playback sink for every Linux audio client, `mic/` provides a single shared capture source that owns `hw:0,9` (`UL9`) continuously and fans out:
 
 1. **Raw stream (`pcm.echo_mic_raw` / `/run/echo-mic/raw.ring`)**: native sample rate (`96 kHz` on `cannoli`, `48 kHz` on `churro`), 5 canonical `S32_LE` channels (`ch0..ch2` live microphones + `ch3..ch4` sample-locked hardware `DL2` AEC reference).
-2. **Clean stream (`pcm.echo_mic_clean`, default capture via `asym` / `/run/echo-mic/clean.ring`)**: `16 kHz` mono `S16_LE` voice stream processed in-process by the synchronous single-threaded NEON **FlushLock** engine (10 ms / 160-sample step, input PGA normalization, volume-invariant Kalman PBFDAF + Hammerstein nonlinear AEC, shared WNG-bounded 6×6 2-tap / 40 ms convolutional WPD beamformer with continuous directional focus, noise-gated output AGC, and 9-beam `microWakeWord` v2 `.tflite` hot-swap).
+2. **Clean stream (`pcm.echo_mic_clean`, default capture via `asym` / `/run/echo-mic/clean.ring`)**: `16 kHz` mono `S16_LE` voice stream processed in-process by the synchronous single-threaded NEON **FlushLock** engine (10 ms / 160-sample step, input PGA normalization, volume-invariant Kalman PBFDAF + Hammerstein nonlinear AEC, shared WNG-bounded 6×6 2-tap / 40 ms convolutional WPD beamformer with continuous directional focus, noise-gated output AGC, and multi-slot STFT SNR-selected LiveKit v2 Conformer `.lkww` wake detection).
 3. **Wake, heading (DOA), and control sideband**: lock-free 128-byte seqlock state snapshot (`/run/echo-mic/state`), per-block wake/DOA metadata in `clean.ring`, and `AF_UNIX` binary RPC socket (`/run/echo-mic/ctl.sock`).
 
 ---
@@ -20,20 +20,23 @@ Just as `dsp/` provides a single shared playback sink for every Linux audio clie
           │
           ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ echo-micd (3-thread zero-stall resident daemon)                     │
+  │ echo-micd (4-thread zero-stall resident daemon)                     │
   │                                                                     │
   │  Thread 0 (Capture RT)                                              │
   │   └─ reads hw:0,9, strips unwired slot -> /run/echo-mic/raw.ring    │
   │                                                                     │
-  │  Thread 1 (Processing Worker)                                       │
-  │   ├─ NEON 240/120-tap Kaiser FIR decimator (96/48 -> 16 kHz)        │
-  │   └─ synchronous NEON FlushLock (NL-AEC + 6×6 WPD + leveler + 9×MWW)│
-  │       -> /run/echo-mic/clean.ring + /run/echo-mic/state             │
-  │                                                                     │
-  │  Thread 2 (Control & Privacy, main thread)                          │
-  │   ├─ /run/echo-mic/ctl.sock (SCM_RIGHTS ring FDs, RPC, model load)  │
+  │  Thread 1 (Control & Privacy, main thread)                          │
+  │   ├─ /run/echo-mic/ctl.sock (SCM_RIGHTS ring FDs, RPC, slot ctl)    │
   │   ├─ evdev SW_MUTE_DEVICE latch (+ SYN_DROPPED resync)              │
   │   └─ hardware PGA gain & TI codec ASI_EN cut                        │
+  │                                                                     │
+  │  Thread 2 (Processing Worker)                                       │
+  │   ├─ NEON 240/120-tap Kaiser FIR decimator (96/48 -> 16 kHz)        │
+  │   └─ synchronous NEON FlushLock (NL-AEC + 6×6 WPD + .lkww slots)    │
+  │       -> /run/echo-mic/clean.ring + /run/echo-mic/state             │
+  │                                                                     │
+  │  Thread 3 (Model Preparation Worker)                                │
+  │   └─ offloads .lkww parsing & 2.0 s silence warmup off Thread 1     │
   └─────────────────────────────────────────────────────────────────────┘
           │                                       │
           ├─► libasound_module_pcm_echo_mic.so    ├─► echod (pure Go, CGO_ENABLED=0)
@@ -86,7 +89,7 @@ All runtime artifacts live under `/run/echo-mic/` (override with `--run-dir <dir
 | `state` | `0644` | 128-byte lock-free seqlock telemetry & config snapshot (`echo_mic_state_t` in [echo_mic_abi.h](echo_mic_abi.h)). |
 | `raw.ring` | `0600` | Versioned SPMC block ring (`32 × 20 ms`, `5 ch` `S32_LE`). Read-only FDs are handed out via `SCM_RIGHTS` over `ctl.sock`. |
 | `clean.ring` | `0600` | Versioned SPMC block ring (`128 × 20 ms`, `1 ch` `16 kHz` `S16_LE` + per-block `WAKE`/`DOA`/gain metadata). |
-| `ctl.sock` | `0600` | `AF_UNIX` `SOCK_STREAM` for ring subscriptions (`SCM_RIGHTS`), controls, and `.tflite` model uploads. Peer UID is checked via `SO_PEERCRED` at `accept()` (root only unless started with `--allow-unprivileged-ctl`). |
+| `ctl.sock` | `0600` | `AF_UNIX` `SOCK_STREAM` for ring subscriptions (`SCM_RIGHTS`), controls, and `.lkww` model uploads. Peer UID is checked via `SO_PEERCRED` at `accept()` (root only unless started with `--allow-unprivileged-ctl`). |
 
 ### Privacy Invariants
 
@@ -109,26 +112,17 @@ echo-mic-ctl aec-adapt <0|1>                             # enable/freeze AEC fil
 echo-mic-ctl leveling <0|1>                              # enable/disable speech-gated output leveler
 echo-mic-ctl gain <0..59>                                # set hardware ADC gain in dB
 echo-mic-ctl threshold <0.0..1.0>                        # set live wake threshold (0 = model default)
-echo-mic-ctl force-lock                                  # trigger one-shot directional beamformer lock
-echo-mic-ctl load <model.tflite> [--window N] [--threshold F]  # hot-load microWakeWord v2 model
-echo-mic-ctl unload                                      # unload wake word model
+echo-mic-ctl force-lock                                       # trigger one-shot directional beamformer lock
+echo-mic-ctl load <model.lkww> [--slot 0..3] [--threshold F]  # hot-load LiveKit v2 Conformer model
+echo-mic-ctl unload [--slot 0..3|all]                         # unload wake word model slot (default 0)
+echo-mic-ctl slot <0..3> [--enable 0|1] [--threshold F]       # toggle slot enable/threshold (0% idle CPU when disabled)
 ```
 
-### Nine-beam wake decision
+### Multi-slot LiveKit v2 Conformer wake engine
 
-All microWakeWord v2 models, including custom words, use the same live
-scores. Each beam averages the configured number of model outputs. Two
-adjacent scan beams (including 7 and 0), or the target and any scan beam,
-must reach the configured threshold together. The reported score is the
-highest pair minimum. A lone peak cannot fire. The detector uses only
-recorded samples and never sets the legacy FLUSH flag.
+Up to 4 independent `.lkww` wake-word models (`ECHO_MIC_WAKE_SLOTS = 4`) can be loaded concurrently: slot 0 is the primary wake word, and slots 1–3 can hold command words (such as "Stop") that can be kept disabled via `echo-mic-ctl slot <1..3> --enable 0` when idle (zero extra CPU) and toggled on during alarms or playback. All slots start enabled by default so freshly loaded models work immediately.
 
-The same model runs on the playback reference while it is active. A
-reference hit at the lower of the configured threshold and 0.60 suppresses
-wakes for 650 ms. Accepted wakes have a one-second cooldown. Direction
-estimation steers request capture after acceptance. Changing models clears
-both streams and the timers. Recheck threshold, window and request pre-roll
-when switching models. Live scoring can trigger later than silence probes.
+All active slots share a single STFT SNR-selected wake stream synthesized from the 8 post-RES WPD MVDR scan beams (blending smoothly with the reference omni mic in quiet rooms) and a dedicated leveler AGC. On every 80 ms chunk, each active slot evaluates its quantized Conformer (FP32, FP16 NEON, or W8A8 ARMv8.2-A SDOT) plus a phase-locked playback reference veto stream. A reference hit suppresses that slot for 650 ms; accepted wakes enforce a 1.5 s cooldown with half-threshold hysteresis re-arming, report `wake_slot` in `clean.ring` and `/run/echo-mic/state`, and run Whitened Capon DOA to steer post-wake ASR capture.
 
 ---
 
@@ -138,11 +132,11 @@ when switching models. Live scoring can trigger later than silence probes.
 
 ```sh
 # Ring ABI/torn-read/stress tests, Kaiser decimator & FlushLock AEC ERLE tests,
-# and full daemon + CLI + SCM_RIGHTS E2E integration test:
+# Conformer/safety fuzz tests, and full daemon + CLI + SCM_RIGHTS E2E integration test:
 make -C mic test
 
-# Optional: include rapid consecutive real microWakeWord .tflite hot-load E2E check:
-ECHO_WAKE_MODEL=/path/to/alexa.tflite make -C mic test
+# Optional: include rapid consecutive real .lkww multi-slot hot-load E2E check:
+ECHO_WAKE_MODEL=/path/to/wake.lkww make -C mic test
 ```
 
 ### `aarch64` Package (`Cortex-A55`)
@@ -154,5 +148,5 @@ The `echo64-mic` package (`aports/echo64-mic`) builds `make -C mic release` nati
 
 ### Live Performance (Echo Pop `churro`, Dual `ES7243L`, Pinned 1300 MHz)
 
-- **CPU (`100%` = 1 Cortex-A55 core):** `echo-micd` `34.4%` (synchronous 10 ms engine with all 9 wake beams continuously active), RSS `~9.3 MiB`, `0` xruns.
+- **CPU (`100%` = 1 Cortex-A55 core):** `echo-micd` `14.6%` (synchronous 10 ms FlushLock + W8A8 SDOT `.lkww` Conformer wake), RSS `~9.0 MiB`, `0` xruns.
 - **Voice-band ERLE (`300–3400 Hz`, volume `0.45` playback):** `34.4 dB` on podcast (`-0.9 dB` vs quiet floor), `38.6 dB` on music (`-1.9 dB` vs quiet floor).

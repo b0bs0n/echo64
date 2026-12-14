@@ -13,8 +13,9 @@
  *   echo-mic-ctl [--run-dir <dir>] gain <0..59>
  *   echo-mic-ctl [--run-dir <dir>] threshold <0.0..1.0>
  *   echo-mic-ctl [--run-dir <dir>] force-lock
- *   echo-mic-ctl [--run-dir <dir>] load <model.tflite> [--window N] [--threshold F]
- *   echo-mic-ctl [--run-dir <dir>] unload
+ *   echo-mic-ctl [--run-dir <dir>] load <model.lkww> [--slot 0..3] [--threshold F]
+ *   echo-mic-ctl [--run-dir <dir>] unload [--slot 0..3|all]
+ *   echo-mic-ctl [--run-dir <dir>] slot <0..3> [--enable 0|1] [--threshold F]
  *
  * watch prints one JSON object per line: "wake" for each fired clean.ring block, "doa"
  * for heading updates (at most every 100 ms unless it moves >= 2 degrees), and "state"
@@ -149,18 +150,20 @@ static int cmd_status(const char *run_dir)
 	       (s.flags & ECHO_MIC_ST_SOFT_MUTED) ? 1 : 0,
 	       (s.flags & ECHO_MIC_ST_HUSHED) ? 1 : 0,
 	       s.mic_gain_db, s.xruns);
-	printf("wake_en=%d aec_adapt=%d leveling=%d threshold=%.3f window=%u model_gen=%u err_gen=%u\n",
+	printf("wake_en=%d aec_adapt=%d leveling=%d threshold=%.3f slots=0x%x slot_gens=%u,%u,%u model_gen=%u err_gen=%u\n",
 	       (s.flags & ECHO_MIC_ST_ENABLE_WAKE) ? 1 : 0,
 	       (s.flags & ECHO_MIC_ST_AEC_ADAPT) ? 1 : 0,
 	       (s.flags & ECHO_MIC_ST_LEVELING) ? 1 : 0,
-	       s.wake_threshold, s.sliding_window, s.model_gen, s.model_err_gen);
+	       s.wake_threshold, s.slot_mask, s.slot_gen[0], s.slot_gen[1], s.slot_gen[2],
+	       s.model_gen, s.model_err_gen);
 	printf("doa=%.1fdeg has_doa=%d locked=%d canceling=%d level_gain=%.2fdB peak_score=%.3f\n",
 	       s.doa_deg, (s.flags & ECHO_MIC_ST_HAS_DOA) ? 1 : 0,
 	       (s.flags & ECHO_MIC_ST_LOCKED) ? 1 : 0,
 	       (s.flags & ECHO_MIC_ST_CANCELING) ? 1 : 0,
 	       s.gain_db, s.peak_score);
-	printf("wake_seq=%u last_wake_frame=%" PRIu64 " last_wake_score=%.3f last_wake_doa=%.1f last_wake_flags=0x%x\n",
-	       s.wake_seq, s.last_wake_frame, s.last_wake_score, s.last_wake_doa, s.last_wake_flags);
+	printf("wake_seq=%u last_wake_slot=%u last_wake_frame=%" PRIu64 " last_wake_score=%.3f last_wake_doa=%.1f last_wake_flags=0x%x\n",
+	       s.wake_seq, s.last_wake_slot, s.last_wake_frame, s.last_wake_score, s.last_wake_doa,
+	       s.last_wake_flags);
 	return 0;
 }
 
@@ -180,9 +183,10 @@ static void watch_block(const echo_mic_slot_hdr_t *sh, uint32_t block_frames, wa
 {
 	uint32_t f = sh->flags;
 	if (f & ECHO_MIC_CLN_FIRED) {
-		printf("{\"event\":\"wake\",\"seq\":%u,\"frame\":%" PRIu64 ",\"score\":%.4f,\"doa\":%.1f,"
+		printf("{\"event\":\"wake\",\"seq\":%u,\"slot\":%u,\"frame\":%" PRIu64 ",\"score\":%.4f,\"doa\":%.1f,"
 		       "\"flush\":%d,\"locked\":%d,\"locked_beam\":%d}\n",
-		       sh->wake_seq, (sh->block_id + 1u) * (uint64_t)block_frames, sh->score, sh->doa_deg,
+		       sh->wake_seq, sh->wake_slot, (sh->block_id + 1u) * (uint64_t)block_frames,
+		       sh->score, sh->doa_deg,
 		       (f & ECHO_MIC_CLN_FLUSH) ? 1 : 0, (f & ECHO_MIC_CLN_LOCKED) ? 1 : 0,
 		       (f & ECHO_MIC_CLN_LOCKED_BEAM) ? 1 : 0);
 	}
@@ -277,21 +281,53 @@ static int cmd_watch(const char *run_dir)
 	return 0;
 }
 
+static int parse_slot_index(const char *s, uint32_t *out)
+{
+	if (!s || !s[0])
+		return -1;
+	char *end = NULL;
+	unsigned long v = strtoul(s, &end, 10);
+	if (!end || *end != '\0' || v >= ECHO_MIC_WAKE_SLOTS)
+		return -1;
+	*out = (uint32_t)v;
+	return 0;
+}
+
+static int parse_threshold_arg(const char *s, float *out)
+{
+	if (!s || !s[0])
+		return -1;
+	char *end = NULL;
+	float v = strtof(s, &end);
+	if (!end || *end != '\0')
+		return -1;
+	*out = v;
+	return 0;
+}
+
 static int cmd_load_model(const char *run_dir, int argc, char **argv)
 {
 	if (argc < 1) {
-		fprintf(stderr, "usage: echo-mic-ctl load <model.lkww|.tflite> [--window N] [--threshold F]\n");
+		fprintf(stderr, "usage: echo-mic-ctl load <model.lkww> [--slot 0..%u] [--threshold F]\n",
+			ECHO_MIC_WAKE_SLOTS - 1u);
 		return 2;
 	}
 	const char *path = argv[0];
-	uint32_t win = 0;
+	uint32_t slot = 0;
 	float th = 0.0f;
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--window") == 0 && i + 1 < argc)
-			win = (uint32_t)strtoul(argv[++i], NULL, 10);
-		else if (strcmp(argv[i], "--threshold") == 0 && i + 1 < argc)
-			th = strtof(argv[++i], NULL);
-		else {
+		if (strcmp(argv[i], "--slot") == 0 && i + 1 < argc) {
+			if (parse_slot_index(argv[++i], &slot) < 0) {
+				fprintf(stderr, "echo-mic-ctl: invalid wake slot (expected 0..%u)\n",
+					ECHO_MIC_WAKE_SLOTS - 1u);
+				return 2;
+			}
+		} else if (strcmp(argv[i], "--threshold") == 0 && i + 1 < argc) {
+			if (parse_threshold_arg(argv[++i], &th) < 0) {
+				fprintf(stderr, "echo-mic-ctl: invalid threshold\n");
+				return 2;
+			}
+		} else {
 			fprintf(stderr, "echo-mic-ctl: unknown load option %s\n", argv[i]);
 			return 2;
 		}
@@ -318,7 +354,7 @@ static int cmd_load_model(const char *run_dir, int argc, char **argv)
 	}
 	echo_mic_load_model_hdr_t mh;
 	memset(&mh, 0, sizeof(mh));
-	mh.sliding_window = win;
+	mh.wake_slot = slot;
 	mh.threshold = th;
 	mh.model_bytes = mlen;
 	memcpy(buf, &mh, sizeof(mh));
@@ -349,9 +385,67 @@ static int cmd_load_model(const char *run_dir, int argc, char **argv)
 		en.values = ECHO_MIC_SET_ENABLE_WAKE;
 		rc = rpc(run_dir, ECHO_MIC_MSG_SET_CTL, &en, sizeof(en), NULL);
 		if (rc == 0)
-			printf("model_gen=%u bytes=%u\n", rep.model_gen, mlen);
+			printf("slot=%u model_gen=%u bytes=%u\n", slot, rep.model_gen, mlen);
 	}
 	return rc;
+}
+
+static int cmd_unload_model(const char *run_dir, int argc, char **argv)
+{
+	if (argc == 0)
+		return rpc(run_dir, ECHO_MIC_MSG_UNLOAD_MODEL, NULL, 0, NULL);
+	if (argc == 2 && strcmp(argv[0], "--slot") == 0) {
+		echo_mic_unload_model_req_t req;
+		if (strcmp(argv[1], "all") == 0) {
+			req.wake_slot = ECHO_MIC_SLOT_ALL;
+		} else if (parse_slot_index(argv[1], &req.wake_slot) < 0) {
+			fprintf(stderr, "echo-mic-ctl: invalid wake slot %s\n", argv[1]);
+			return 2;
+		}
+		return rpc(run_dir, ECHO_MIC_MSG_UNLOAD_MODEL, &req, sizeof(req), NULL);
+	}
+	fprintf(stderr, "usage: echo-mic-ctl unload [--slot 0..%u|all]\n", ECHO_MIC_WAKE_SLOTS - 1u);
+	return 2;
+}
+
+static int cmd_slot_ctl(const char *run_dir, int argc, char **argv)
+{
+	if (argc < 3) {
+		fprintf(stderr, "usage: echo-mic-ctl slot <0..%u> [--enable 0|1] [--threshold F]\n",
+			ECHO_MIC_WAKE_SLOTS - 1u);
+		return 2;
+	}
+	echo_mic_set_slot_ctl_req_t req;
+	memset(&req, 0, sizeof(req));
+	if (parse_slot_index(argv[0], &req.wake_slot) < 0) {
+		fprintf(stderr, "echo-mic-ctl: invalid wake slot %s\n", argv[0]);
+		return 2;
+	}
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--enable") == 0 && i + 1 < argc) {
+			const char *ev = argv[++i];
+			if (strcmp(ev, "0") != 0 && strcmp(ev, "1") != 0) {
+				fprintf(stderr, "echo-mic-ctl: --enable expects 0 or 1\n");
+				return 2;
+			}
+			req.mask |= ECHO_MIC_SLOT_SET_ENABLE;
+			req.enable = (ev[0] == '1') ? 1u : 0u;
+		} else if (strcmp(argv[i], "--threshold") == 0 && i + 1 < argc) {
+			if (parse_threshold_arg(argv[++i], &req.threshold) < 0) {
+				fprintf(stderr, "echo-mic-ctl: invalid threshold\n");
+				return 2;
+			}
+			req.mask |= ECHO_MIC_SLOT_SET_THRESHOLD;
+		} else {
+			fprintf(stderr, "echo-mic-ctl: unknown slot option %s\n", argv[i]);
+			return 2;
+		}
+	}
+	if (req.mask == 0u) {
+		fprintf(stderr, "echo-mic-ctl: specify --enable and/or --threshold\n");
+		return 2;
+	}
+	return rpc(run_dir, ECHO_MIC_MSG_SET_SLOT_CTL, &req, sizeof(req), NULL);
 }
 
 enum { ARG_BOOL, ARG_GAIN, ARG_THRESHOLD };
@@ -403,7 +497,7 @@ int main(int argc, char **argv)
 	}
 	if (argi >= argc) {
 		fprintf(stderr,
-			"usage: echo-mic-ctl [--run-dir <dir>] <status|watch|mute|hush|wake|aec-adapt|leveling|gain|threshold|force-lock|load|unload> [args]\n");
+			"usage: echo-mic-ctl [--run-dir <dir>] <status|watch|mute|hush|wake|aec-adapt|leveling|gain|threshold|force-lock|load|unload|slot> [args]\n");
 		return 2;
 	}
 
@@ -415,9 +509,11 @@ int main(int argc, char **argv)
 	if (strcmp(cmd, "force-lock") == 0)
 		return rpc(run_dir, ECHO_MIC_MSG_FORCE_LOCK, NULL, 0, NULL);
 	if (strcmp(cmd, "unload") == 0)
-		return rpc(run_dir, ECHO_MIC_MSG_UNLOAD_MODEL, NULL, 0, NULL);
+		return cmd_unload_model(run_dir, argc - argi, argv + argi);
 	if (strcmp(cmd, "load") == 0)
 		return cmd_load_model(run_dir, argc - argi, argv + argi);
+	if (strcmp(cmd, "slot") == 0)
+		return cmd_slot_ctl(run_dir, argc - argi, argv + argi);
 
 	for (size_t i = 0; i < N_OF(k_set_cmds); i++) {
 		if (strcmp(cmd, k_set_cmds[i].name) != 0)

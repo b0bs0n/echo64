@@ -6,7 +6,7 @@
  * with a deterministic 10 ms (160-sample) synchronous loop:
  *   1. Exact 160-sample (10 ms) hop (2 steps per 20 ms daemon block):
  *      - Zero worker threads, mutexes, condvars, or lock-payload double buffers.
- *      - Zero 320<->256 FIFO queues and zero MWW PCM remainder buffers.
+ *      - Zero 320<->256 FIFO queues and zero PCM remainder buffers.
  *   2. 4x COLA zero-padded STFT (W=640, N=1024, H=160): 30 ms algorithmic latency,
  *      15.625 Hz bin spacing, and 24 ms linear-convolution guard band.
  *   3. Volume-invariant physical Hammerstein + Kalman PBFDAF NL-AEC (N=512, B=160, 250 ms tail):
@@ -25,13 +25,6 @@
 #include "flushlock/common.h"
 #include "flushlock/fft.c"
 #include "flushlock/lk_conformer.c"
-#include "flushlock/mww_frontend.c"
-#include "flushlock/mww_tflite.c"
-
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #if FL_NEON_F32
 #include <arm_neon.h>
@@ -39,7 +32,7 @@
 
 /* ---- Unified 10 ms (160-sample) geometry constants ---- */
 #define FL_SR         16000
-#define FL_HOP        160              /* 10 ms exact MWW step & half of 320 block */
+#define FL_HOP        160              /* 10 ms step & exact half of 320-sample block */
 #define FL_WIN        640              /* 40 ms 4-overlap COLA sqrt-Hann window */
 #define FL_FFT        1024             /* 64 ms FFT (384-sample zero-pad guard) */
 #define FL_BINS       (FL_FFT / 2 + 1) /* 513 */
@@ -50,8 +43,7 @@
 #define FL_DOA_BINS   (FL_DOA_HI - FL_DOA_LO + 1)
 #define FL_DOA_GRID   72 /* 5 deg grid */
 
-#define FL_BEAMS      8              /* 8 fixed scan azimuths (45 deg spacing) */
-#define FL_WW_BEAMS   (FL_BEAMS + 1) /* 8 scan + 1 steered target beam */
+#define FL_BEAMS      8                        /* 8 fixed scan azimuths (45 deg spacing) */
 #define FL_WPD_TAPS   2
 #define FL_WPD_LAG    4                        /* 40 ms (= FL_WIN, strictly past direct path) */
 #define FL_WPD_DIM    (MAX_MICS * FL_WPD_TAPS) /* 6 (3 mics x 2 taps, 4+2 NEON) */
@@ -62,7 +54,6 @@
 #define FL_AEC_PNL    3                  /* 3 * 10 ms = 30 ms nonlinear driver/enclosure */
 #define FL_AEC_PTOT   (FL_AEC_PLIN + 2 * FL_AEC_PNL)
 
-#define FL_DEFAULT_TH 0.87
 #define FL_DIAG_REG   0.003
 
 static inline int fl_ring_idx(int pos) {
@@ -324,33 +315,23 @@ typedef struct {
     double floor_rms;
     double attack_s;
     double release_s;
-    bool noise_gated;
     double env_rms;
     double nf_rms;
     double gain;
     bool nf_init;
 } FLAGC;
 
-static void fl_agc_init(FLAGC *a, double target_rms, double max_db, double min_db, double floor_rms,
-                        double att_s, double rel_s, bool noise_gated) {
+static void fl_leveler_agc_init(FLAGC *a) {
     memset(a, 0, sizeof(*a));
-    a->target_rms = target_rms;
-    a->max_gain = pow(10.0, max_db / 20.0);
-    a->min_gain = pow(10.0, min_db / 20.0);
-    a->floor_rms = floor_rms;
-    a->attack_s = att_s;
-    a->release_s = rel_s;
-    a->noise_gated = noise_gated;
-    a->env_rms = floor_rms;
-    a->nf_rms = floor_rms;
-    a->gain = 1.0;
-}
-
-static void fl_agc_reset(FLAGC *a) {
+    a->target_rms = 0.11;
+    a->max_gain = pow(10.0, 56.0 / 20.0);
+    a->min_gain = pow(10.0, -12.0 / 20.0);
+    a->floor_rms = 8.0e-5;
+    a->attack_s = 0.06;
+    a->release_s = 2.0;
     a->env_rms = a->floor_rms;
     a->nf_rms = a->floor_rms;
     a->gain = 1.0;
-    a->nf_init = false;
 }
 
 static void fl_agc_step(FLAGC *a, const double *x, float *out, int n, double ref_n,
@@ -360,48 +341,39 @@ static void fl_agc_step(FLAGC *a, const double *x, float *out, int n, double ref
         sum2 += x[i] * x[i];
     double rms = sqrt(sum2 / (double)n + 1e-18);
     double dt = (double)n / (double)FL_SR;
-    double denom, gs;
 
-    if (a->noise_gated) {
-        double hr = floor_hr_ovr > 0.0 ? floor_hr_ovr : 1.90;
-        if (!a->nf_init && rms > 1e-7) {
-            a->nf_rms = rms;
-            a->nf_init = true;
-        } else if (rms < a->nf_rms) {
-            double an = exp(-dt / 0.35);
-            a->nf_rms = an * a->nf_rms + (1.0 - an) * rms;
-        } else {
-            double up = a->nf_rms * exp(dt / 15.0);
-            a->nf_rms = rms < up ? rms : up;
-        }
-        if (a->nf_rms < a->floor_rms)
-            a->nf_rms = a->floor_rms;
-
-        if (rms > a->env_rms) {
-            double att = (rms > 2.5 * a->env_rms) ? 0.05 : a->attack_s;
-            double aa = exp(-dt / att);
-            a->env_rms = aa * a->env_rms + (1.0 - aa) * rms;
-        } else if (rms > 1.75 * a->nf_rms) {
-            double ar = exp(-dt / a->release_s);
-            a->env_rms = ar * a->env_rms + (1.0 - ar) * rms;
-        } else {
-            double tau = (a->env_rms > 8.0 * a->nf_rms) ? 2.0 : 18.0;
-            double ab = exp(-dt / tau);
-            a->env_rms = ab * a->env_rms + (1.0 - ab) * (hr * a->nf_rms);
-        }
-        denom = a->env_rms;
-        if (hr * a->nf_rms > denom)
-            denom = hr * a->nf_rms;
-        if (a->floor_rms > denom)
-            denom = a->floor_rms;
-        gs = (ref_n > 0.0 && ref_n != (double)n) ? pow(0.85, (double)n / ref_n) : 0.85;
+    double hr = floor_hr_ovr > 0.0 ? floor_hr_ovr : 1.90;
+    if (!a->nf_init && rms > 1e-7) {
+        a->nf_rms = rms;
+        a->nf_init = true;
+    } else if (rms < a->nf_rms) {
+        double an = exp(-dt / 0.35);
+        a->nf_rms = an * a->nf_rms + (1.0 - an) * rms;
     } else {
-        double rel = (rms < 0.06 * a->env_rms) ? 0.25 : a->release_s;
-        double al = exp(-dt / (rms > a->env_rms ? a->attack_s : rel));
-        a->env_rms = al * a->env_rms + (1.0 - al) * rms;
-        denom = a->env_rms > a->floor_rms ? a->env_rms : a->floor_rms;
-        gs = (ref_n > 0.0 && ref_n != (double)n) ? pow(0.70, (double)n / ref_n) : 0.70;
+        double up = a->nf_rms * exp(dt / 15.0);
+        a->nf_rms = rms < up ? rms : up;
     }
+    if (a->nf_rms < a->floor_rms)
+        a->nf_rms = a->floor_rms;
+
+    if (rms > a->env_rms) {
+        double att = (rms > 2.5 * a->env_rms) ? 0.05 : a->attack_s;
+        double aa = exp(-dt / att);
+        a->env_rms = aa * a->env_rms + (1.0 - aa) * rms;
+    } else if (rms > 1.75 * a->nf_rms) {
+        double ar = exp(-dt / a->release_s);
+        a->env_rms = ar * a->env_rms + (1.0 - ar) * rms;
+    } else {
+        double tau = (a->env_rms > 8.0 * a->nf_rms) ? 2.0 : 18.0;
+        double ab = exp(-dt / tau);
+        a->env_rms = ab * a->env_rms + (1.0 - ab) * (hr * a->nf_rms);
+    }
+    double denom = a->env_rms;
+    if (hr * a->nf_rms > denom)
+        denom = hr * a->nf_rms;
+    if (a->floor_rms > denom)
+        denom = a->floor_rms;
+    double gs = (ref_n > 0.0 && ref_n != (double)n) ? pow(0.85, (double)n / ref_n) : 0.85;
 
     double eff_max =
         (max_gain_cap > 0.0 && max_gain_cap < a->max_gain) ? max_gain_cap : a->max_gain;
@@ -420,10 +392,6 @@ static void fl_agc_step(FLAGC *a, const double *x, float *out, int n, double ref
         }
         out[i] = (float)y;
     }
-}
-
-static void fl_leveler_agc_init(FLAGC *a) {
-    fl_agc_init(a, 0.11, 56.0, -12.0, 8.0e-5, 0.06, 2.0, true);
 }
 
 static void fl_ola_hop(real_t ola[FL_WIN], const real_t td[FL_FFT], const real_t win_f[FL_WIN],
@@ -778,121 +746,20 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
     }
 }
 
-/* ---- Streaming multi-beam microWakeWord ---- */
+/* ---- Per-slot LiveKit v2 Conformer wake state ---- */
 typedef struct {
-    int n_beams;
-    FLAGC agcs[FL_WW_BEAMS];
-    MWWFrontend fe[FL_WW_BEAMS];
-    MWWInstance inst[FL_WW_BEAMS];
-    uint16_t feat_buf[FL_WW_BEAMS][8 * MWW_CHANNELS];
-    int feat_cnt[FL_WW_BEAMS];
-    double prob_ring[FL_WW_BEAMS][MWW_MAX_SW];
-    int prob_head[FL_WW_BEAMS];
-    int prob_cnt[FL_WW_BEAMS];
-    double last_p_mean[FL_WW_BEAMS];
-    int sw;
-} FLWakeBank;
-
-static void fl_ww_clear_stream(FLWakeBank *w) {
-    for (int b = 0; b < w->n_beams; b++) {
-        fl_agc_reset(&w->agcs[b]);
-        mww_frontend_reset(&w->fe[b]);
-        mww_instance_reset(&w->inst[b]);
-        w->feat_cnt[b] = 0;
-        w->prob_head[b] = 0;
-        w->prob_cnt[b] = 0;
-        w->last_p_mean[b] = 0.0;
-        memset(w->prob_ring[b], 0, sizeof(w->prob_ring[b]));
-    }
-}
-
-static int fl_ww_bind_model(FLWakeBank *w, const MWWModel *m) {
-    for (int b = 0; b < w->n_beams; b++)
-        mww_instance_free(&w->inst[b]);
-    if (m && m->valid) {
-        for (int b = 0; b < w->n_beams; b++) {
-            if (mww_instance_init(&w->inst[b], m) != 0) {
-                for (int k = 0; k < b; k++)
-                    mww_instance_free(&w->inst[k]);
-                fl_ww_clear_stream(w);
-                return -1;
-            }
-        }
-    }
-    fl_ww_clear_stream(w);
-    return 0;
-}
-
-static void fl_ww_init(FLWakeBank *w, int n_beams) {
-    memset(w, 0, sizeof(*w));
-    w->n_beams = n_beams;
-    w->sw = 8;
-    for (int b = 0; b < n_beams; b++) {
-        fl_agc_init(&w->agcs[b], 0.04, 32.0, -12.0, 1.5e-4, 0.25, 2.0, false);
-        mww_frontend_init(&w->fe[b]);
-    }
-}
-
-static void fl_ww_step_beam(FLWakeBank *w, int b, const double pcm160[FL_HOP]) {
-    MWWInstance *inst = &w->inst[b];
-    if (!inst->model || !inst->model->valid)
-        return;
-
-    float norm_f[FL_HOP];
-    int16_t pcm_s16[FL_HOP];
-    fl_agc_step(&w->agcs[b], pcm160, norm_f, FL_HOP, 1280.0, 0.0, 0.0);
-    for (int i = 0; i < FL_HOP; i++) {
-        double v = clamp_d((double)norm_f[i] * 32767.0, -32768.0, 32767.0);
-        pcm_s16[i] = (int16_t)v;
-    }
-
-    uint16_t feat40[MWW_CHANNELS];
-    if (!mww_frontend_feed_160(&w->fe[b], pcm_s16, feat40))
-        return;
-
-    int fc = w->feat_cnt[b];
-    memcpy(w->feat_buf[b] + fc * MWW_CHANNELS, feat40, MWW_CHANNELS * sizeof(uint16_t));
-    fc++;
-    int stride = inst->model->input_stride > 0 ? inst->model->input_stride : 3;
-    if (fc < stride) {
-        w->feat_cnt[b] = fc;
-        return;
-    }
-    w->feat_cnt[b] = 0;
-
-    float p_raw = mww_instance_invoke_raw_u16(inst, w->feat_buf[b]);
-    int sw = w->sw;
-    w->prob_ring[b][w->prob_head[b]] = (double)p_raw;
-    w->prob_head[b] = (w->prob_head[b] + 1) % sw;
-    if (w->prob_cnt[b] < sw)
-        w->prob_cnt[b]++;
-
-    double p_mean = 0.0;
-    if (w->prob_cnt[b] >= sw) {
-        double s = 0.0;
-        for (int k = 0; k < sw; k++)
-            s += w->prob_ring[b][k];
-        p_mean = s / (double)sw;
-    }
-    w->last_p_mean[b] = p_mean;
-}
-
-/* Each scan beam needs a neighbor or the steered channel to agree.
- * Use the weaker score of the pair and steer toward the stronger beam. */
-static double fl_consensus(const double p[FL_WW_BEAMS], int *beam) {
-    double best = 0;
-    *beam = 0;
-    for (int b = 0; b < FL_BEAMS; b++) {
-        int next = (b + 1) % FL_BEAMS;
-        int other = p[next] >= p[FL_BEAMS] ? next : FL_BEAMS;
-        double score = fmin(p[b], p[other]);
-        if (score > best) {
-            best = score;
-            *beam = p[b] >= p[other] ? b : other;
-        }
-    }
-    return best;
-}
+    LKModel *model;
+    LKCoreState *state;
+    LKCoreState *ref_state;
+    uint32_t loaded_gen;
+    uint32_t err_gen;
+    bool model_err;
+    bool was_active;
+    float last_score;
+    bool rearmed;
+    int64_t last_trig_sample;
+    int64_t last_ref_wake_sample;
+} FLWakeSlot;
 
 /* ---- Unified Single-Struct Synchronous Engine State ---- */
 typedef struct {
@@ -922,7 +789,6 @@ typedef struct {
     double echo_buf[FL_WIN][MAX_MICS];
     int echo_active_hops;
     int ec_old_tail_hops;
-    real_t scan_ola[FL_BEAMS][FL_WIN];
     real_t out_ola[FL_WIN];
 
     c64 Y_ring[FL_RING][FL_BINS][MAX_MICS];
@@ -956,16 +822,10 @@ typedef struct {
 
     double ref_rms_ema;
     int ref_hold_samples;
-    FLWakeBank ww;
-    FLWakeBank ref_ww;
-    bool ref_ww_active;
-    int64_t last_trig_sample;
-    int64_t last_ref_wake_sample;
 
-    MWWModel *model;
-    LKModel *lk_model;
-    LKState *lk_state;
-    LKState *lk_ref_state;
+    /* Shared wake frontend + multi-slot LiveKit v2 Conformer bank */
+    LKScratch lk_scratch;
+    FLWakeSlot slots[ECHO_MIC_WAKE_SLOTS];
     FLAGC lk_agc;
 #define FL_SEL_FLOOR_LEN 150 /* 1.5 s sliding minimum noise-floor window at 10 ms hops */
     struct {
@@ -986,12 +846,7 @@ typedef struct {
     int lk_pcm_fill;
     float lk_ref_pcm[LK_CHUNK];
     int lk_ref_tail_hops;
-    float lk_last_score;
-    bool lk_rearmed;
-    bool lk_companion_mode;
-    uint32_t loaded_gen;
-    uint32_t err_gen;
-    bool model_err;
+
     bool was_muted;
     bool was_listening;
     bool initialized;
@@ -1611,149 +1466,72 @@ static void fl_lk_select_wake_hop(FLEngine *e, c64 Z_scan[FL_BEAMS][FL_BINS], in
     fl_hpf_step(&e->lk_sel.hp_wake, wake_raw, wake_raw, FL_HOP);
 }
 
-static void fl_lk_reset_state_fields(FLEngine *e) {
+static inline bool fl_slot_has_model(const FLWakeSlot *sl) {
+    return sl->model && sl->model->valid && !sl->model_err;
+}
+
+static bool fl_any_loaded(const FLEngine *e) {
+    for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
+        if (fl_slot_has_model(&e->slots[s]))
+            return true;
+    }
+    return false;
+}
+
+static void fl_lk_reset_frontend(FLEngine *e) {
     fl_lk_sel_reset(e);
     fl_leveler_agc_init(&e->lk_agc);
     e->lk_pcm_fill = 0;
     e->lk_ref_tail_hops = 0;
-    e->lk_last_score = 0.0f;
-    e->lk_rearmed = true;
 }
 
-static void fl_lk_reset_streams(FLEngine *e) {
-    if (e->lk_model && e->lk_model->valid) {
-        if (e->lk_state)
-            lk_state_reset_warm(e->lk_model, e->lk_state);
-        if (e->lk_ref_state)
-            lk_state_reset_warm(e->lk_model, e->lk_ref_state);
+static void fl_slot_reset_stream(FLWakeSlot *sl) {
+    if (sl->model && sl->model->valid) {
+        if (sl->state)
+            lk_state_reset_warm(sl->model, sl->state);
+        if (sl->ref_state)
+            lk_state_reset_warm(sl->model, sl->ref_state);
     }
-    fl_lk_reset_state_fields(e);
+    sl->last_score = 0.0f;
+    sl->rearmed = true;
 }
 
-static void fl_lk_free(FLEngine *e) {
-    if (e->lk_model) {
-        lk_model_free(e->lk_model);
-        free(e->lk_model);
-        e->lk_model = NULL;
+static void fl_slot_free(FLWakeSlot *sl) {
+    if (sl->model) {
+        lk_model_free(sl->model);
+        free(sl->model);
+        sl->model = NULL;
     }
-    free(e->lk_state);
-    e->lk_state = NULL;
-    free(e->lk_ref_state);
-    e->lk_ref_state = NULL;
-    fl_lk_reset_state_fields(e);
-    e->lk_companion_mode = false;
+    free(sl->state);
+    sl->state = NULL;
+    free(sl->ref_state);
+    sl->ref_state = NULL;
+    sl->was_active = false;
+    sl->last_score = 0.0f;
+    sl->rearmed = true;
+    sl->last_trig_sample = -(int64_t)10 * FL_SR;
+    sl->last_ref_wake_sample = -(int64_t)10 * FL_SR;
+}
+
+static void fl_lk_reset_all_streams(FLEngine *e) {
+    for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++)
+        fl_slot_reset_stream(&e->slots[s]);
+    fl_lk_reset_frontend(e);
 }
 
 static void fl_free_all_models(FLEngine *e) {
-    fl_ww_bind_model(&e->ww, NULL);
-    fl_ww_bind_model(&e->ref_ww, NULL);
-    if (e->model) {
-        mww_model_free(e->model);
-        free(e->model);
-        e->model = NULL;
+    for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
+        fl_slot_free(&e->slots[s]);
+        e->slots[s].loaded_gen = 0;
+        e->slots[s].err_gen = 0;
+        e->slots[s].model_err = false;
     }
-    fl_lk_free(e);
-}
-
-/* FIPS 180-4 SHA-256 used to detect the pinned default MWW checkpoint for companion upgrade. */
-static bool fl_sha256_matches_pinned_default(const uint8_t *data, size_t len) {
-    if (!data || len == 0 || len > 1024u * 1024u)
-        return false;
-    static const uint32_t K[64] = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
-        0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
-        0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
-        0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
-        0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
-        0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
-        0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
-        0xc67178f2u,
-    };
-    static const uint32_t want[8] = {
-        0x9011a815u, 0x5b04de85u, 0x8c480385u, 0x29235cbcu,
-        0x0e42e9fcu, 0xa05a55bfu, 0x588cb80au, 0x653a723bu,
-    };
-    uint32_t h[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-    };
-    uint8_t blk[64];
-    size_t off = 0;
-    uint64_t total_bits = (uint64_t)len * 8ULL;
-    bool pad_sent = false, len_sent = false;
-    while (!len_sent) {
-        size_t take = (len - off >= 64u) ? 64u : (len - off);
-        if (take == 64u) {
-            memcpy(blk, data + off, 64u);
-            off += 64u;
-        } else {
-            memset(blk, 0, sizeof(blk));
-            if (take > 0u) {
-                memcpy(blk, data + off, take);
-                off += take;
-            }
-            if (!pad_sent) {
-                blk[take] = 0x80u;
-                pad_sent = true;
-                if (take + 1u <= 56u) {
-                    for (int i = 0; i < 8; i++)
-                        blk[56 + i] = (uint8_t)(total_bits >> (56 - 8 * i));
-                    len_sent = true;
-                }
-            } else {
-                for (int i = 0; i < 8; i++)
-                    blk[56 + i] = (uint8_t)(total_bits >> (56 - 8 * i));
-                len_sent = true;
-            }
-        }
-        uint32_t w[64];
-        for (int i = 0; i < 16; i++)
-            w[i] = ((uint32_t)blk[4 * i] << 24) | ((uint32_t)blk[4 * i + 1] << 16) |
-                   ((uint32_t)blk[4 * i + 2] << 8) | (uint32_t)blk[4 * i + 3];
-        for (int i = 16; i < 64; i++) {
-            uint32_t s0 = ((w[i - 15] >> 7) | (w[i - 15] << 25)) ^
-                          ((w[i - 15] >> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >> 3);
-            uint32_t s1 = ((w[i - 2] >> 17) | (w[i - 2] << 15)) ^
-                          ((w[i - 2] >> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
-        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
-        for (int i = 0; i < 64; i++) {
-            uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^
-                          ((e >> 25) | (e << 7));
-            uint32_t ch = (e & f) ^ ((~e) & g);
-            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
-            uint32_t S0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^
-                          ((a >> 22) | (a << 10));
-            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            uint32_t t2 = S0 + maj;
-            hh = g;
-            g = f;
-            f = e;
-            e = d + t1;
-            d = c;
-            c = b;
-            b = a;
-            a = t1 + t2;
-        }
-        h[0] += a;
-        h[1] += b;
-        h[2] += c;
-        h[3] += d;
-        h[4] += e;
-        h[5] += f;
-        h[6] += g;
-        h[7] += hh;
-    }
-    return memcmp(h, want, sizeof(want)) == 0;
+    fl_lk_reset_frontend(e);
 }
 
 /* Take ownership of buf, parse an LKWW model, and allocate/warm its two streaming states. */
-static int fl_init_lk_from_owned(uint8_t *buf, size_t len, LKModel **out_m, LKState **out_st,
-                                 LKState **out_ref) {
+static int fl_init_lk_from_owned(uint8_t *buf, size_t len, LKModel **out_m, LKCoreState **out_st,
+                                 LKCoreState **out_ref) {
     LKModel *nm = (LKModel *)calloc(1, sizeof(LKModel));
     if (!nm || lk_model_load_owned_buffer(nm, buf, len) != 0) {
         if (!nm)
@@ -1762,8 +1540,8 @@ static int fl_init_lk_from_owned(uint8_t *buf, size_t len, LKModel **out_m, LKSt
             free(nm);
         return -1;
     }
-    LKState *s0 = (LKState *)calloc(1, sizeof(LKState));
-    LKState *s1 = (LKState *)calloc(1, sizeof(LKState));
+    LKCoreState *s0 = (LKCoreState *)calloc(1, sizeof(LKCoreState));
+    LKCoreState *s1 = (LKCoreState *)calloc(1, sizeof(LKCoreState));
     if (!s0 || !s1) {
         free(s0);
         free(s1);
@@ -1779,53 +1557,14 @@ static int fl_init_lk_from_owned(uint8_t *buf, size_t len, LKModel **out_m, LKSt
     return 0;
 }
 
-static int fl_try_load_lk_file(const char *path, LKModel **out_m, LKState **out_st,
-                               LKState **out_ref) {
-    if (!path || !path[0])
-        return -1;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0)
-        return -1;
-    struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        (st.st_mode & 0022u) != 0u || st.st_size < (off_t)LKWW_HDR_BYTES ||
-        (size_t)st.st_size > ECHO_MIC_MAX_MODEL_SIZE) {
-        close(fd);
-        return -1;
-    }
-    size_t need = (size_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc(need);
-    if (!buf) {
-        close(fd);
-        return -1;
-    }
-    size_t got = 0;
-    while (got < need) {
-        ssize_t r = read(fd, buf + got, need - got);
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r <= 0) {
-            free(buf);
-            close(fd);
-            return -1;
-        }
-        got += (size_t)r;
-    }
-    close(fd);
-    return fl_init_lk_from_owned(buf, need, out_m, out_st, out_ref);
-}
-
 static void fl_reset_transient(FLEngine *e) {
-    fl_ww_clear_stream(&e->ww);
-    fl_ww_clear_stream(&e->ref_ww);
-    fl_lk_reset_streams(e);
+    fl_lk_reset_all_streams(e);
     fl_hpf_reset(&e->hp_mics);
     fl_hpf_reset(&e->hp_ref);
     fl_hpf_reset(&e->hp_out);
     memset(e->in_buf, 0, sizeof(e->in_buf));
     memset(e->echo_buf, 0, sizeof(e->echo_buf));
     memset(e->out_ola, 0, sizeof(e->out_ola));
-    memset(e->scan_ola, 0, sizeof(e->scan_ola));
 }
 
 int echo_mic_fl_init(uint32_t board_id) {
@@ -1935,14 +1674,12 @@ int echo_mic_fl_init(uint32_t board_id) {
     fl_hpf_init(&g_fl.hp_out, 115.0, 1);
     fl_aec_init(&g_fl.aec);
     fl_leveler_agc_init(&g_fl.out_agc);
-    fl_leveler_agc_init(&g_fl.lk_agc);
-    fl_lk_sel_reset(&g_fl);
-    fl_ww_init(&g_fl.ww, FL_WW_BEAMS);
-    fl_ww_init(&g_fl.ref_ww, 1);
-
-    g_fl.lk_rearmed = true;
-    g_fl.last_trig_sample = -(int64_t)10 * FL_SR;
-    g_fl.last_ref_wake_sample = -(int64_t)10 * FL_SR;
+    fl_lk_reset_frontend(&g_fl);
+    for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
+        g_fl.slots[s].rearmed = true;
+        g_fl.slots[s].last_trig_sample = -(int64_t)10 * FL_SR;
+        g_fl.slots[s].last_ref_wake_sample = -(int64_t)10 * FL_SR;
+    }
     g_fl.initialized = true;
     return 0;
 }
@@ -1960,32 +1697,33 @@ void echo_mic_fl_reset_queues(void) {
     fl_reset_transient(&g_fl);
 }
 
-void echo_mic_fl_unload_model(void) {
+void echo_mic_fl_unload_model(uint32_t slot) {
     if (!g_fl.initialized)
         return;
-    fl_free_all_models(&g_fl);
-    g_fl.loaded_gen = 0;
-    g_fl.err_gen = 0;
-    g_fl.model_err = false;
+    if (slot == ECHO_MIC_SLOT_ALL) {
+        fl_free_all_models(&g_fl);
+        return;
+    }
+    if (slot >= ECHO_MIC_WAKE_SLOTS)
+        return;
+    FLWakeSlot *sl = &g_fl.slots[slot];
+    fl_slot_free(sl);
+    sl->loaded_gen = 0;
+    sl->err_gen = 0;
+    sl->model_err = false;
+    if (!fl_any_loaded(&g_fl))
+        fl_lk_reset_frontend(&g_fl);
 }
 
 struct echo_mic_fl_prepared {
-    bool is_lk;
-    bool companion;
-    int sw;
-    MWWModel *mww;
     LKModel *lk_model;
-    LKState *lk_state;
-    LKState *lk_ref_state;
+    LKCoreState *lk_state;
+    LKCoreState *lk_ref_state;
 };
 
 void echo_mic_fl_free_prepared(echo_mic_fl_prepared_t *prep) {
     if (!prep)
         return;
-    if (prep->mww) {
-        mww_model_free(prep->mww);
-        free(prep->mww);
-    }
     if (prep->lk_model) {
         lk_model_free(prep->lk_model);
         free(prep->lk_model);
@@ -1995,9 +1733,8 @@ void echo_mic_fl_free_prepared(echo_mic_fl_prepared_t *prep) {
     free(prep);
 }
 
-echo_mic_fl_prepared_t *echo_mic_fl_prepare_model(uint8_t *owned_buf, uint32_t len,
-                                                  uint32_t sliding_window) {
-    if (!owned_buf || len == 0) {
+echo_mic_fl_prepared_t *echo_mic_fl_prepare_model(uint8_t *owned_buf, uint32_t len) {
+    if (!owned_buf || len == 0 || !lk_buffer_is_lkww(owned_buf, len)) {
         free(owned_buf);
         return NULL;
     }
@@ -2007,143 +1744,66 @@ echo_mic_fl_prepared_t *echo_mic_fl_prepare_model(uint8_t *owned_buf, uint32_t l
         free(owned_buf);
         return NULL;
     }
-
-    /* 1. Direct .lkww (LiveKit Standard Conformer) model */
-    if (lk_buffer_is_lkww(owned_buf, len)) {
-        if (fl_init_lk_from_owned(owned_buf, len, &prep->lk_model, &prep->lk_state,
-                                  &prep->lk_ref_state) != 0) {
-            free(prep);
-            return NULL;
-        }
-        prep->is_lk = true;
-        prep->companion = false;
-        fprintf(stderr, "echo-micd: prepared LKWW conformer model (%u bytes, dtype=%s, th=%.2f)\n",
-                len, lk_dtype_name(prep->lk_model->dtype), (double)prep->lk_model->default_threshold);
-        return prep;
-    }
-
-    /* 2. Optional companion .lkww upgrade when the pinned default MWW checkpoint is uploaded */
-    if (fl_sha256_matches_pinned_default(owned_buf, len)) {
-        const char *paths[3] = {
-            getenv("ECHO_MIC_LK_ALEXA_MODEL"),
-            "/run/lk-trial/alexa.lkww",
-            "/usr/share/echo-mic/alexa.lkww",
-        };
-        for (int i = 0; i < 3; i++) {
-            LKModel *nm = NULL;
-            LKState *s0 = NULL, *s1 = NULL;
-            if (fl_try_load_lk_file(paths[i], &nm, &s0, &s1) == 0) {
-                free(owned_buf);
-                prep->is_lk = true;
-                prep->companion = true;
-                prep->lk_model = nm;
-                prep->lk_state = s0;
-                prep->lk_ref_state = s1;
-                fprintf(stderr,
-                        "echo-micd: upgraded pinned wake model to LKWW conformer %s "
-                        "(dtype=%s, default_th=%.2f)\n",
-                        paths[i], lk_dtype_name(nm->dtype), (double)nm->default_threshold);
-                return prep;
-            }
-        }
-    }
-
-    /* 3. Standard microWakeWord v2 .tflite path */
-    MWWModel *nm = (MWWModel *)calloc(1, sizeof(MWWModel));
-    if (!nm || mww_model_load_owned_buffer(nm, owned_buf, len) != 0) {
-        if (!nm)
-            free(owned_buf);
-        else
-            free(nm);
+    if (fl_init_lk_from_owned(owned_buf, len, &prep->lk_model, &prep->lk_state,
+                              &prep->lk_ref_state) != 0) {
         free(prep);
         return NULL;
     }
-    MWWInstance probe;
-    memset(&probe, 0, sizeof(probe));
-    if (mww_instance_init(&probe, nm) != 0) {
-        mww_model_free(nm);
-        free(nm);
-        free(prep);
-        return NULL;
-    }
-    mww_instance_free(&probe);
-
-    prep->is_lk = false;
-    prep->sw = (sliding_window >= 1u && sliding_window <= 32u) ? (int)sliding_window : 8;
-    prep->mww = nm;
+    fprintf(stderr, "echo-micd: prepared LKWW conformer model (%u bytes, dtype=%s, th=%.2f)\n",
+            len, lk_dtype_name(prep->lk_model->dtype), (double)prep->lk_model->default_threshold);
     return prep;
 }
 
-void echo_mic_fl_install_prepared(uint32_t model_gen, echo_mic_fl_prepared_t *prep) {
-    if (!g_fl.initialized || model_gen == 0) {
+void echo_mic_fl_install_prepared(uint32_t slot, uint32_t model_gen, echo_mic_fl_prepared_t *prep) {
+    if (!g_fl.initialized || slot >= ECHO_MIC_WAKE_SLOTS) {
         echo_mic_fl_free_prepared(prep);
-        echo_mic_fl_unload_model();
         return;
     }
-    g_fl.loaded_gen = model_gen;
+    if (model_gen == 0) {
+        echo_mic_fl_free_prepared(prep);
+        echo_mic_fl_unload_model(slot);
+        return;
+    }
+    FLWakeSlot *sl = &g_fl.slots[slot];
+    fl_slot_free(sl);
+    bool other_loaded = fl_any_loaded(&g_fl);
+    sl->loaded_gen = model_gen;
     if (!prep) {
-        fl_free_all_models(&g_fl);
-        g_fl.model_err = true;
-        g_fl.err_gen = model_gen;
+        sl->model_err = true;
+        sl->err_gen = model_gen;
+        if (!other_loaded)
+            fl_lk_reset_frontend(&g_fl);
         return;
     }
-
-    if (prep->is_lk) {
-        fl_free_all_models(&g_fl);
-        g_fl.lk_model = prep->lk_model;
-        g_fl.lk_state = prep->lk_state;
-        g_fl.lk_ref_state = prep->lk_ref_state;
-        g_fl.lk_companion_mode = prep->companion;
-        prep->lk_model = NULL;
-        prep->lk_state = NULL;
-        prep->lk_ref_state = NULL;
-        free(prep);
-        g_fl.last_ref_wake_sample = -(int64_t)10 * FL_SR;
-        g_fl.last_trig_sample = -(int64_t)10 * FL_SR;
-        g_fl.model_err = false;
-        g_fl.err_gen = 0;
-        return;
-    }
-
-    fl_lk_free(&g_fl);
-    g_fl.ww.sw = prep->sw;
-    g_fl.ref_ww.sw = prep->sw;
-    if (fl_ww_bind_model(&g_fl.ww, prep->mww) != 0 ||
-        fl_ww_bind_model(&g_fl.ref_ww, prep->mww) != 0) {
-        fl_free_all_models(&g_fl);
-        echo_mic_fl_free_prepared(prep);
-        g_fl.model_err = true;
-        g_fl.err_gen = model_gen;
-        return;
-    }
-    g_fl.last_ref_wake_sample = -(int64_t)10 * FL_SR;
-    g_fl.last_trig_sample = -(int64_t)10 * FL_SR;
-    if (g_fl.model) {
-        mww_model_free(g_fl.model);
-        free(g_fl.model);
-    }
-    g_fl.model = prep->mww;
-    prep->mww = NULL;
+    sl->model = prep->lk_model;
+    sl->state = prep->lk_state;
+    sl->ref_state = prep->lk_ref_state;
+    sl->model_err = false;
+    sl->err_gen = 0;
     free(prep);
-    g_fl.model_err = false;
-    g_fl.err_gen = 0;
+    if (!other_loaded)
+        fl_lk_reset_frontend(&g_fl);
 }
 
-void echo_mic_fl_load_model(uint32_t model_gen, uint8_t *owned_buf, uint32_t len,
-                            uint32_t sliding_window) {
-    if (!g_fl.initialized || model_gen == 0 || !owned_buf || len == 0) {
+void echo_mic_fl_load_model(uint32_t slot, uint32_t model_gen, uint8_t *owned_buf, uint32_t len) {
+    if (!g_fl.initialized || slot >= ECHO_MIC_WAKE_SLOTS) {
         free(owned_buf);
-        echo_mic_fl_unload_model();
         return;
     }
-    echo_mic_fl_prepared_t *prep = echo_mic_fl_prepare_model(owned_buf, len, sliding_window);
-    echo_mic_fl_install_prepared(model_gen, prep);
+    if (model_gen == 0 || !owned_buf || len == 0) {
+        free(owned_buf);
+        echo_mic_fl_unload_model(slot);
+        return;
+    }
+    echo_mic_fl_prepared_t *prep = echo_mic_fl_prepare_model(owned_buf, len);
+    echo_mic_fl_install_prepared(slot, model_gen, prep);
 }
 
 /* Process one synchronous 160-sample (10 ms) step. */
 static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                         const double ref_in[FL_HOP], bool aec_adapt, bool force_lock, bool leveling,
-                        bool wake_en, double wake_th, float out_f32[FL_HOP], bool *locked_beam_out,
+                        uint32_t slot_active_mask, const double slot_th[ECHO_MIC_WAKE_SLOTS],
+                        float out_f32[FL_HOP], bool *locked_beam_out, uint32_t *trig_slot_out,
                         float *trig_score_out, float *live_score_out) {
     /* 1. 80 Hz input HPF + playback reference envelope */
     double mics_hp[FL_HOP * MAX_MICS], ref_hp[FL_HOP];
@@ -2398,7 +2058,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         }
     }
 
-    /* 7. Evaluate scan beams (in-band only for LK, full-band for MWW) + target ASR stream */
+    /* 7. Evaluate in-band scan beams (lazy out-of-band in selector) + target ASR stream */
     c64 Z_scan[FL_BEAMS][FL_BINS];
     c64 S_hat[FL_BINS];
     int tap_idx[FL_WPD_TAPS];
@@ -2406,14 +2066,13 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         tap_idx[t] = fl_ring_idx(cur - e->wpd_lags[t]);
 
     /* Keep the delayed noise estimates warm even when only clean PCM is requested. */
-    bool use_lk = (e->lk_model && e->lk_model->valid && !e->model_err);
-    bool run_wake = wake_en && !e->model_err && (use_lk || (e->model && e->model->valid));
+    bool run_wake = (slot_active_mask != 0u);
     int scan_count = run_wake ? FL_BEAMS : 0;
     bool echo_res_on = (e->echo_updates > 5 && max_ec > 1e-8);
     const int sb_lo = (e->sb_f0 > 0) ? (e->sb_f0 - 1) : 0;
     const int sb_hi = (e->sb_f1 < FL_BINS) ? (e->sb_f1 + 1) : FL_BINS;
-    const int z_f0 = use_lk ? (echo_res_on ? sb_lo : e->sb_f0) : 0;
-    const int z_f1 = use_lk ? (echo_res_on ? sb_hi : e->sb_f1) : FL_BINS;
+    const int z_f0 = echo_res_on ? sb_lo : e->sb_f0;
+    const int z_f1 = echo_res_on ? sb_hi : e->sb_f1;
     double G_res_raw[FL_BINS];
     double lk_gr_lo[FL_BEAMS][2];
     double lk_gr_hi[FL_BEAMS][2];
@@ -2448,33 +2107,19 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     }
 
     if (echo_res_on) {
-        if (use_lk && scan_count > 0) {
-            for (int b = 0; b < scan_count; b++) {
-                double gr[FL_BINS];
-                for (int f = sb_lo; f < sb_hi; f++)
-                    gr[f] = fl_scan_res_raw(e, f, b, Z_scan[b][f]);
-                lk_gr_lo[b][0] = gr[sb_lo];
-                lk_gr_lo[b][1] = gr[e->sb_f0];
-                lk_gr_hi[b][0] = gr[e->sb_f1 - 1];
-                lk_gr_hi[b][1] = gr[sb_hi - 1];
-                for (int f = e->sb_f0; f < e->sb_f1; f++) {
-                    double gs = (f > 0 && f < FL_BINS - 1)
-                                    ? (0.2 * gr[f - 1] + 0.6 * gr[f] + 0.2 * gr[f + 1])
-                                    : gr[f];
-                    Z_scan[b][f] = c64_scale(Z_scan[b][f], gs);
-                }
-            }
-        } else {
-            for (int b = 0; b < scan_count; b++) {
-                double gr[FL_BINS];
-                for (int f = 0; f < FL_BINS; f++)
-                    gr[f] = fl_scan_res_raw(e, f, b, Z_scan[b][f]);
-                for (int f = 0; f < FL_BINS; f++) {
-                    double gs = (f > 0 && f < FL_BINS - 1)
-                                    ? (0.2 * gr[f - 1] + 0.6 * gr[f] + 0.2 * gr[f + 1])
-                                    : gr[f];
-                    Z_scan[b][f] = c64_scale(Z_scan[b][f], gs);
-                }
+        for (int b = 0; b < scan_count; b++) {
+            double gr[FL_BINS];
+            for (int f = sb_lo; f < sb_hi; f++)
+                gr[f] = fl_scan_res_raw(e, f, b, Z_scan[b][f]);
+            lk_gr_lo[b][0] = gr[sb_lo];
+            lk_gr_lo[b][1] = gr[e->sb_f0];
+            lk_gr_hi[b][0] = gr[e->sb_f1 - 1];
+            lk_gr_hi[b][1] = gr[sb_hi - 1];
+            for (int f = e->sb_f0; f < e->sb_f1; f++) {
+                double gs = (f > 0 && f < FL_BINS - 1)
+                                ? (0.2 * gr[f - 1] + 0.6 * gr[f] + 0.2 * gr[f + 1])
+                                : gr[f];
+                Z_scan[b][f] = c64_scale(Z_scan[b][f], gs);
             }
         }
         for (int f = 0; f < FL_BINS; f++) {
@@ -2496,188 +2141,135 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     fl_ola_hop(e->out_ola, td_out, e->win_f, target_raw, false);
     fl_hpf_step(&e->hp_out, target_raw, target_raw, FL_HOP);
 
-    /* 8. Wake detection (1-Conformer SNR-selected LiveKit or 9-beam microWakeWord) */
+    /* 8. Multi-slot SNR-selected LiveKit v2 Conformer wake detection */
     bool fired = false;
     *locked_beam_out = false;
+    *trig_slot_out = 0u;
     *trig_score_out = 0.0f;
     *live_score_out = 0.0f;
 
-    if (use_lk) {
-        if (run_wake) {
-            /* Synthesize the SNR-selected 3-beam wake stream independent of post-wake ASR lock. */
-            double wake_raw[FL_HOP];
-            fl_lk_select_wake_hop(e, Z_scan, cur, tap_idx, echo_res_on,
-                                  echo_res_on ? lk_gr_lo : NULL, echo_res_on ? lk_gr_hi : NULL,
-                                  e->ref_rms_ema > 0.0015, wake_raw);
+    if (run_wake) {
+        /* Synthesize the SNR-selected 3-beam wake stream once across all active slots. */
+        double wake_raw[FL_HOP];
+        fl_lk_select_wake_hop(e, Z_scan, cur, tap_idx, echo_res_on,
+                              echo_res_on ? lk_gr_lo : NULL, echo_res_on ? lk_gr_hi : NULL,
+                              e->ref_rms_ema > 0.0015, wake_raw);
 
-            /* Dedicated detector AGC on wake_raw so wake scaling is independent of ctrl->leveling. */
-            bool idle_echo = (e->ref_rms_ema > 0.0015 && e->freeze_hops == 0 &&
-                              !(e->wake_hold >= 0.25 && speech_active));
-            float lk_hop[FL_HOP];
-            fl_agc_step(&e->lk_agc, wake_raw, lk_hop, FL_HOP, 256.0, idle_echo ? 10.0 : 0.0,
-                        idle_echo ? 63.1 : 0.0);
+        /* Dedicated detector AGC on wake_raw so wake scaling is independent of ctrl->leveling. */
+        bool idle_echo = (e->ref_rms_ema > 0.0015 && e->freeze_hops == 0 &&
+                          !(e->wake_hold >= 0.25 && speech_active));
+        float lk_hop[FL_HOP];
+        fl_agc_step(&e->lk_agc, wake_raw, lk_hop, FL_HOP, 256.0, idle_echo ? 10.0 : 0.0,
+                    idle_echo ? 63.1 : 0.0);
 
-            /*
-             * Direct .lkww uploads honor the caller's wake_threshold verbatim (or default_threshold
-             * when 0). Companion-upgraded models map the legacy MWW ~0.90 scale onto default_threshold.
-             */
-            double eff_th = (double)e->lk_model->default_threshold;
-            if (e->lk_companion_mode) {
-                if (wake_th >= 0.05 && wake_th <= 1.0)
-                    eff_th = clamp_d(eff_th + (wake_th - 0.90) * 1.5, 0.10, 0.85);
-            } else if (wake_th > 0.0 && wake_th <= 1.0) {
-                eff_th = wake_th;
+        /*
+         * Phase-locked playback reference veto: runs on the exact same 80 ms chunk boundary
+         * as the mic detector (scored first to eliminate any inter-chunk race) and keeps
+         * draining zeros for 1.6 s (> 1.28 s head window) after playback stops.
+         */
+        bool ref_loud = (e->ref_rms_ema > 0.0015);
+        if (ref_loud) {
+            if (e->lk_ref_tail_hops == 0) {
+                for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
+                    FLWakeSlot *sl = &e->slots[s];
+                    if (fl_slot_has_model(sl) && sl->ref_state)
+                        lk_state_reset_warm(sl->model, sl->ref_state);
+                }
+                if (e->lk_pcm_fill > 0)
+                    memset(e->lk_ref_pcm, 0, (size_t)e->lk_pcm_fill * sizeof(float));
             }
+            e->lk_ref_tail_hops = 160; /* 1.6 s tail */
+        } else if (e->lk_ref_tail_hops > 0) {
+            e->lk_ref_tail_hops--;
+        }
 
-            /*
-             * Phase-locked playback reference veto: runs on the exact same 80 ms chunk boundary
-             * as the mic detector (scored first to eliminate any inter-chunk race) and keeps
-             * draining zeros for 1.6 s (> 1.28 s head window) after playback stops.
-             */
-            bool ref_loud = (e->ref_rms_ema > 0.0015);
+        if (e->lk_ref_tail_hops > 0) {
             if (ref_loud) {
-                if (e->lk_ref_tail_hops == 0) {
-                    lk_state_reset_warm(e->lk_model, e->lk_ref_state);
-                    if (e->lk_pcm_fill > 0)
-                        memset(e->lk_ref_pcm, 0, (size_t)e->lk_pcm_fill * sizeof(float));
+                double ref_gain = clamp_d(0.10 / fmax(e->ref_rms_ema, 0.0015), 1.0, 40.0);
+                for (int i = 0; i < FL_HOP; i++) {
+                    double v = clamp_d(ref_hp[i] * ref_gain, -1.0, 1.0);
+                    e->lk_ref_pcm[e->lk_pcm_fill + i] = isfinite(v) ? (float)v : 0.0f;
                 }
-                e->lk_ref_tail_hops = 160; /* 1.6 s tail */
-            } else if (e->lk_ref_tail_hops > 0) {
-                e->lk_ref_tail_hops--;
+            } else {
+                memset(e->lk_ref_pcm + e->lk_pcm_fill, 0, FL_HOP * sizeof(float));
             }
+        }
 
-            if (e->lk_ref_tail_hops > 0) {
-                if (ref_loud) {
-                    double ref_gain = clamp_d(0.10 / fmax(e->ref_rms_ema, 0.0015), 1.0, 40.0);
-                    for (int i = 0; i < FL_HOP; i++) {
-                        double v = clamp_d(ref_hp[i] * ref_gain, -1.0, 1.0);
-                        e->lk_ref_pcm[e->lk_pcm_fill + i] = isfinite(v) ? (float)v : 0.0f;
-                    }
-                } else {
-                    memset(e->lk_ref_pcm + e->lk_pcm_fill, 0, FL_HOP * sizeof(float));
-                }
-            }
+        for (int i = 0; i < FL_HOP; i++) {
+            float v = lk_hop[i];
+            e->lk_pcm[e->lk_pcm_fill + i] =
+                isfinite(v) ? (float)clamp_d((double)v, -1.0, 1.0) : 0.0f;
+        }
+        e->lk_pcm_fill += FL_HOP;
 
-            for (int i = 0; i < FL_HOP; i++) {
-                float v = lk_hop[i];
-                e->lk_pcm[e->lk_pcm_fill + i] =
-                    isfinite(v) ? (float)clamp_d((double)v, -1.0, 1.0) : 0.0f;
-            }
-            e->lk_pcm_fill += FL_HOP;
+        if (e->lk_pcm_fill >= LK_CHUNK) {
+            e->lk_pcm_fill = 0;
+            uint32_t win_slot = 0u;
+            float win_score = -1.0f;
 
-            if (e->lk_pcm_fill >= LK_CHUNK) {
-                e->lk_pcm_fill = 0;
+            for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
+                if ((slot_active_mask & (1u << s)) == 0u)
+                    continue;
+                FLWakeSlot *sl = &e->slots[s];
+                double eff_th = (slot_th[s] > 0.0 && slot_th[s] <= 1.0)
+                                    ? slot_th[s]
+                                    : (double)sl->model->default_threshold;
+
                 if (e->lk_ref_tail_hops > 0) {
-                    float rsc = lk_conformer_step(e->lk_model, e->lk_ref_state, e->lk_ref_pcm);
+                    float rsc = lk_conformer_step(sl->model, sl->ref_state, &e->lk_scratch,
+                                                  e->lk_ref_pcm);
                     if ((double)rsc >= fmin(eff_th, 0.35))
-                        e->last_ref_wake_sample = sample_cursor;
+                        sl->last_ref_wake_sample = sample_cursor;
                 }
 
-                float score = lk_conformer_step(e->lk_model, e->lk_state, e->lk_pcm);
-                bool veto = sample_cursor - e->last_ref_wake_sample <= (int64_t)(0.65 * FL_SR);
+                float score = lk_conformer_step(sl->model, sl->state, &e->lk_scratch, e->lk_pcm);
+                bool veto = sample_cursor - sl->last_ref_wake_sample <= (int64_t)(0.65 * FL_SR);
 
-                /*
-                 * In companion mode, echod re-checks ev.Score >= wake_th (e.g. 0.90) on Fired
-                 * events and ducks volume on live scores >= 0.50 (NearMiss). Map firing scores
-                 * [eff_th, 1.0] -> [wake_th, 1.0] and keep sub-threshold live scores strictly
-                 * below 0.50 so music never trips false near-miss ducking.
-                 */
-                float pub_score = score;
-                if (e->lk_companion_mode && wake_th >= 0.05 && wake_th <= 1.0) {
-                    if ((double)score >= eff_th) {
-                        double t = ((double)score - eff_th) / fmax(1.0 - eff_th, 1e-6);
-                        pub_score = (float)clamp_d(wake_th + t * (1.0 - wake_th), wake_th, 1.0);
-                    } else {
-                        double cap = fmin(wake_th - 0.01, 0.49);
-                        if (cap < 0.0)
-                            cap = 0.0;
-                        pub_score =
-                            (float)clamp_d((double)score * (0.45 / fmax(eff_th, 1e-6)), 0.0, cap);
-                    }
-                }
-
-                e->lk_last_score = veto ? 0.0f : pub_score;
+                sl->last_score = veto ? 0.0f : score;
                 if ((double)score < 0.5 * eff_th)
-                    e->lk_rearmed = true;
+                    sl->rearmed = true;
 
-                if (!veto && e->lk_rearmed && (double)score >= eff_th &&
-                    sample_cursor - e->last_trig_sample >= (int64_t)(1.5 * FL_SR)) {
-                    fired = true;
-                    e->lk_rearmed = false;
-                    e->last_trig_sample = sample_cursor;
-                    *locked_beam_out = (e->wake_hold >= 0.35);
-                    *trig_score_out = pub_score;
-
-                    double conf = 0.0;
-                    double az = fl_whitened_capon_doa(e, true, -1, 10, &conf);
-                    if (conf < 0.14) {
-                        double conf0 = 0.0;
-                        double az0 = fl_whitened_capon_doa(e, true, -1, 0, &conf0);
-                        if (conf0 >= 0.18 && conf0 > conf) {
-                            az = az0;
-                            conf = conf0;
-                        }
+                if (!veto && sl->rearmed && (double)score >= eff_th &&
+                    sample_cursor - sl->last_trig_sample >= (int64_t)(1.5 * FL_SR)) {
+                    if (!fired || score > win_score) {
+                        fired = true;
+                        win_slot = s;
+                        win_score = score;
                     }
-                    if (conf >= 0.14)
-                        fl_apply_doa(e, az);
-                    e->wake_hold = 1.0;
-                    e->freeze_hops = 520;
-                    fl_update_tar_weights(e);
                 }
             }
-            *live_score_out = e->lk_last_score;
-        }
-    } else if (run_wake) {
-        double scan_td[FL_BEAMS][FL_HOP];
-        for (int b = 0; b < FL_BEAMS; b += 4) {
-            real_t t0[FL_FFT], t1[FL_FFT], t2[FL_FFT], t3[FL_FFT];
-            rfft_inverse_x4(&e->fft1024, Z_scan[b], Z_scan[b + 1], Z_scan[b + 2], Z_scan[b + 3], t0,
-                            t1, t2, t3);
-            real_t *ts[4] = {t0, t1, t2, t3};
-            for (int u = 0; u < 4; u++)
-                fl_ola_hop(e->scan_ola[b + u], ts[u], e->win_f, scan_td[b + u], false);
-        }
 
-        double th = (wake_th >= 0.05 && wake_th <= 1.0) ? wake_th : FL_DEFAULT_TH;
+            if (fired) {
+                e->slots[win_slot].rearmed = false;
+                e->slots[win_slot].last_trig_sample = sample_cursor;
+                *locked_beam_out = (e->wake_hold >= 0.35);
+                *trig_slot_out = win_slot;
+                *trig_score_out = win_score;
 
-        for (int b = 0; b < FL_BEAMS; b++)
-            fl_ww_step_beam(&e->ww, b, scan_td[b]);
-        fl_ww_step_beam(&e->ww, FL_BEAMS, target_raw);
-
-        if (e->ref_rms_ema > 0.0015) {
-            if (!e->ref_ww_active) {
-                fl_ww_clear_stream(&e->ref_ww);
-                e->ref_ww_active = true;
-            }
-            fl_ww_step_beam(&e->ref_ww, 0, ref_hp);
-            if (e->ref_ww.last_p_mean[0] >= fmin(th, 0.60))
-                e->last_ref_wake_sample = sample_cursor;
-        } else {
-            e->ref_ww_active = false;
-        }
-
-        int beam;
-        double score = fl_consensus(e->ww.last_p_mean, &beam);
-        bool veto = sample_cursor - e->last_ref_wake_sample <= (int64_t)(0.65 * FL_SR);
-        *live_score_out = veto ? 0.0f : (float)score;
-        if (!veto && score >= th && sample_cursor - e->last_trig_sample >= FL_SR) {
-            fired = true;
-            e->last_trig_sample = sample_cursor;
-            *locked_beam_out = beam == FL_BEAMS;
-            *trig_score_out = (float)score;
-
-            /* Direction affects request capture only, never wake acceptance. */
-            if (beam != FL_BEAMS || e->wake_hold <= 0.35) {
-                double conf = 0;
-                int scan = beam == FL_BEAMS ? -1 : beam;
-                double az = fl_whitened_capon_doa(e, true, scan, 18, &conf);
+                double conf = 0.0;
+                double az = fl_whitened_capon_doa(e, true, -1, 10, &conf);
+                if (conf < 0.14) {
+                    double conf0 = 0.0;
+                    double az0 = fl_whitened_capon_doa(e, true, -1, 0, &conf0);
+                    if (conf0 >= 0.18 && conf0 > conf) {
+                        az = az0;
+                        conf = conf0;
+                    }
+                }
                 if (conf >= 0.14)
                     fl_apply_doa(e, az);
+                e->wake_hold = 1.0;
+                e->freeze_hops = 520;
+                fl_update_tar_weights(e);
             }
-            e->wake_hold = 1.0;
-            e->freeze_hops = 520;
-            fl_update_tar_weights(e);
         }
+
+        float peak_live = 0.0f;
+        for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
+            if ((slot_active_mask & (1u << s)) != 0u && e->slots[s].last_score > peak_live)
+                peak_live = e->slots[s].last_score;
+        }
+        *live_score_out = peak_live;
     }
 
     /* 9. Smooth speech-gated output leveler */
@@ -2711,18 +2303,45 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
     int eff_db = echo_mic_clamp_gain_db(ctrl->mic_gain_db);
     double mic_norm = pow(10.0, -(double)eff_db / 20.0);
     double inv_mic_norm = 1.0 / mic_norm;
-    bool wake_en =
-        (ctrl->enable_wake != 0) && !want_muted && g_fl.loaded_gen > 0 && !g_fl.model_err;
-    if (!wake_en && g_fl.was_listening) {
-        fl_ww_clear_stream(&g_fl.ww);
-        fl_ww_clear_stream(&g_fl.ref_ww);
-        fl_lk_reset_streams(&g_fl);
-        memset(g_fl.scan_ola, 0, sizeof(g_fl.scan_ola));
+
+    uint32_t slot_active_mask = 0u;
+    double slot_th[ECHO_MIC_WAKE_SLOTS];
+    uint32_t slot_mask = 0u;
+    uint32_t model_err_gen = 0u;
+    for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
+        FLWakeSlot *sl = &g_fl.slots[s];
+        bool slot_en = (ctrl->slot_disable_mask & (1u << s)) == 0u;
+        bool has_m = fl_slot_has_model(sl);
+        if (has_m)
+            slot_mask |= ECHO_MIC_SLOT_LOADED_BIT(s);
+        if (slot_en)
+            slot_mask |= ECHO_MIC_SLOT_ENABLED_BIT(s);
+        if (sl->model_err)
+            slot_mask |= ECHO_MIC_SLOT_ERR_BIT(s);
+
+        bool active = (ctrl->enable_wake != 0) && !want_muted && slot_en && has_m;
+        if (!active && sl->was_active)
+            fl_slot_reset_stream(sl);
+        sl->was_active = active;
+        if (active)
+            slot_active_mask |= (1u << s);
+
+        float raw_th = ctrl->slot_threshold[s];
+        if (s == 0u && raw_th <= 0.0f && ctrl->wake_threshold > 0.0f)
+            raw_th = ctrl->wake_threshold;
+        slot_th[s] = (double)echo_mic_clamp_threshold(raw_th);
     }
-    g_fl.was_listening = wake_en;
-    double wake_th = (double)echo_mic_clamp_threshold(ctrl->wake_threshold);
+
+    /* Legacy model_err_gen and ECHO_MIC_CLN_MODEL_ERR track primary slot 0 only;
+     * slots 1..3 report model errors via ECHO_MIC_SLOT_ERR_BIT(s) in slot_mask. */
+    model_err_gen = g_fl.slots[0].model_err ? g_fl.slots[0].err_gen : 0u;
+
+    if (slot_active_mask == 0u && g_fl.was_listening)
+        fl_lk_reset_frontend(&g_fl);
+    g_fl.was_listening = (slot_active_mask != 0u);
 
     bool any_wake = false, any_lbeam = false;
+    uint32_t trig_slot = 0u;
     float trig_score = 0.0f, live_score = 0.0f;
 
     if (want_muted) {
@@ -2741,12 +2360,17 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
 
             float f_hop[FL_HOP];
             bool lb = false;
+            uint32_t wslot = 0u;
             float ts = 0.0f, ls = 0.0f;
             if (fl_step_160(&g_fl, m_hop, r_hop, ctrl->aec_adapt != 0, fl_pulse,
-                            ctrl->leveling != 0, wake_en, wake_th, f_hop, &lb, &ts, &ls)) {
-                any_wake = true;
-                any_lbeam = lb;
-                trig_score = ts;
+                            ctrl->leveling != 0, slot_active_mask, slot_th, f_hop, &lb, &wslot,
+                            &ts, &ls)) {
+                if (!any_wake || ts > trig_score) {
+                    any_wake = true;
+                    any_lbeam = lb;
+                    trig_slot = wslot;
+                    trig_score = ts;
+                }
             }
             if (ls > live_score)
                 live_score = ls;
@@ -2771,7 +2395,7 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
     }
 
     uint32_t cf = 0;
-    if (any_wake && !g_fl.model_err) {
+    if (any_wake) {
         cf |= ECHO_MIC_CLN_FIRED;
         if (any_lbeam)
             cf |= ECHO_MIC_CLN_LOCKED_BEAM;
@@ -2782,7 +2406,7 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
         cf |= ECHO_MIC_CLN_CANCELING;
     if (want_muted)
         cf |= ECHO_MIC_CLN_CUT;
-    if (g_fl.model_err)
+    if (model_err_gen != 0u)
         cf |= ECHO_MIC_CLN_MODEL_ERR;
     if (!want_muted && g_fl.has_doa && isfinite(g_fl.live_doa_deg))
         cf |= ECHO_MIC_CLN_HAS_DOA;
@@ -2794,9 +2418,10 @@ void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_R
     }
 
     out_meta->clean_flags = cf;
-    out_meta->score =
-        (!want_muted && !g_fl.model_err) ? (any_wake ? trig_score : live_score) : 0.0f;
+    out_meta->score = !want_muted ? (any_wake ? trig_score : live_score) : 0.0f;
     out_meta->doa_deg = (cf & ECHO_MIC_CLN_HAS_DOA) ? (float)g_fl.live_doa_deg : 0.0f;
     out_meta->gain_db = isfinite(gain_db) ? gain_db : 0.0f;
-    out_meta->model_err_gen = g_fl.model_err ? g_fl.err_gen : 0u;
+    out_meta->wake_slot = any_wake ? trig_slot : 0u;
+    out_meta->slot_mask = slot_mask;
+    out_meta->model_err_gen = model_err_gen;
 }

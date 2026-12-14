@@ -27,9 +27,7 @@ _Static_assert(MAX_MICS == 3, "FlushLock is built for 3-mic arrays");
 #define FL_NEON_F32 0
 #endif
 
-#define STFT_N       1024 /* Maximum real-FFT size for RealFFTPlan */
-#define MWW_CHANNELS 40
-#define MWW_MAX_SW   32
+#define STFT_N 1024 /* Maximum real-FFT size for RealFFTPlan */
 
 #ifdef ECHO_USE_DOUBLE
 typedef double real_t;

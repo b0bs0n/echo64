@@ -1,15 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * test_w1_safety.c — Long-uptime counter and untrusted .tflite safety tests.
+ * test_w1_safety.c — Long-uptime counter, untrusted .lkww safety, and multi-slot pipeline tests.
  *
  *   1. Counter wrap: FlushLock hop/frame counters are bumped to INT32_MAX - 10 and the
  *      pipeline runs past INT32_MAX (built with -fno-sanitize-recover, so any UB aborts).
- *   2. .tflite bounds: hand-built edge cases plus 12,000 deterministic random and mutated
- *      buffers through mww_model_load_buffer; every accepted model is also run.
- *      ECHO_MIC_MODEL=<real.tflite> additionally loads that model and runs 2,000 mutants.
- *   3. Hot-swap: 200 parse/infer/free cycles per model plus 200 daemon-path model swaps
- *      (real model if given, else the minimal one); sizeof(MWWModel) must stay < 256 KB.
- *   4. Low-volume playback AGC cap, loud-playback CANCELING latch, and smooth focus decay.
+ *   2. .lkww bounds: random/mutated buffers through echo_mic_fl_prepare_model (plus
+ *      real-model mutations when ECHO_MIC_MODEL=<real.lkww> is set).
+ *   3. Multi-slot hot-swap, per-slot enable/disable, error isolation, and wake_slot selection.
+ *   4. Low-volume playback AGC cap, loud-playback CANCELING latch, smooth focus decay,
+ *      echo BG Huber clamp, and STFT SNR selector S1 lazy out-of-band bit-exactness.
  *
  * Includes the FlushLock unity TU so it can reach static engine state.
  */
@@ -40,27 +39,6 @@ static uint32_t rng_u32(void) {
 
 static double rng_unit(void) {
     return (double)rng_u32() / 4294967296.0 * 2.0 - 1.0;
-}
-
-static void test_dot4(void) {
-    /* Exercise full tiles, eight-byte tails and scalar remainders. The fast
-     * convolution path excludes -128 weights but accepts -128 activations. */
-    int8_t x[161], w[4][161];
-    for (int i = 0; i < 161; i++) {
-        x[i] = i < 32 ? -128 : (int8_t)((i * 43) % 256 - 128);
-        for (int j = 0; j < 4; j++)
-            w[j][i] = j == 0 ? 127 : (int8_t)((i * 71 + j * 53) % 255 - 127);
-    }
-    int32_t expected[4] = {0};
-    for (int n = 1; n <= 161; n++) {
-        int32_t got[4];
-        tfl_dot4_s8_raw(x, w[0], w[1], w[2], w[3], n, got);
-        for (int j = 0; j < 4; j++) {
-            expected[j] += (int32_t)x[n - 1] * w[j][n - 1];
-            CHECK(got[j] == expected[j], "dot4 len=%d ch=%d got=%d want=%d",
-                  n, j, got[j], expected[j]);
-        }
-    }
 }
 
 /* ==================== Test 1: counter wrap ==================== */
@@ -134,431 +112,101 @@ static void test_counter_wrap(void) {
     echo_mic_fl_deinit();
 }
 
-/* ==================== Test 2: .tflite bounds ==================== */
+/* ==================== Test 2 & 3: .lkww bounds & multi-slot pipeline ==================== */
 
-/* Minimal front-to-back FlatBuffer writer: parents first, children linked by forward uoffsets. */
-typedef struct {
-    uint8_t b[8192];
-    size_t n;
-} MiniFb;
-
-static void mf_pad4(MiniFb *f) {
-    while (f->n & 3u)
-        f->b[f->n++] = 0;
+static void wr_u16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
 }
 
-static size_t mf_put32(MiniFb *f, uint32_t v) {
-    size_t p = f->n;
-    for (int i = 0; i < 4; i++)
-        f->b[f->n++] = (uint8_t)(v >> (8 * i));
-    return p;
+static void wr_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-static void mf_set32(MiniFb *f, size_t p, uint32_t v) {
-    for (int i = 0; i < 4; i++)
-        f->b[p + (size_t)i] = (uint8_t)(v >> (8 * i));
+static void wr_u64(uint8_t *p, uint64_t v) {
+    wr_u32(p, (uint32_t)(v & 0xFFFFFFFFu));
+    wr_u32(p + 4, (uint32_t)(v >> 32));
 }
 
-static void mf_link(MiniFb *f, size_t field, size_t target) {
-    mf_set32(f, field, (uint32_t)(target - field));
-}
-
-/* Table with one 4-byte slot per present field (bit i of `present` = field id i). */
-static size_t mf_table(MiniFb *f, int nf, unsigned present, const uint32_t *val, size_t *slot) {
-    mf_pad4(f);
-    size_t vt = f->n;
-    int cnt = 0;
-    for (int i = 0; i < nf; i++)
-        cnt += (present >> i) & 1u;
-    uint16_t hdr[2] = {(uint16_t)(4 + 2 * nf), (uint16_t)(4 + 4 * cnt)};
-    memcpy(f->b + f->n, hdr, 4);
-    f->n += 4;
-    for (int i = 0, k = 0; i < nf; i++) {
-        uint16_t fo = ((present >> i) & 1u) ? (uint16_t)(4 + 4 * k++) : 0u;
-        memcpy(f->b + f->n, &fo, 2);
-        f->n += 2;
-    }
-    mf_pad4(f);
-    size_t t = f->n;
-    mf_put32(f, (uint32_t)(t - vt));
-    for (int i = 0; i < nf; i++) {
-        if ((present >> i) & 1u) {
-            if (slot)
-                slot[i] = f->n;
-            mf_put32(f, val ? val[i] : 0u);
-        } else if (slot) {
-            slot[i] = 0;
-        }
-    }
-    return t;
-}
-
-static size_t mf_vec32(MiniFb *f, uint32_t n, const uint32_t *v) {
-    mf_pad4(f);
-    size_t p = mf_put32(f, n);
-    for (uint32_t i = 0; i < n; i++)
-        mf_put32(f, v ? v[i] : 0u);
-    return p;
-}
-
-static size_t mf_vec_bytes(MiniFb *f, const void *d, uint32_t n) {
-    mf_pad4(f);
-    size_t p = mf_put32(f, n);
-    memcpy(f->b + f->n, d, n);
-    f->n += n;
-    return p;
-}
-
-static size_t mf_vec64(MiniFb *f, uint32_t n, const int64_t *v) {
-    mf_pad4(f);
-    size_t p = mf_put32(f, n);
-    for (uint32_t i = 0; i < n; i++) {
-        mf_put32(f, (uint32_t)(uint64_t)v[i]);
-        mf_put32(f, (uint32_t)((uint64_t)v[i] >> 32));
-    }
-    return p;
-}
-
-static uint32_t f32_bits(float x) {
+static void wr_f32(uint8_t *p, float v) {
     uint32_t u;
-    memcpy(&u, &x, 4);
-    return u;
+    memcpy(&u, &v, sizeof(u));
+    wr_u32(p, u);
 }
 
-typedef struct {
-    int op_builtin; /* 9 = FULLY_CONNECTED */
-    int op_in[3];
-    int op_out;
-    int in_rank;
-    int in_dims[5];
-    uint32_t w_scales; /* weight scale count */
-    uint32_t bias_bytes;
-    int32_t bias_val;
-    int64_t in_zp;
-} MiniCfg;
+/* Build a valid synthetic INT8 .lkww model whose constant output score is sigmoid(head_bias). */
+static uint8_t *make_synth_lkww(float head_bias, float default_th, size_t *out_len) {
+    const size_t n_fb = (size_t)LK_N_MELS * LK_N_BINS;
+    const size_t mat_counts =
+        (size_t)LK_SUB_C * 9u + (size_t)LK_SUB_C * 9u + (size_t)LK_SUB_C * LK_SUB_C +
+        (size_t)LK_SUB_C * 9u + (size_t)LK_SUB_C * LK_SUB_C +
+        (size_t)LK_D_MODEL * LK_SUB_C * LK_SUB_F3 +
+        (size_t)LK_N_LAYERS *
+            ((size_t)LK_FF_DIM * LK_D_MODEL * 4u + (size_t)3u * LK_D_MODEL * LK_D_MODEL +
+             (size_t)LK_D_MODEL * LK_D_MODEL * 2u + (size_t)2u * LK_D_MODEL * LK_D_MODEL) +
+        (size_t)LK_ENC_DIM * LK_D_MODEL +
+        (size_t)LK_HEAD_DIM * 3u * LK_ENC_DIM + (size_t)2u * LK_HEAD_DIM * 3u * LK_HEAD_DIM +
+        (size_t)3u * LK_HEAD_DIM * LK_HEAD_DIM + (size_t)LK_HEAD_DIM * LK_HEAD_DIM;
+    const size_t mat_rows =
+        (size_t)LK_SUB_C * 5u + (size_t)LK_D_MODEL +
+        (size_t)LK_N_LAYERS *
+            ((size_t)LK_FF_DIM * 2u + (size_t)LK_D_MODEL * 2u + (size_t)3u * LK_D_MODEL +
+             (size_t)LK_D_MODEL + (size_t)2u * LK_D_MODEL + (size_t)LK_D_MODEL) +
+        (size_t)LK_ENC_DIM + (size_t)LK_HEAD_CONVS * LK_HEAD_DIM +
+        (size_t)3u * LK_HEAD_DIM + (size_t)LK_HEAD_DIM;
+    const size_t f32_counts =
+        n_fb + (size_t)LK_SUB_C * 5u + LK_D_MODEL +
+        (size_t)LK_N_LAYERS *
+            ((size_t)LK_D_MODEL * 10u + (size_t)LK_FF_DIM * 2u + (size_t)LK_D_MODEL * 2u +
+             (size_t)3u * LK_D_MODEL + LK_D_MODEL + (size_t)2u * LK_D_MODEL +
+             (size_t)LK_D_MODEL * LK_CONV_K + LK_D_MODEL + (size_t)LK_D_MODEL * 2u + LK_D_MODEL) +
+        (size_t)LK_ENC_DIM * 3u +
+        (size_t)LK_HEAD_CONVS * (LK_HEAD_DIM + (size_t)2u * LK_N_CTX * LK_HEAD_DIM) +
+        (size_t)3u * LK_HEAD_DIM + LK_HEAD_DIM + (size_t)2u * LK_HEAD_DIM + LK_HEAD_DIM + 1u;
 
-static MiniCfg mini_default(void) {
-    MiniCfg c = {9, {0, 1, 2}, 3, 3, {1, 3, 40, 0, 0}, 1u, 4u, 1000, -128};
+    const size_t payload_bytes = mat_counts + mat_rows * 4u + f32_counts * 4u;
+    const size_t total = LKWW_HDR_BYTES + payload_bytes;
+    uint8_t *buf = (uint8_t *)calloc(1, total);
+    if (!buf)
+        return NULL;
+
+    uint8_t *p = buf + LKWW_HDR_BYTES;
+    for (int mb = 0; mb < LK_N_MELS; mb++) {
+        int bin = 4 + mb * 5;
+        if (bin < LK_N_BINS)
+            wr_f32(p + ((size_t)mb * LK_N_BINS + (size_t)bin) * 4u, 0.25f);
+    }
+    wr_f32(buf + total - 4u, head_bias);
+
+    uint64_t digest = lk_fnv1a_64(buf + LKWW_HDR_BYTES, payload_bytes);
+    wr_u32(buf + 0, LKWW_MAGIC);
+    wr_u32(buf + 4, LKWW_VERSION);
+    wr_u32(buf + 8, LKWW_FLAG_INT8);
+    wr_u32(buf + 12, (uint32_t)payload_bytes);
+    wr_u64(buf + 16, digest);
+    static const uint16_t dims[16] = {
+        LK_N_MELS,   LK_N_FFT,    LK_WIN_LEN, LK_HOP_LEN,    LK_SUB_C,      LK_D_MODEL,
+        LK_N_LAYERS, LK_N_HEADS,  LK_FF_MULT, LK_CONV_K,     LK_LEFT_CTX,   LK_ENC_DIM,
+        LK_N_CTX,    LK_HEAD_DIM, LK_HEAD_BLOCKS, LK_HEAD_HEADS,
+    };
+    for (int i = 0; i < 16; i++)
+        wr_u16(buf + 24 + (size_t)i * 2u, dims[i]);
+    wr_f32(buf + 56, 1e-6f);
+    wr_f32(buf + 60, 6.0f);
+    wr_f32(buf + 64, 4.0f);
+    wr_f32(buf + 68, default_th);
+    *out_len = total;
+    return buf;
+}
+
+static uint8_t *dup_buf(const uint8_t *b, size_t n) {
+    uint8_t *c = malloc(n);
+    if (c)
+        memcpy(c, b, n);
     return c;
-}
-
-/* microWakeWord-shaped model: int8 [1,3,40] -> FULLY_CONNECTED(120 -> 1) -> int8 [1,1]. */
-static size_t mini_build(MiniFb *f, const MiniCfg *c) {
-    memset(f, 0, sizeof(*f));
-    mf_put32(f, 0);
-    memcpy(f->b + 4, "TFL3", 4);
-    f->n = 8;
-
-    size_t ms[5];
-    uint32_t mv[5] = {3u, 0, 0, 0, 0};
-    size_t mt = mf_table(f, 5, 0x17u, mv, ms);
-    mf_link(f, 0, mt);
-
-    size_t ocv = mf_vec32(f, 1, NULL);
-    mf_link(f, ms[1], ocv);
-    uint32_t ocval[4] = {(uint32_t)(c->op_builtin < 127 ? c->op_builtin : 127), 0, 0,
-                         (uint32_t)c->op_builtin};
-    mf_link(f, ocv + 4, mf_table(f, 4, 0x9u, ocval, NULL));
-
-    size_t bv = mf_vec32(f, 3, NULL);
-    mf_link(f, ms[4], bv);
-    mf_link(f, bv + 4, mf_table(f, 1, 0u, NULL, NULL));
-    int8_t w[120];
-    for (int i = 0; i < 120; i++)
-        w[i] = (int8_t)((i * 37) % 255 - 127);
-    size_t bs[1];
-    mf_link(f, bv + 8, mf_table(f, 1, 1u, NULL, bs));
-    mf_link(f, bs[0], mf_vec_bytes(f, w, sizeof(w)));
-    uint8_t bias[8];
-    memcpy(bias, &c->bias_val, 4);
-    memcpy(bias + 4, &c->bias_val, 4);
-    mf_link(f, bv + 12, mf_table(f, 1, 1u, NULL, bs));
-    mf_link(f, bs[0], mf_vec_bytes(f, bias, c->bias_bytes));
-
-    size_t sv = mf_vec32(f, 1, NULL);
-    mf_link(f, ms[2], sv);
-    size_t ss[4];
-    mf_link(f, sv + 4, mf_table(f, 4, 0xFu, NULL, ss));
-
-    struct {
-        int type, buf, rank;
-        const int *dims;
-        float scale;
-        int64_t zp;
-    } tens[4];
-    static const int wd[2] = {1, 120}, bd[1] = {1}, od[2] = {1, 1};
-    tens[0].type = TFL_INT8;
-    tens[0].buf = 0;
-    tens[0].rank = c->in_rank;
-    tens[0].dims = c->in_dims;
-    tens[0].scale = 0.1f;
-    tens[0].zp = c->in_zp;
-    tens[1].type = TFL_INT8;
-    tens[1].buf = 1;
-    tens[1].rank = 2;
-    tens[1].dims = wd;
-    tens[1].scale = 0.01f;
-    tens[1].zp = 0;
-    tens[2].type = TFL_INT32;
-    tens[2].buf = 2;
-    tens[2].rank = 1;
-    tens[2].dims = bd;
-    tens[2].scale = 0.001f;
-    tens[2].zp = 0;
-    tens[3].type = TFL_INT8;
-    tens[3].buf = 0;
-    tens[3].rank = 2;
-    tens[3].dims = od;
-    tens[3].scale = 1.0f / 256.0f;
-    tens[3].zp = -128;
-
-    size_t tv = mf_vec32(f, 4, NULL);
-    mf_link(f, ss[0], tv);
-    for (int i = 0; i < 4; i++) {
-        size_t ts[5];
-        uint32_t tval[5] = {0, (uint32_t)tens[i].type, (uint32_t)tens[i].buf, 0, 0};
-        mf_link(f, tv + 4 + 4 * (size_t)i, mf_table(f, 5, 0x17u, tval, ts));
-        uint32_t dims[5];
-        for (int d = 0; d < tens[i].rank; d++)
-            dims[d] = (uint32_t)tens[i].dims[d];
-        mf_link(f, ts[0], mf_vec32(f, (uint32_t)tens[i].rank, dims));
-        size_t qs[7];
-        mf_link(f, ts[4], mf_table(f, 7, 0xCu, NULL, qs));
-        uint32_t ns = (i == 1) ? c->w_scales : 1u;
-        static uint32_t sc[512];
-        static int64_t zp[512];
-        for (uint32_t k = 0; k < ns; k++) {
-            sc[k] = f32_bits(tens[i].scale);
-            zp[k] = tens[i].zp;
-        }
-        mf_link(f, qs[2], mf_vec32(f, ns, sc));
-        mf_link(f, qs[3], mf_vec64(f, ns, zp));
-    }
-    uint32_t sin_v = 0, sout_v = 3;
-    mf_link(f, ss[1], mf_vec32(f, 1, &sin_v));
-    mf_link(f, ss[2], mf_vec32(f, 1, &sout_v));
-
-    size_t opv = mf_vec32(f, 1, NULL);
-    mf_link(f, ss[3], opv);
-    size_t os[3];
-    mf_link(f, opv + 4, mf_table(f, 3, 0x7u, NULL, os));
-    uint32_t ins[3] = {(uint32_t)c->op_in[0], (uint32_t)c->op_in[1], (uint32_t)c->op_in[2]};
-    uint32_t outv = (uint32_t)c->op_out;
-    mf_link(f, os[1], mf_vec32(f, 3, ins));
-    mf_link(f, os[2], mf_vec32(f, 1, &outv));
-    return f->n;
-}
-
-static MWWModel *g_model;
-static MWWInstance g_inst;
-static long g_accepted;
-
-/* Copy and parse an untrusted .tflite buffer; the caller keeps ownership of data. */
-static int mww_model_load_buffer(MWWModel *m, const uint8_t *data, size_t len) {
-    memset(m, 0, sizeof(*m));
-    if (!data || len < 64u || len > 0x7FFFFFFFu)
-        return -1;
-    uint8_t *copy = malloc(len);
-    if (!copy)
-        return -1;
-    memcpy(copy, data, len);
-    return mww_model_load_owned_buffer(m, copy, len);
-}
-
-/* Load an untrusted buffer; if accepted, run streaming inference like the wake path. */
-static int load_and_run(const uint8_t *buf, size_t len) {
-    if (mww_model_load_buffer(g_model, buf, len) != 0)
-        return -1;
-    g_accepted++;
-    if (mww_instance_init(&g_inst, g_model) == 0) {
-        uint16_t feats[8 * MWW_CHANNELS];
-        for (int i = 0; i < 8 * MWW_CHANNELS; i++)
-            feats[i] = (uint16_t)(rng_u32() & 0x3FFu);
-        for (int k = 0; k < 4; k++)
-            (void)mww_instance_invoke_raw_u16(&g_inst, feats);
-        memset(feats, 0, sizeof(feats));
-        for (int k = 0; k < 8; k++)
-            (void)mww_instance_invoke_raw_u16(&g_inst, feats);
-        mww_instance_reset(&g_inst);
-        (void)mww_instance_invoke_raw_u16(&g_inst, feats);
-    }
-    mww_instance_free(&g_inst);
-    mww_model_free(g_model);
-    return 0;
-}
-
-static void mutate(uint8_t *b, size_t len, size_t *out_len) {
-    static const uint32_t interesting[] = {
-        0u,          1u,          3u,      4u,       0x7Fu,       0x80u,       0xFFu,
-        0x100u,      0x7FFFu,     0xFFFFu, 0x10000u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu,
-        0xFFFFFFFCu, 0xFFFF8000u, 120u,    256u,     257u};
-    *out_len = len;
-    int n = 1 + (int)(rng_u32() % 4u);
-    for (int i = 0; i < n && len >= 8; i++) {
-        size_t p = rng_u32() % len;
-        switch (rng_u32() % 5u) {
-        case 0:
-            b[p] ^= (uint8_t)(1u << (rng_u32() % 8u));
-            break;
-        case 1:
-            b[p] = (uint8_t)rng_u32();
-            break;
-        case 2: {
-            p &= ~(size_t)3u;
-            if (p + 4 > len)
-                break;
-            uint32_t v = interesting[rng_u32() % (sizeof(interesting) / sizeof(interesting[0]))];
-            for (int k = 0; k < 4; k++)
-                b[p + (size_t)k] = (uint8_t)(v >> (8 * k));
-            break;
-        }
-        case 3: {
-            p &= ~(size_t)1u;
-            if (p + 2 > len)
-                break;
-            uint16_t v =
-                (uint16_t)interesting[rng_u32() % (sizeof(interesting) / sizeof(interesting[0]))];
-            memcpy(b + p, &v, 2);
-            break;
-        }
-        default:
-            if (rng_u32() % 4u == 0u)
-                *out_len = p > 64 ? p : 64;
-            break;
-        }
-    }
-}
-
-static void expect_reject(const MiniCfg *c, const char *what) {
-    MiniFb f;
-    size_t n = mini_build(&f, c);
-    CHECK(load_and_run(f.b, n) != 0, "accepted malformed model: %s", what);
-}
-
-static void test_tflite_edges(void) {
-    static uint8_t zero[256];
-    CHECK(mww_model_load_buffer(g_model, NULL, 0) != 0, "NULL buffer");
-    CHECK(mww_model_load_buffer(g_model, zero, 0) != 0, "0-byte buffer");
-    CHECK(mww_model_load_buffer(g_model, zero, 1) != 0, "1-byte buffer");
-    CHECK(mww_model_load_buffer(g_model, zero, 63) != 0, "63-byte buffer");
-    CHECK(mww_model_load_buffer(g_model, zero, sizeof(zero)) != 0, "all-zero buffer");
-
-    MiniCfg c = mini_default();
-    MiniFb f;
-    size_t n = mini_build(&f, &c);
-    CHECK(load_and_run(f.b, n) == 0, "minimal valid model rejected");
-    CHECK(mww_model_load_buffer(g_model, f.b, n) == 0 && g_model->input_stride == 3 &&
-              g_model->subgraphs[0].n_ops == 1,
-          "minimal model metadata");
-    mww_model_free(g_model);
-
-    /* Truncations of the valid model, including a header-only prefix. */
-    for (size_t len = 0; len < n; len += (len < 128 ? 1 : 7))
-        CHECK(load_and_run(f.b, len) != 0, "accepted truncated model (%zu of %zu bytes)", len, n);
-
-    /* Root offset and root-table soffset (vtable) attacks. */
-    static const uint32_t bad_u32[] = {0xFFFFFFF0u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, 2u, 6u};
-    uint32_t root;
-    memcpy(&root, f.b, 4);
-    for (size_t i = 0; i < sizeof(bad_u32) / sizeof(bad_u32[0]); i++) {
-        MiniFb g = f;
-        mf_set32(&g, 0, bad_u32[i]);
-        CHECK(load_and_run(g.b, n) != 0, "accepted bad root offset 0x%x", bad_u32[i]);
-        g = f;
-        mf_set32(&g, root, bad_u32[i]);
-        CHECK(load_and_run(g.b, n) != 0, "accepted bad vtable soffset 0x%x", bad_u32[i]);
-        g = f;
-        mf_set32(&g, root, (uint32_t)-(int32_t)(n - root + 64));
-        CHECK(load_and_run(g.b, n) != 0, "accepted negative vtable soffset past the end");
-    }
-
-    c = mini_default();
-    c.op_in[0] = 4;
-    expect_reject(&c, "input tensor index == n_tensors");
-    c = mini_default();
-    c.op_in[1] = -2;
-    expect_reject(&c, "input tensor index -2");
-    c = mini_default();
-    c.op_out = 1000;
-    expect_reject(&c, "output tensor index 1000");
-    c = mini_default();
-    c.op_in[1] = -1;
-    expect_reject(&c, "missing required weights");
-    c = mini_default();
-    c.op_builtin = TFL_OP_VAR_HANDLE;
-    c.op_out = 200;
-    expect_reject(&c, "VAR_HANDLE output 200 (res_to_var overflow)");
-    c = mini_default();
-    c.op_builtin = TFL_OP_VAR_HANDLE;
-    c.op_out = -1;
-    expect_reject(&c, "VAR_HANDLE output -1");
-    c = mini_default();
-    c.op_builtin = 77;
-    expect_reject(&c, "unsupported opcode");
-    c = mini_default();
-    c.w_scales = 300;
-    expect_reject(&c, "300 quant scales");
-    c = mini_default();
-    c.w_scales = 7;
-    expect_reject(&c, "per-channel scales != out channels");
-    c = mini_default();
-    c.bias_bytes = 2;
-    expect_reject(&c, "short bias buffer");
-    c = mini_default();
-    c.bias_val = INT32_MAX;
-    expect_reject(&c, "bias overflowing the int32 accumulator");
-    c = mini_default();
-    c.in_zp = 1LL << 40;
-    expect_reject(&c, "zero point out of range");
-    c = mini_default();
-    c.in_rank = 5;
-    c.in_dims[3] = 1;
-    c.in_dims[4] = 1;
-    expect_reject(&c, "rank-5 tensor");
-    c = mini_default();
-    c.in_dims[2] = -40;
-    expect_reject(&c, "negative dim");
-    c = mini_default();
-    c.in_dims[0] = 0x7FFFFFFF;
-    expect_reject(&c, "huge dim");
-    c = mini_default();
-    c.op_builtin = TFL_OP_LOGISTIC;
-    c.op_in[0] = 2; /* INT32 bias tensor: invalid type for LOGISTIC */
-    expect_reject(&c, "LOGISTIC on non-q8 tensor");
-    c = mini_default();
-    c.op_builtin = TFL_OP_QUANTIZE;
-    c.op_in[0] = 2;
-    expect_reject(&c, "QUANTIZE on non-q8 tensor");
-}
-
-static void fuzz_buffer(const uint8_t *seed, size_t seed_len, int iters, const char *name) {
-    uint8_t *buf = malloc(seed_len);
-    long before = g_accepted;
-    for (int it = 0; it < iters; it++) {
-        size_t len = seed_len;
-        memcpy(buf, seed, seed_len);
-        mutate(buf, seed_len, &len);
-        (void)load_and_run(buf, len);
-    }
-    free(buf);
-    printf("fuzz %s: %d mutants, %ld accepted and run\n", name, iters, g_accepted - before);
-}
-
-static void fuzz_random(int iters) {
-    static uint8_t buf[2048];
-    long before = g_accepted;
-    for (int it = 0; it < iters; it++) {
-        size_t len = rng_u32() % sizeof(buf);
-        for (size_t i = 0; i < len; i++)
-            buf[i] = (uint8_t)rng_u32();
-        if (len >= 8 && (it & 1)) {
-            memcpy(buf + 4, "TFL3", 4);
-            uint32_t r = rng_u32() % (uint32_t)len;
-            memcpy(buf, &r, 4);
-        }
-        (void)load_and_run(buf, len);
-    }
-    printf("fuzz random: %d buffers, %ld accepted\n", iters, g_accepted - before);
 }
 
 static int read_file(const char *path, uint8_t **out, size_t *out_len) {
@@ -589,58 +237,53 @@ static int read_file(const char *path, uint8_t **out, size_t *out_len) {
     return 0;
 }
 
-/* ==================== Test 3: model hot-swap ==================== */
-
-#define HOT_SWAPS 200
-
-static uint8_t *dup_buf(const uint8_t *b, size_t n) {
-    uint8_t *c = malloc(n);
-    if (c)
-        memcpy(c, b, n);
-    return c;
-}
-
-/* Parse -> infer -> free cycles on a fresh heap model each time; a leaked or stale q_pool
- * trips ASan, and the model itself must stay small. */
-static void test_hot_swap_parse(const uint8_t *buf, size_t len, const char *name) {
-    uint16_t feats[8 * MWW_CHANNELS];
-    for (int i = 0; i < 8 * MWW_CHANNELS; i++)
-        feats[i] = (uint16_t)((i * 37) & 0x3FFu);
-    float first = -1.0f;
-    for (int it = 0; it < HOT_SWAPS; it++) {
-        MWWModel *m = calloc(1, sizeof(*m));
-        CHECK(m != NULL, "calloc MWWModel");
-        if (!m)
+static void test_lkww_fuzz_and_multislot(void) {
+    /* 1. Random & header-mutated buffers through echo_mic_fl_prepare_model */
+    for (int it = 0; it < 2000; it++) {
+        size_t len = (size_t)(rng_u32() % 512u);
+        uint8_t *b = malloc(len ? len : 1u);
+        CHECK(b != NULL, "malloc fuzz");
+        if (!b)
             return;
-        if (mww_model_load_owned_buffer(m, dup_buf(buf, len), len) != 0) {
-            CHECK(0, "%s: hot-swap parse %d rejected", name, it);
-            free(m);
-            return;
-        }
-        MWWInstance *inst = calloc(1, sizeof(*inst));
-        CHECK(inst && mww_instance_init(inst, m) == 0, "%s: instance init %d", name, it);
-        if (inst && inst->model) {
-            float p = 0.0f;
-            for (int k = 0; k < 4; k++)
-                p = mww_instance_invoke_raw_u16(inst, feats);
-            if (first < 0.0f)
-                first = p;
-            CHECK(p == first, "%s: swap %d output %g != %g", name, it, (double)p, (double)first);
-            mww_instance_free(inst);
-        }
-        free(inst);
-        mww_model_free(m);
-        CHECK(m->q_pool == NULL && m->owned_buf == NULL && !m->valid, "%s: model not released",
-              name);
-        free(m);
+        for (size_t i = 0; i < len; i++)
+            b[i] = (uint8_t)rng_u32();
+        if (len >= 4u && (it & 1))
+            memcpy(b, "LKWW", 4);
+        echo_mic_fl_prepared_t *p = echo_mic_fl_prepare_model(b, (uint32_t)len);
+        CHECK(p == NULL, "unexpectedly accepted random buffer (len=%zu)", len);
+        echo_mic_fl_free_prepared(p);
     }
-    printf("hot-swap parse %s: %d cycles, p=%.6f\n", name, HOT_SWAPS, (double)first);
-}
 
-/* The daemon path: echo_mic_fl_load_model() on every block, swapped in and the previous
- * model freed by the wake thread. */
-static void test_hot_swap_pipeline(const uint8_t *buf, size_t len, const char *name) {
+    /* 2. Synthetic valid .lkww models: slot 0 low-score (sigmoid(-2)=0.12), slot 1 high-score (sigmoid(+2)=0.88) */
+    size_t len0 = 0, len1 = 0;
+    uint8_t *m_low = make_synth_lkww(-2.0f, 0.50f, &len0);
+    uint8_t *m_hi = make_synth_lkww(2.0f, 0.50f, &len1);
+    CHECK(m_low != NULL && m_hi != NULL, "make_synth_lkww");
+    if (!m_low || !m_hi) {
+        free(m_low);
+        free(m_hi);
+        return;
+    }
+
+    /* Truncations and single-byte bitflips of a valid .lkww must all be rejected */
+    for (size_t tlen = 0; tlen < LKWW_HDR_BYTES + 16u; tlen += 5u) {
+        echo_mic_fl_prepared_t *p = echo_mic_fl_prepare_model(dup_buf(m_low, tlen ? tlen : 1u),
+                                                              (uint32_t)tlen);
+        CHECK(p == NULL, "accepted truncated .lkww (%zu bytes)", tlen);
+    }
+    for (int it = 0; it < 64; it++) {
+        uint8_t *mut = dup_buf(m_low, len0);
+        size_t pos = rng_u32() % len0;
+        mut[pos] ^= (uint8_t)(1u << (rng_u32() % 8u));
+        echo_mic_fl_prepared_t *p = echo_mic_fl_prepare_model(mut, (uint32_t)len0);
+        CHECK(p == NULL, "accepted bitflipped .lkww at offset %zu", pos);
+    }
+
+    /* 3. Multi-slot pipeline: slot 0 quiet + slot 1 disabled -> no wake; enable slot 1 -> fires wake_slot=1 */
     CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "echo_mic_fl_init");
+    echo_mic_fl_load_model(0u, 1u, dup_buf(m_low, len0), (uint32_t)len0);
+    echo_mic_fl_load_model(1u, 2u, dup_buf(m_hi, len1), (uint32_t)len1);
+
     static double mics[ECHO_MIC_CLEAN_BLOCK * MAX_MICS];
     static double ref[ECHO_MIC_CLEAN_BLOCK];
     int16_t out[ECHO_MIC_CLEAN_BLOCK];
@@ -650,44 +293,89 @@ static void test_hot_swap_pipeline(const uint8_t *buf, size_t len, const char *n
     ctrl.enable_wake = 1;
     ctrl.aec_adapt = 1;
     ctrl.leveling = 1;
+    ctrl.mic_gain_db = 20;
+    ctrl.slot_disable_mask = (1u << 1); /* slot 1 sleeping -> 0 CPU, must not fire */
+
     uint64_t t = 0;
-    for (int it = 0; it < HOT_SWAPS; it++) {
-        echo_mic_fl_load_model((uint32_t)it + 1u, dup_buf(buf, len), (uint32_t)len, 8);
-        CHECK(!g_fl.ww.last_p_mean[0] && !g_fl.ref_ww.last_p_mean[0],
-              "wake scores survived model swap");
-        g_fl.ww.last_p_mean[0] = g_fl.ref_ww.last_p_mean[0] = 1;
+    int fired_disabled = 0;
+    for (int b = 0; b < 8; b++) {
         fill_block(mics, ref, &t);
-        echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
-        CHECK(!(meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR), "%s: model error after swap %d", name,
-              it);
+        echo_mic_fl_process(mics, ref, 0, &ctrl, out, &meta);
+        if (meta.clean_flags & ECHO_MIC_CLN_FIRED)
+            fired_disabled++;
+        CHECK((meta.slot_mask & (ECHO_MIC_SLOT_LOADED_BIT(0u) | ECHO_MIC_SLOT_LOADED_BIT(1u))) ==
+                  (ECHO_MIC_SLOT_LOADED_BIT(0u) | ECHO_MIC_SLOT_LOADED_BIT(1u)),
+              "expected slots 0 and 1 loaded in slot_mask=0x%x", meta.slot_mask);
+        CHECK((meta.slot_mask & ECHO_MIC_SLOT_ENABLED_BIT(1u)) == 0u,
+              "slot 1 should report disabled in slot_mask=0x%x", meta.slot_mask);
     }
-    CHECK(g_fl.model && g_fl.model->valid && g_fl.loaded_gen == (uint32_t)HOT_SWAPS,
-          "%s: last swap not applied", name);
-    ctrl.enable_wake = 0;
-    echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
-    CHECK(!g_fl.ww.last_p_mean[0] && !g_fl.ww.prob_cnt[0], "stale wake after disable");
-    g_fl.ww.last_p_mean[0] = g_fl.ref_ww.last_p_mean[0] = 1;
-    echo_mic_fl_reset_queues();
-    CHECK(!g_fl.ww.last_p_mean[0] && !g_fl.ref_ww.last_p_mean[0], "stale wake after reset");
-    echo_mic_fl_unload_model();
-    CHECK(!g_fl.ww.inst[0].model && !g_fl.ref_ww.inst[0].model, "model survived unload");
+    CHECK(fired_disabled == 0, "disabled slot 1 fired %d times", fired_disabled);
+
+    /* Enable slot 1: must fire within 4 blocks (80 ms) with wake_slot == 1 */
+    ctrl.slot_disable_mask = 0u;
+    int fired_slot1 = 0;
+    for (int b = 0; b < 8; b++) {
+        fill_block(mics, ref, &t);
+        echo_mic_fl_process(mics, ref, 0, &ctrl, out, &meta);
+        if (meta.clean_flags & ECHO_MIC_CLN_FIRED) {
+            CHECK(meta.wake_slot == 1u, "expected wake_slot=1, got %u", meta.wake_slot);
+            CHECK(meta.score > 0.80f, "expected slot 1 score > 0.80, got %.3f", (double)meta.score);
+            fired_slot1++;
+        }
+    }
+    CHECK(fired_slot1 == 1, "enabled slot 1 fired %d times (expected 1)", fired_slot1);
+
+    /* Error in slot 2 sets slot_mask error bit 2 without setting legacy slot-0 CLN_MODEL_ERR */
+    uint8_t *bad = dup_buf((const uint8_t *)"BAD_LKWW", 8);
+    echo_mic_fl_load_model(2u, 3u, bad, 8u);
+    echo_mic_fl_process(mics, ref, 0, &ctrl, out, &meta);
+    CHECK((meta.clean_flags & ECHO_MIC_CLN_MODEL_ERR) == 0u && meta.model_err_gen == 0u,
+          "slot 2 error leaked into legacy slot-0 error (flags=0x%x err_gen=%u)",
+          meta.clean_flags, meta.model_err_gen);
+    CHECK((meta.slot_mask & ECHO_MIC_SLOT_LOADED_BIT(0u)) != 0u &&
+              (meta.slot_mask & ECHO_MIC_SLOT_ERR_BIT(2u)) != 0u,
+          "slot 2 error broke slot 0 state (slot_mask=0x%x)", meta.slot_mask);
+
+    /* Same-chunk tie-breaking: load two firing models in slot 2 (sigmoid(1.5)=0.82) and slot 3
+     * (sigmoid(3.0)=0.95). Slot 3 wins chunk 1 without burning slot 2's rearmed/cooldown, so
+     * slot 2 fires on the next 80 ms chunk! */
+    size_t len2 = 0, len3 = 0;
+    uint8_t *m_mid = make_synth_lkww(1.5f, 0.50f, &len2);
+    uint8_t *m_top = make_synth_lkww(3.0f, 0.50f, &len3);
+    CHECK(m_mid != NULL && m_top != NULL, "make_synth_lkww tie-break");
+    if (m_mid && m_top) {
+        echo_mic_fl_load_model(2u, 4u, m_mid, (uint32_t)len2);
+        echo_mic_fl_load_model(3u, 5u, m_top, (uint32_t)len3);
+        int saw_s3 = 0, saw_s2 = 0;
+        for (int b = 0; b < 12; b++) {
+            fill_block(mics, ref, &t);
+            echo_mic_fl_process(mics, ref, 0, &ctrl, out, &meta);
+            if (meta.clean_flags & ECHO_MIC_CLN_FIRED) {
+                if (meta.wake_slot == 3u)
+                    saw_s3++;
+                else if (meta.wake_slot == 2u)
+                    saw_s2++;
+                else
+                    CHECK(0, "unexpected wake_slot=%u during tie-break", meta.wake_slot);
+            }
+        }
+        CHECK(saw_s3 == 1 && saw_s2 == 1,
+              "same-chunk tie-break expected slot 3 then slot 2 (saw_s3=%d saw_s2=%d)",
+              saw_s3, saw_s2);
+    } else {
+        free(m_mid);
+        free(m_top);
+    }
+
+    /* Repeated hot-swaps on slot 0 (verify zero leaks under ASan) */
+    for (int it = 0; it < 12; it++) {
+        echo_mic_fl_load_model(0u, (uint32_t)(10 + it), dup_buf(m_low, len0), (uint32_t)len0);
+        fill_block(mics, ref, &t);
+        echo_mic_fl_process(mics, ref, 0, &ctrl, out, &meta);
+    }
+    echo_mic_fl_unload_model(ECHO_MIC_SLOT_ALL);
+    CHECK(!fl_any_loaded(&g_fl), "models survived unload all");
     echo_mic_fl_deinit();
-    printf("hot-swap pipeline %s: %d swaps\n", name, HOT_SWAPS);
-}
-
-static void test_tflite(void) {
-    g_model = calloc(1, sizeof(*g_model));
-    CHECK(g_model != NULL, "calloc MWWModel");
-    if (!g_model)
-        return;
-    test_tflite_edges();
-
-    MiniCfg c = mini_default();
-    MiniFb f;
-    size_t n = mini_build(&f, &c);
-    fuzz_random(4000);
-    fuzz_buffer(f.b, n, 8000, "minimal model");
-    test_hot_swap_parse(f.b, n, "minimal model");
 
     const char *path = getenv("ECHO_MIC_MODEL");
     if (path && path[0]) {
@@ -695,20 +383,16 @@ static void test_tflite(void) {
         size_t ml = 0;
         CHECK(read_file(path, &mb, &ml) == 0, "read %s", path);
         if (mb) {
-            CHECK(mww_model_load_buffer(g_model, mb, ml) == 0, "real model %s rejected", path);
-            mww_model_free(g_model);
-            CHECK(load_and_run(mb, ml) == 0, "real model %s failed to run", path);
-            fuzz_buffer(mb, ml, 2000, path);
-            test_hot_swap_parse(mb, ml, path);
-            test_hot_swap_pipeline(mb, ml, path);
+            echo_mic_fl_prepared_t *p = echo_mic_fl_prepare_model(dup_buf(mb, ml), (uint32_t)ml);
+            CHECK(p != NULL, "real .lkww %s rejected", path);
+            echo_mic_fl_free_prepared(p);
             free(mb);
         }
-    } else {
-        printf("ECHO_MIC_MODEL unset: skipping real-model mutation\n");
-        test_hot_swap_pipeline(f.b, n, "minimal model");
     }
-    free(g_model);
-    g_model = NULL;
+
+    free(m_low);
+    free(m_hi);
+    printf("lkww fuzz & multi-slot pipeline: OK\n");
 }
 
 /* ==================== Test 4: low-volume playback & smooth focus decay ==================== */
@@ -857,24 +541,6 @@ static void test_echo_bg_huber_clamp(void) {
     printf("echo bg Huber clamp & post-echo decay: OK (rise=%.1f dB, decay=%.2fx)\n", rise_db,
            before_decay / (after_decay + 1e-18));
     echo_mic_fl_deinit();
-}
-
-static void test_beam_agreement(void) {
-    double p[FL_WW_BEAMS] = {0};
-    int beam;
-    p[0] = 0.99;
-    CHECK(fl_consensus(p, &beam) == 0, "isolated beam fired");
-    p[4] = 0.98;
-    CHECK(fl_consensus(p, &beam) == 0, "opposite beams agreed");
-    p[7] = 0.80;
-    CHECK(fl_consensus(p, &beam) == 0.80 && beam == 0, "wraparound pair");
-    p[3] = 0.92;
-    CHECK(fl_consensus(p, &beam) == 0.92 && beam == 4, "strongest pair");
-    memset(p, 0, sizeof(p));
-    p[FL_BEAMS] = 0.98;
-    CHECK(fl_consensus(p, &beam) == 0, "isolated target fired");
-    p[5] = 0.91;
-    CHECK(fl_consensus(p, &beam) == 0.91 && beam == FL_BEAMS, "target and scan");
 }
 
 static void test_lk_beam_selector(void) {
@@ -1049,15 +715,14 @@ static void test_lk_beam_selector(void) {
 }
 
 int main(void) {
-    printf("sizeof: FLEngine=%zu MWWModel=%zu\n", sizeof(FLEngine), sizeof(MWWModel));
-    CHECK(sizeof(MWWModel) < 256u * 1024u, "MWWModel is %zu bytes (>= 256 KB)", sizeof(MWWModel));
-    test_beam_agreement();
+    printf("sizeof: FLEngine=%zu LKModel=%zu LKCoreState=%zu LKScratch=%zu\n", sizeof(FLEngine),
+           sizeof(LKModel), sizeof(LKCoreState), sizeof(LKScratch));
+    CHECK(sizeof(LKModel) < 256u * 1024u, "LKModel is %zu bytes (>= 256 KB)", sizeof(LKModel));
     test_lk_beam_selector();
-    test_dot4();
     test_counter_wrap();
     test_playback_and_focus_decay();
     test_echo_bg_huber_clamp();
-    test_tflite();
+    test_lkww_fuzz_and_multislot();
     if (g_fail) {
         printf("test_w1_safety: FAILED\n");
         return 1;

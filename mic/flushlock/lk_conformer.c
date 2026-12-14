@@ -132,7 +132,7 @@ typedef struct {
     uint64_t step;
 } LKCoreState;
 
-/* Per-instance activation scratch kept off the pthread stack (~105 KiB). */
+/* Shared activation scratch kept off the pthread stack (~105 KiB). */
 typedef struct {
     float x[LK_TAIL + LK_CHUNK];
     float sub0_out[LK_SUB_C][LK_SUB_F1][4];
@@ -148,11 +148,6 @@ typedef struct {
     float attn_cat[LK_N_CTX][LK_HEAD_DIM];
     float proj[LK_N_CTX][LK_HEAD_DIM];
 } LKScratch;
-
-typedef struct {
-    LKCoreState core;
-    LKScratch scratch;
-} LKState;
 
 typedef struct {
     uint8_t *owned_buf;
@@ -1315,12 +1310,11 @@ static float lk_head_forward(const LKModel *m, LKCoreState *cs, LKScratch *sc) {
     return lk_sigmoid(logit);
 }
 
-static void lk_state_reset_warm(const LKModel *m, LKState *st);
+static void lk_state_reset_warm(const LKModel *m, LKCoreState *cs);
 
 /* Internal raw step (shared by warmup and streaming). Does not reset on NaN. */
-static float lk_conformer_step_raw(const LKModel *m, LKState *st, const float chunk[LK_CHUNK]) {
-    LKCoreState *cs = &st->core;
-    LKScratch *sc = &st->scratch;
+static float lk_conformer_step_raw(const LKModel *m, LKCoreState *cs, LKScratch *sc,
+                                   const float chunk[LK_CHUNK]) {
 
     /* 1. Causal log-mel frontend (sanitize non-finite input samples so state cannot be poisoned) */
     memcpy(sc->x, cs->audio, LK_TAIL * sizeof(float));
@@ -1388,12 +1382,13 @@ static float lk_conformer_step_raw(const LKModel *m, LKState *st, const float ch
 }
 
 /* ---- Streaming 80 ms Step ---- */
-static float lk_conformer_step(const LKModel *m, LKState *st, const float chunk[LK_CHUNK]) {
-    if (!m || !m->valid || !st)
+static float lk_conformer_step(const LKModel *m, LKCoreState *cs, LKScratch *sc,
+                               const float chunk[LK_CHUNK]) {
+    if (!m || !m->valid || !cs || !sc)
         return 0.0f;
-    float score = lk_conformer_step_raw(m, st, chunk);
+    float score = lk_conformer_step_raw(m, cs, sc, chunk);
     if (!isfinite(score)) {
-        lk_state_reset_warm(m, st);
+        lk_state_reset_warm(m, cs);
         return 0.0f;
     }
     return score;
@@ -1401,13 +1396,13 @@ static float lk_conformer_step(const LKModel *m, LKState *st, const float chunk[
 
 /* ---- Model Loading, Validation & State Management ---- */
 
-static void lk_state_reset_warm(const LKModel *m, LKState *st) {
-    if (!st)
+static void lk_state_reset_warm(const LKModel *m, LKCoreState *cs) {
+    if (!cs)
         return;
     if (m && m->valid)
-        memcpy(&st->core, &m->warm_state, sizeof(st->core));
+        memcpy(cs, &m->warm_state, sizeof(*cs));
     else
-        memset(&st->core, 0, sizeof(st->core));
+        memset(cs, 0, sizeof(*cs));
 }
 
 static inline bool lk_buffer_is_lkww(const uint8_t *buf, size_t len) {
@@ -1651,18 +1646,23 @@ static int lk_model_load_owned_buffer(LKModel *m, uint8_t *owned_buf, size_t len
     }
 
     /* Compute 2.0 s digital-silence warm_state once at load time (heap scratch keeps stack tiny) */
-    LKState *wst = (LKState *)calloc(1, sizeof(LKState));
-    if (!wst)
+    LKCoreState *wcs = (LKCoreState *)calloc(1, sizeof(LKCoreState));
+    LKScratch *wsc = (LKScratch *)calloc(1, sizeof(LKScratch));
+    if (!wcs || !wsc) {
+        free(wcs);
+        free(wsc);
         goto fail;
+    }
     float zeros[LK_CHUNK];
     memset(zeros, 0, sizeof(zeros));
     float last_sc = 0.0f;
     for (int s = 0; s < LK_WARMUP_STEPS; s++)
-        last_sc = lk_conformer_step_raw(m, wst, zeros);
-    bool ok = isfinite(last_sc) && lk_core_state_finite(&wst->core);
+        last_sc = lk_conformer_step_raw(m, wcs, wsc, zeros);
+    bool ok = isfinite(last_sc) && lk_core_state_finite(wcs);
     if (ok)
-        memcpy(&m->warm_state, &wst->core, sizeof(m->warm_state));
-    free(wst);
+        memcpy(&m->warm_state, wcs, sizeof(m->warm_state));
+    free(wcs);
+    free(wsc);
     if (!ok)
         goto fail;
 

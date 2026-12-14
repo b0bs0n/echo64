@@ -312,19 +312,28 @@ static int test_head_conv0_cache(LKDtype dt) {
         ln0w[i] = 1.0f;
 
     /* Recompute warm_state with populated weights */
-    LKState *wst = (LKState *)calloc(1, sizeof(LKState));
+    LKCoreState *wcs = (LKCoreState *)calloc(1, sizeof(LKCoreState));
+    LKScratch *sc = (LKScratch *)calloc(1, sizeof(LKScratch));
+    if (!wcs || !sc) {
+        free(wcs);
+        free(sc);
+        lk_model_free(m);
+        free(m);
+        return 3;
+    }
     float zeros[LK_CHUNK];
     memset(zeros, 0, sizeof(zeros));
     for (int s = 0; s < LK_WARMUP_STEPS; s++)
-        (void)lk_conformer_step_raw(m, wst, zeros);
-    memcpy(&m->warm_state, &wst->core, sizeof(m->warm_state));
-    free(wst);
+        (void)lk_conformer_step_raw(m, wcs, sc, zeros);
+    memcpy(&m->warm_state, wcs, sizeof(m->warm_state));
+    free(wcs);
 
-    LKState *s_cached = (LKState *)calloc(1, sizeof(LKState));
-    LKState *s_full = (LKState *)calloc(1, sizeof(LKState));
+    LKCoreState *s_cached = (LKCoreState *)calloc(1, sizeof(LKCoreState));
+    LKCoreState *s_full = (LKCoreState *)calloc(1, sizeof(LKCoreState));
     if (!s_cached || !s_full) {
         free(s_cached);
         free(s_full);
+        free(sc);
         lk_model_free(m);
         free(m);
         return 3;
@@ -341,16 +350,16 @@ static int test_head_conv0_cache(LKDtype dt) {
         /* Inject non-finite audio on step 12 to exercise recovery parity */
         if (step == 12)
             chunk[7] = NAN;
-        s_full->core.head_conv0_valid = false;
-        float sc_c = lk_conformer_step(m, s_cached, chunk);
-        float sc_f = lk_conformer_step(m, s_full, chunk);
+        s_full->head_conv0_valid = false;
+        float sc_c = lk_conformer_step(m, s_cached, sc, chunk);
+        float sc_f = lk_conformer_step(m, s_full, sc, chunk);
         if (!isfinite(sc_c) || fabsf(sc_c - sc_f) > 1e-6f) {
             rc = 4;
             break;
         }
         for (int t = 0; t < LK_N_CTX && rc == 0; t++) {
             for (int c = 0; c < LK_HEAD_DIM; c++) {
-                if (fabsf(s_cached->core.head_conv0[t][c] - s_full->core.head_conv0[t][c]) > 1e-6f) {
+                if (fabsf(s_cached->head_conv0[t][c] - s_full->head_conv0[t][c]) > 1e-6f) {
                     rc = 5;
                     break;
                 }
@@ -360,6 +369,7 @@ static int test_head_conv0_cache(LKDtype dt) {
 
     free(s_cached);
     free(s_full);
+    free(sc);
     lk_model_free(m);
     free(m);
     return rc;
@@ -367,10 +377,12 @@ static int test_head_conv0_cache(LKDtype dt) {
 
 static int run_unit_and_fuzz(void) {
     LKModel *m = (LKModel *)calloc(1, sizeof(LKModel));
-    LKState *st = (LKState *)calloc(1, sizeof(LKState));
-    if (!m || !st) {
+    LKCoreState *st = (LKCoreState *)calloc(1, sizeof(LKCoreState));
+    LKScratch *sc = (LKScratch *)calloc(1, sizeof(LKScratch));
+    if (!m || !st || !sc) {
         free(m);
         free(st);
+        free(sc);
         return 1;
     }
 
@@ -422,7 +434,7 @@ static int run_unit_and_fuzz(void) {
     lk_state_reset_warm(m, st);
     float sc16 = 0.0f;
     for (int step = 0; step < 4; step++)
-        sc16 = lk_conformer_step(m, st, sig);
+        sc16 = lk_conformer_step(m, st, sc, sig);
     if (!(sc16 > 0.0f && sc16 < 1.0f && isfinite(sc16))) {
         free(b32);
         free(b8);
@@ -433,9 +445,9 @@ static int run_unit_and_fuzz(void) {
     float bad[LK_CHUNK];
     for (int i = 0; i < LK_CHUNK; i++)
         bad[i] = (i & 1) ? (0.0f / 0.0f) : (1.0f / 0.0f);
-    float sc_bad = lk_conformer_step(m, st, bad);
-    float sc_after = lk_conformer_step(m, st, sig);
-    if (!isfinite(sc_bad) || !isfinite(sc_after) || !lk_core_state_finite(&st->core)) {
+    float sc_bad = lk_conformer_step(m, st, sc, bad);
+    float sc_after = lk_conformer_step(m, st, sc, sig);
+    if (!isfinite(sc_bad) || !isfinite(sc_after) || !lk_core_state_finite(st)) {
         free(b32);
         free(b8);
         goto fail;
@@ -449,7 +461,7 @@ static int run_unit_and_fuzz(void) {
     lk_state_reset_warm(m, st);
     float sc32 = 0.0f;
     for (int step = 0; step < 4; step++)
-        sc32 = lk_conformer_step(m, st, sig);
+        sc32 = lk_conformer_step(m, st, sc, sig);
     if (!(fabsf(sc16 - sc32) < 1e-4f)) {
         free(b8);
         goto fail;
@@ -461,7 +473,7 @@ static int run_unit_and_fuzz(void) {
     lk_state_reset_warm(m, st);
     float sc8 = 0.0f;
     for (int step = 0; step < 4; step++)
-        sc8 = lk_conformer_step(m, st, sig);
+        sc8 = lk_conformer_step(m, st, sc, sig);
     if (!(fabsf(sc8 - sc32) < 1e-3f))
         goto fail;
     lk_model_free(m);
@@ -496,7 +508,7 @@ static int run_unit_and_fuzz(void) {
     /* 7. Unloaded step returns 0 cleanly */
     memset(m, 0, sizeof(*m));
     lk_state_reset_warm(m, st);
-    if (lk_conformer_step(m, st, sig) != 0.0f)
+    if (lk_conformer_step(m, st, sc, sig) != 0.0f)
         goto fail;
 
     /* 8. Kernel-level INT8 SDOT vs FP32 & bit-exact head.conv.0 cache tests */
@@ -506,6 +518,7 @@ static int run_unit_and_fuzz(void) {
         test_head_conv0_cache(LK_DTYPE_INT8) != 0)
         goto fail;
 
+    free(sc);
     free(st);
     free(m);
     printf("PASS test_lk_conformer (safety + fp32/fp16/int8 kernels + conv0 cache + NaN)\n");
@@ -513,6 +526,7 @@ static int run_unit_and_fuzz(void) {
 
 fail:
     lk_model_free(m);
+    free(sc);
     free(st);
     free(m);
     return 1;
@@ -569,7 +583,16 @@ static int run_wav_eval(const char *model_path, const char *wav_path) {
         return 4;
     }
 
-    LKState *st = (LKState *)calloc(1, sizeof(LKState));
+    LKCoreState *st = (LKCoreState *)calloc(1, sizeof(LKCoreState));
+    LKScratch *sc = (LKScratch *)calloc(1, sizeof(LKScratch));
+    if (!st || !sc) {
+        free(st);
+        free(sc);
+        free(wbuf);
+        lk_model_free(m);
+        free(m);
+        return 5;
+    }
     lk_state_reset_warm(m, st);
 
     struct timespec t0, t1;
@@ -582,8 +605,8 @@ static int run_wav_eval(const char *model_path, const char *wav_path) {
             int16_t s = (int16_t)lk_rd_u16(src + (size_t)i * 2u);
             chunk[i] = (float)s * (1.0f / 32768.0f);
         }
-        float sc = lk_conformer_step(m, st, chunk);
-        printf("%zu %.7f\n", c, sc);
+        float score = lk_conformer_step(m, st, sc, chunk);
+        printf("%zu %.7f\n", c, score);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1e3) +
@@ -593,6 +616,7 @@ static int run_wav_eval(const char *model_path, const char *wav_path) {
             n_chunks ? elapsed_ms / (double)n_chunks : 0.0,
             n_chunks ? (elapsed_ms / ((double)n_chunks * 80.0)) * 100.0 : 0.0);
 
+    free(sc);
     free(st);
     free(wbuf);
     lk_model_free(m);

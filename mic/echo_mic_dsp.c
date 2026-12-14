@@ -45,8 +45,8 @@ void echo_mic_decim_init(echo_mic_decim_t *dec, uint32_t raw_rate)
 
 	dec->taps = ratio * ECHO_MIC_DECIM_PHASE_LEN; /* 240 @ 96 kHz, 120 @ 48 kHz */
 
-	/* Flat through 6.6 kHz (-0.1 dB, -2.4 dB at 7.05 kHz) to preserve top microWakeWord
-	 * mel bands; stopband at 9 kHz is ~97 dB (48 kHz) / ~105 dB (96 kHz). */
+	/* Flat through 6.6 kHz (-0.1 dB, -2.4 dB at 7.05 kHz) to preserve upper mel bands;
+	 * stopband at 9 kHz is ~97 dB (48 kHz) / ~105 dB (96 kHz). */
 	const double beta = 7.5;
 	const double inv_i0 = 1.0 / bessel_i0(beta);
 	const double fc = 7300.0 / (double)dec->raw_rate;

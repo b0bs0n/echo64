@@ -7,8 +7,8 @@
  * echo_mic_flushlock.c unity TU. Each case's SHA-256 is identical across runs.
  *
  * Usage:
- *   fl_replay [--model PATH] [--sliding-window N]
- *   fl_replay --raw-s32 PATH --board cannoli|churro [--channels 5|6] [--model PATH]
+ *   fl_replay [--model PATH.lkww]
+ *   fl_replay --raw-s32 PATH --board cannoli|churro [--channels 5|6] [--model PATH.lkww]
  *             [--gain DB] [--leveling 0|1]
  *
  * Prints "GOLDEN <case> <sha256>" lines on stdout; informational lines start with '#'.
@@ -363,7 +363,6 @@ static void hash_block(sha256_t *sh, const int16_t out[ECHO_MIC_CLEAN_BLOCK],
 typedef struct {
     const uint8_t *model;
     size_t model_len;
-    uint32_t sliding_window;
 } model_src_t;
 
 static uint8_t *model_dup(const model_src_t *ms) {
@@ -399,7 +398,7 @@ static void fl_case(const char *name, uint32_t board, double echo_db, const mode
                0xC0FFEE1234567ULL + (uint64_t)board * 7919u + (uint64_t)(echo_db * 10.0));
 
     if (ms)
-        echo_mic_fl_load_model(1, model_dup(ms), (uint32_t)ms->model_len, ms->sliding_window);
+        echo_mic_fl_load_model(0u, 1u, model_dup(ms), (uint32_t)ms->model_len);
 
     static int32_t raw[MAX_RAW_FRAMES * ECHO_MIC_RAW_CHANNELS];
     double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MICS];
@@ -420,9 +419,9 @@ static void fl_case(const char *name, uint32_t board, double echo_db, const mode
         int echo_on = (b < 440);
 
         if (ms && b == 320)
-            echo_mic_fl_load_model(2, model_dup(ms), (uint32_t)ms->model_len, ms->sliding_window);
+            echo_mic_fl_load_model(0u, 2u, model_dup(ms), (uint32_t)ms->model_len);
         if (ms && b == 600)
-            echo_mic_fl_unload_model();
+            echo_mic_fl_unload_model(0u);
 
         /* Persistent mute scrubs decimator/OLA history on onset; hush does not. */
         if (mute && !prev_mute) {
@@ -480,7 +479,7 @@ static int raw_replay(const char *path, uint32_t board, uint32_t channels, const
     echo_mic_decim_t dec;
     echo_mic_decim_init(&dec, rate);
     if (ms)
-        echo_mic_fl_load_model(1, model_dup(ms), (uint32_t)ms->model_len, ms->sliding_window);
+        echo_mic_fl_load_model(0u, 1u, model_dup(ms), (uint32_t)ms->model_len);
 
     static int32_t raw[MAX_RAW_FRAMES * ECHO_MIC_RAW_CHANNELS];
     double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MICS];
@@ -585,16 +584,15 @@ static uint8_t *read_file(const char *path, size_t *len_out) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: fl_replay [--model PATH] [--sliding-window N]\n"
+    fprintf(stderr, "usage: fl_replay [--model PATH.lkww]\n"
                     "       fl_replay --raw-s32 PATH --board cannoli|churro [--channels 5|6]\n"
-                    "                 [--model PATH] [--gain DB] [--leveling 0|1]\n");
+                    "                 [--model PATH.lkww] [--gain DB] [--leveling 0|1]\n");
 }
 
 int main(int argc, char **argv) {
     const char *model_path = getenv("ECHO_MIC_MODEL");
     const char *raw_path = NULL;
     const char *board_name = NULL;
-    int sliding_window = 0;
     int gain_db = 20;
     int leveling = 0;
     int channels = 5;
@@ -604,9 +602,6 @@ int main(int argc, char **argv) {
         const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
         if (!strcmp(a, "--model") && v) {
             model_path = v;
-            i++;
-        } else if (!strcmp(a, "--sliding-window") && v) {
-            sliding_window = atoi(v);
             i++;
         } else if (!strcmp(a, "--raw-s32") && v) {
             raw_path = v;
@@ -643,7 +638,6 @@ int main(int argc, char **argv) {
         if (!model_buf)
             return 1;
         msrc.model = model_buf;
-        msrc.sliding_window = (sliding_window > 0) ? (uint32_t)sliding_window : 0u;
     }
     const model_src_t *ms = model_buf ? &msrc : NULL;
 
