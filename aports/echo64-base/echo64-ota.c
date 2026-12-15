@@ -2327,7 +2327,7 @@ static int cmd_build_rootfs(int argc, char **argv) {
         }
     }
     if (!find_board_by_name(board) || !repo || !keys_in || !out) {
-        ota_err("Usage: echo64-ota build-rootfs --board cannoli|churro --profile base|techo5|full "
+        ota_err("Usage: echo64-ota build-rootfs --board cannoli|churro --profile base|full "
                 "--repo <dir> --keys-dir <dir> --out <sqfs> [--mirror URL] [--branch v3.25] "
                 "[--extra 'pkg...'] [--epoch SEC]");
         return 1;
@@ -2337,15 +2337,8 @@ static int cmd_build_rootfs(int argc, char **argv) {
     char bpkg[64];
     snprintf(bpkg, sizeof(bpkg), "echo64-board-%s", board);
     (void)sv_push(&pkgs, bpkg);
-    if (!strcmp(profile, "techo5")) {
-        static const char *T5[] = {"echo64-bluetooth", "techo5-airplay2", "techo5-librespot",
-                                   "techo5-echod", NULL};
-        for (int i = 0; T5[i]; i++)
-            (void)sv_push(&pkgs, T5[i]);
-    } else if (!strcmp(profile, "full")) {
-        static const char *FL[] = {"echo64-bluetooth", "echo64-debug",     "techo5-airplay2",
-                                   "techo5-librespot", "techo5-aec",       "techo5-tailscale",
-                                   "techo5-echod",     NULL};
+    if (!strcmp(profile, "full")) {
+        static const char *FL[] = {"echo64-bluetooth", "echo64-debug", NULL};
         for (int i = 0; FL[i]; i++)
             (void)sv_push(&pkgs, FL[i]);
     } else if (strcmp(profile, "base") != 0) {
@@ -2441,7 +2434,7 @@ static void ota_usage(void) {
             "  echo64-ota add <pkg...> [--dry-run] [--force] [--allow-nonatomic] [--reboot]\n"
             "  echo64-ota del <pkg...> [--dry-run] [--force] [--allow-nonatomic] [--reboot]\n"
             "  echo64-ota firstboot\n"
-            "  echo64-ota build-rootfs --board <cannoli|churro> --profile <base|techo5|full> ...\n");
+            "  echo64-ota build-rootfs --board <cannoli|churro> --profile <base|full> ...\n");
 }
 
 #ifndef E64_OTA_NO_MAIN

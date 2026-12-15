@@ -26,40 +26,12 @@ open-source (GPL/LGPL) licenses.
      (https://www.kernel.org/, GPL-2.0-only). `0017` was inspired by hardware
      findings in elsbrock/pinna (GPL-2.0).
 
-2. TECHO5 Streaming, Wake Word, and Helper Packages (`patches/airplay2/`, `patches/librespot/`, `aports/techo5-*`)
-   - `patches/airplay2/` (`nqptp-run-as-user.patch`, `shairport-sync-ma-format.patch`,
-     `shairport-sync-ssrc0-fallback.patch`, `shairport-sync-stdout-delay.patch`) and
-     `patches/librespot/librespot-volume-fifo.patch` are derived from the TECHO5 project
-     (https://github.com/HuskerMinion/techo5), licensed under the MIT License
-     (full license text in LICENSES/MIT).
-   - `aports/techo5-airplay2/APKBUILD` downloads and builds upstream
-     `shairport-sync` (https://github.com/mikebrady/shairport-sync, MIT/GPL),
-     `nqptp` (https://github.com/mikebrady/nqptp, GPL-2.0-only), and `FFmpeg`
-     (https://ffmpeg.org/, LGPL-2.1+ / GPL-2.0+) from their respective upstream
-     release archives (SHA-256 verified) at build time.
-   - `aports/techo5-librespot/APKBUILD` downloads and builds upstream
-     `librespot` 0.8.0 (https://github.com/librespot-org/librespot, MIT License;
-     crate SHA-256 verified) with its crates.io dependencies locked via `Cargo.lock`.
-   - `aports/techo5-models/` packages LiveKit v2 Conformer `.lkww` wake word
-     models (`alexa.lkww`, INT8 quantized) and manifests derived from the
-     LiveKit Standard Conformer architecture (Apache-2.0; full text in
-     LICENSES/Apache-2.0).
-   - `aports/techo5-aec/APKBUILD` builds `tools/aec/techo5-aec.cpp` from TECHO5
-     (GPL-3.0-only) linked against Alpine's `webrtc-audio-processing-1` (BSD-3-Clause).
-   - `aports/techo5-tailscale/APKBUILD` downloads and builds upstream
-     `tailscaled` 1.102.4 (https://github.com/tailscale/tailscale, BSD-3-Clause;
-     release archive SHA-256 verified).
-   - `aports/techo5-echod/techo5-addons.conf` is derived from TECHO5
-     (https://github.com/HuskerMinion/techo5).
-
-3. Userspace Rootfs (`aports/`, `scripts/build-image-from-apk.sh`)
+2. Userspace Rootfs (`aports/`, `scripts/build-image-from-apk.sh`)
    - Alpine packages are fetched from official Alpine Linux v3.25 `aarch64`
      mirrors (https://dl-cdn.alpinelinux.org/alpine/v3.25/) and verified
      against Alpine's official signing keys during image assembly.
-   - Companion voice-satellite daemon `echod` is part of TECHO5
-     (https://github.com/HuskerMinion/techo5, MIT License; see LICENSES/MIT).
 
-4. Trademarks
+3. Trademarks
    - Amazon and Echo are trademarks of Amazon.com, Inc. or its affiliates.
    - AirPlay is a trademark of Apple Inc.
    - This project is independent and not affiliated with or endorsed by Amazon,

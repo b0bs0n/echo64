@@ -22,7 +22,7 @@ docker run --rm \
 	"$ALPINE_IMAGE" \
 	sh -ec '
 		for board in cannoli churro; do
-			for profile in base techo5; do
+			for profile in base; do
 				TARGET_DEVICE="$board" PROFILE="$profile" /work/scripts/build-image-from-apk.sh
 			done
 		done

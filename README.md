@@ -1,6 +1,6 @@
 # echo64
 
-Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, **unified resident mic capture + in-process NEON FlushLock v2 DSP**, Alpine `apk` repository, native cross-platform USB flasher, and on-device A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**, built for [TECHO5](https://github.com/HuskerMinion/techo5).
+Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** port, **`malloc`-free ARMv8 NEON ALSA `extplug` playback DSP**, **unified resident mic capture + in-process NEON FlushLock v2 DSP**, Alpine `apk` repository, native cross-platform USB flasher, and on-device A/B OTA toolchain for MT8519 smart speakers — **Echo Dot 5th Gen (`cannoli`)** and **Echo Pop 1st Gen (`churro`)**.
 
 > **Quick Start — Installation:** See the **[Installation Guide (docs/INSTALL.md)](docs/INSTALL.md)** to flash with the zero-dependency native C11 installer ([`flasher-v0.2.0`](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.2.0) for macOS, Linux, and Windows) or migrate over Wi-Fi from 32-bit TECHO5.
 
@@ -32,7 +32,6 @@ Mainline **64-bit AArch64 Linux 6.12 LTS** + **Alpine Linux v3.25 (`aarch64`)** 
 | **ALS (`cannoli`)** | Out-of-tree IIO `drivers/iio/light/tsl2540.c` (`in_intensity{0,1}_raw`, `calibscale`, `integration_time`) | Verified |
 | **Thermal** | `mt8519-thermal` (`cpu-thermal`) with OP-TEE eFuse calibration | Verified |
 | **USB Console** | Mainline `mtu3` + `phy-mtk-tphy` CDC-ACM `/dev/ttyGS0` (unauthenticated root recovery shell) | Verified |
-| **Streaming & Voice** | AirPlay 2 + classic fallback (`techo5-shairport-sync` + `techo5-nqptp` + `shairport-sync` + `avahi`), Spotify Connect (`techo5-librespot`), pinned wake word models (`techo5-models`), 64-bit `echod`, optional `techo5-aec` & `techo5-tailscale` | Verified |
 | **Packaging & OTA** | Alpine 3.25 `apk` repo (`aports/`), on-device RAM A/B SquashFS rebuild (`echo64-ota`), atomic `UBI_IOCEBCH` LEB-3 slot switcher (`echo64-slot-ctl`) | Verified on `churro` |
 
 ### Playback DSP Architecture (`dsp/`)
@@ -63,8 +62,8 @@ The capture counterpart to `dsp/` keeps `hw:0,9` (`UL9`) open continuously insid
 
 Every push to `main` builds and publishes:
 
-- **Alpine 3.25 (`aarch64`) `apk` repository:** `https://b0bs0n.github.io/echo64/apk/v3.25` (includes all `echo64-*`, `echo64-boot-*`, `techo5-models`, `techo5-airplay2`, `techo5-librespot`, `techo5-aec`, `techo5-tailscale`, and `techo5-echod-*` packages).
-- **Rolling prebuilt flash images:** [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) — `system-{cannoli,churro}-{base,techo5}.sqfs` (~13 MiB `base`, ~38.5 MiB `techo5`), `{cannoli,churro}-612-boot-a.itb` (~11 MiB), and `SHA256SUMS`.
+- **Alpine 3.25 (`aarch64`) `apk` repository:** `https://b0bs0n.github.io/echo64/apk/v3.25` (includes all `echo64-*` and `echo64-boot-*` packages).
+- **Rolling prebuilt flash images:** [GitHub Releases (`rolling`)](https://github.com/b0bs0n/echo64/releases/tag/rolling) — `system-{cannoli,churro}-base.sqfs` (~13 MiB), `{cannoli,churro}-612-boot-a.itb` (~11 MiB), and `SHA256SUMS`.
 
 Verify downloaded release images against the public key committed in git before flashing:
 
@@ -114,21 +113,19 @@ docker run --rm --platform linux/arm64 \
   docker.io/library/alpine:3.25 \
   /work/scripts/build-boot-fit.sh all
 
-# 2. Build all echo64 & TECHO5 apk packages (use ECHO64_DEV_KEYS=1 for local dev signing)
+# 2. Build all echo64 apk packages (use ECHO64_DEV_KEYS=1 for local dev signing)
 docker run --rm --platform linux/arm64 \
   -v "$PWD":/work \
-  -v /path/to/techo5:/techo5:ro \
-  -e TECHO5_SRC=/techo5 \
   -e ECHO64_DEV_KEYS=1 \
   docker.io/library/alpine:3.25 \
   /work/scripts/build-aports.sh all
 
-# 3. Assemble flashable SquashFS images (TARGET_DEVICE=cannoli|churro, PROFILE=base|techo5|full)
+# 3. Assemble flashable SquashFS images (TARGET_DEVICE=cannoli|churro, PROFILE=base|full)
 docker run --rm --platform linux/arm64 \
   -v "$PWD":/work \
   -v "$PWD/out/apk-repo":/repo:ro \
   -e TARGET_DEVICE=cannoli \
-  -e PROFILE=techo5 \
+  -e PROFILE=base \
   -e LOCAL_APK_REPO=/repo/v3.25 \
   -e TRUST_KEYS_DIR=/repo/keys \
   docker.io/library/alpine:3.25 \
@@ -154,7 +151,7 @@ See [aports/README.md](aports/README.md) for package inventory, release signing/
 
 ## Layout & License
 
-- `aports/`, `flasher/`, `keys/`, `configs/`, `dts/`, `dsp/`, `mic/`, `patches/mt8519-612/` (0001–0020 + drivers), `patches/airplay2/`, `patches/librespot/`, `scripts/`, `docs/` (`INSTALL.md`, `DEV-WORKFLOW.md`).
+- `aports/`, `flasher/`, `keys/`, `configs/`, `dts/`, `dsp/`, `mic/`, `patches/mt8519-612/` (0001–0021 + drivers), `scripts/`, `docs/` (`INSTALL.md`, `DEV-WORKFLOW.md`).
 - Licensed under **GPL-2.0-only** ([LICENSE](LICENSE)); third-party notices in [NOTICE](NOTICE), [LICENSES/MIT](LICENSES/MIT), and [LICENSES/Apache-2.0](LICENSES/Apache-2.0).
 
 *Amazon, Echo, Echo Dot, Echo Pop, and Alexa are trademarks of Amazon.com, Inc. or its affiliates. MediaTek is a trademark of MediaTek Inc. Independent community project, not affiliated with or endorsed by Amazon or MediaTek.*
