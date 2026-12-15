@@ -697,7 +697,20 @@ static int run_cmd_sync(char *const argv[], const char *log_file, int timeout_ms
 			return -1;
 		if (timeout_ms > 0 && mono_ms() >= deadline) {
 			kill(pid, SIGKILL);
-			while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+			/*
+			 * Reap briefly without blocking indefinitely: a child
+			 * stuck in uninterruptible sleep (D state, e.g. on an
+			 * SDIO/MCU timeout) ignores SIGKILL until the kernel
+			 * returns. Returning lets PID 1 keep petting the
+			 * watchdog and bring up /dev/ttyGS0; the main loop's
+			 * waitpid(-1, WNOHANG) reaps it once it unwinds.
+			 */
+			for (int i = 0; i < 10; i++) {
+				if (waitpid(pid, NULL, WNOHANG) != 0)
+					break;
+				struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+				nanosleep(&ts, NULL);
+			}
 			return -1;
 		}
 		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
@@ -1432,32 +1445,10 @@ int main(int argc, char **argv)
 			}
 		}
 
-		/* Non-blocking wlan0 initialization once mt7663s registers the netdev. */
-		if (!wlan_init_done && access("/sys/class/net/wlan0", F_OK) == 0) {
-			if (wifi_mac[0]) {
-				char *down[] = { "ip", "link", "set", "wlan0", "down", NULL };
-				char *addr[] = { "ip", "link", "set", "dev", "wlan0", "address", wifi_mac, NULL };
-				(void)run_cmd_sync(down, NULL, 2000);
-				(void)run_cmd_sync(addr, NULL, 2000);
-			}
-			{
-				char *up_cmd[] = { "ip", "link", "set", "wlan0", "up", NULL };
-				char *ps_cmd[] = { "iw", "dev", "wlan0", "set", "power_save", "off", NULL };
-				(void)run_cmd_sync(up_cmd, NULL, 2000);
-				(void)run_cmd_sync(ps_cmd, NULL, 2000);
-			}
-			if (access("/etc/wpa_supplicant/wpa_supplicant.conf", R_OK) == 0) {
-				if (idx_wpa >= 0)
-					daemons[idx_wpa].enabled = true;
-				if (idx_dhcp >= 0)
-					daemons[idx_dhcp].enabled = true;
-			}
-			wlan_init_done = true;
-		} else if (!wlan_init_done && up > 15) {
-			wlan_init_done = true;
-		}
-
-		/* Activate console login shell once USB CDC-ACM /dev/ttyGS0 settles. */
+		/*
+		 * Activate console login shell before wlan0 bring-up so a
+		 * wedged wireless driver never blocks USB serial recovery.
+		 */
 		if (!console_init_done && (is_chardev("/dev/ttyGS0") || up >= 2)) {
 			if (idx_console >= 0) {
 				if (is_chardev("/dev/ttyGS0")) {
@@ -1472,8 +1463,35 @@ int main(int argc, char **argv)
 						 sizeof(daemons[idx_console].tty_dev), "/dev/ttyGS0");
 				}
 				daemons[idx_console].enabled = true;
+				if (daemon_ready_to_spawn(&daemons[idx_console], now))
+					spawn_daemon(&daemons[idx_console]);
 			}
 			console_init_done = true;
+		}
+
+		/* Non-blocking wlan0 initialization once mt7663s registers the netdev. */
+		if (!wlan_init_done && access("/sys/class/net/wlan0", F_OK) == 0) {
+			if (wifi_mac[0]) {
+				char *down[] = { "ip", "link", "set", "wlan0", "down", NULL };
+				char *addr[] = { "ip", "link", "set", "dev", "wlan0", "address", wifi_mac, NULL };
+				(void)run_cmd_sync(down, NULL, 2000);
+				(void)run_cmd_sync(addr, NULL, 2000);
+			}
+			{
+				char *up_cmd[] = { "ip", "link", "set", "wlan0", "up", NULL };
+				char *ps_cmd[] = { "iw", "dev", "wlan0", "set", "power_save", "off", NULL };
+				if (run_cmd_sync(up_cmd, NULL, 2000) == 0)
+					(void)run_cmd_sync(ps_cmd, NULL, 2000);
+			}
+			if (access("/etc/wpa_supplicant/wpa_supplicant.conf", R_OK) == 0) {
+				if (idx_wpa >= 0)
+					daemons[idx_wpa].enabled = true;
+				if (idx_dhcp >= 0)
+					daemons[idx_dhcp].enabled = true;
+			}
+			wlan_init_done = true;
+		} else if (!wlan_init_done && up > 15) {
+			wlan_init_done = true;
 		}
 
 		/* Trigger NTP sync and first-boot OTA convergence once default route is live. */
