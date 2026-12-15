@@ -40,12 +40,10 @@ open-source (GPL/LGPL) licenses.
    - `aports/techo5-librespot/APKBUILD` downloads and builds upstream
      `librespot` 0.8.0 (https://github.com/librespot-org/librespot, MIT License;
      crate SHA-256 verified) with its crates.io dependencies locked via `Cargo.lock`.
-   - `aports/techo5-models/APKBUILD` downloads pinned microWakeWord v2 models
-     (SHA-256 verified): `okay_nabu`, `hey_jarvis`, `hey_mycroft`, and `alexa`
-     from `esphome/micro-wake-word-models` (Apache-2.0; full text in
-     LICENSES/Apache-2.0), and `computer`, `jarvis`, `hey_friday`, `glados`,
-     `hal`, `marvin`, and `home_assistant` from
-     `fwartner/home-assistant-wakewords-collection` (MIT License).
+   - `aports/techo5-models/` packages LiveKit v2 Conformer `.lkww` wake word
+     models (`alexa.lkww`, INT8 quantized) and manifests derived from the
+     LiveKit Standard Conformer architecture (Apache-2.0; full text in
+     LICENSES/Apache-2.0).
    - `aports/techo5-aec/APKBUILD` builds `tools/aec/techo5-aec.cpp` from TECHO5
      (GPL-3.0-only) linked against Alpine's `webrtc-audio-processing-1` (BSD-3-Clause).
    - `aports/techo5-tailscale/APKBUILD` downloads and builds upstream

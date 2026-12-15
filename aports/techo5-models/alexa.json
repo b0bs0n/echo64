@@ -1,0 +1,9 @@
+{
+  "type": "livekit",
+  "wake_word": "Alexa",
+  "model": "alexa.lkww",
+  "trained_languages": [
+    "en",
+    "de"
+  ]
+}

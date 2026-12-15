@@ -14,7 +14,7 @@ Native `aarch64` Alpine Linux 3.25 `APKBUILD` recipes for composing `echo64` Squ
 | `echo64-board` (`-cannoli`, `-churro`) | Mutually exclusive board profiles pulling `echo64-base`, board DSP (`40-echo64-dsp.conf`), `echo64-mic` (`41-echo64-mic.conf`), and installing `/etc/alsa/conf.d/50-echo64.conf` (`asym` default routing). |
 | `echo64-bluetooth` | Optional Bluetooth A2DP speaker stack (`bluez`, `bluez-btmgmt`, `bluez-alsa`, `dbus`), `/data` persistence symlinks, and supervised `10-bluetoothd.conf` / `15-bluealsad.conf`. |
 | `echo64-debug` | Optional diagnostics metapackage (`bluez-btmon`, `htop`, `nano`, `curl`, `less`, `file`, `i2c-tools`, `usbutils`, `fastfetch`). |
-| `techo5-models` | Pinned microWakeWord v2 wake word models and manifests (11 words, SHA-256 verified) under `/usr/share/techo5/models/` + first-boot seeding hook (`25-techo5-models.sh`). |
+| `techo5-models` | LiveKit v2 Conformer `.lkww` wake word models and manifests (SHA-256 verified) under `/usr/share/techo5/models/` + boot sync hook (`25-techo5-models.sh`). |
 | `techo5-airplay2` | AirPlay 2 `techo5-shairport-sync` 5.6.3 (static minimal FFmpeg ALAC/AAC) + `techo5-nqptp` 1.2.9 (SHM ABI verified) + classic `shairport-sync` fallback + `dbus`/`avahi` + `streaming`/`inet` user/group + `/usr/local/bin/techo5-*` symlinks. |
 | `techo5-librespot` | Spotify Connect `techo5-librespot` 0.8.0 (with `--volume-fifo` patch, pure-Rust Avahi + rustls) + `dbus`/`avahi` + `streaming`/`inet` user/group + `/usr/local/bin/techo5-librespot` symlink. |
 | `techo5-aec` | Optional WebRTC AudioProcessing echo canceller helper (`techo5-aec`, linked against Alpine's `webrtc-audio-processing-1`) + `/usr/local/bin/techo5-aec` symlink. |
