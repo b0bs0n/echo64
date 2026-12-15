@@ -45,3 +45,4 @@ directory, after copying the drop-in files):
 | `0018-asoc-tlv320adcx140-adc5120-and-tdm-slot-mask.patch` | Add `ti,tlv320adc5120` compatible, 16/32 kHz rates, and arbitrary `tx_mask` TDM slot assignment in `tlv320adcx140` |
 | `0019-pwm-mediatek-add-mt8519-support.patch` | Add `mediatek,mt8519-pwm` (7 channels, v2 register offsets) to `pwm-mediatek` |
 | `0020-asoc-tas5805m-optional-pdn-pvdd-and-mono-mini.patch` | Support optional `pvdd-supply`/`pdn-gpios` and built-in `ti,mono-mini` PBTL bypass init + digital volume in `tas5805m` |
+| `0021-wifi-mt76-mt7615-mt7663-gen4m-csi.patch` | Auto-detect MT7663 gen4m (`7663mp*`) N9 firmware (`sta_update_ops`, V3 WTBL=32, `MT_DMA_RCFR0`, `minstrel_ht` `FIX_RATE` for 1×1 WF1) and expose `/dev/mt76_csi` 256-frame ring buffer (1072 B parsed I/Q frames, `ktime_get_ns()`, `read()`/`poll()`/`write()` control, promiscuous multi-TA mesh option) |
