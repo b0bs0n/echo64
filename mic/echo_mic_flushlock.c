@@ -10,10 +10,14 @@
  *   2. 4x COLA zero-padded STFT (W=640, N=1024, H=160): 30 ms algorithmic latency,
  *      15.625 Hz bin spacing, and 24 ms linear-convolution guard band.
  *   3. Hammerstein + Kalman PBFDAF NL-AEC (N=512, B=160, 250 ms linear + 10 ms NL tail):
- *      - Centered quadratic (r^2) and projected cubic (2*r^3) terms use the unfiltered reference.
+ *      - Centered quadratic (r^2) and board-tuned odd nonlinear basis (tanh(2*r) on churro,
+ *        projected 2*r^3 on cannoli) using the unfiltered reference.
  *      - Scale-invariant covariance floors with 5-block loud-echo acoustic-coupling prior seeding.
- *   4. Shared WNG-bounded 6x6 2-tap (40 ms lag) WPD MVDR scan/target beamformers.
- *   5. Closed-form 3x3 Cholesky Whitened Capon DOA + continuous exponential directional focus.
+ *   4. Shared WNG-bounded WPD MVDR scan/target beamformers (3-tap [0,2,4] on churro,
+ *      2-tap [0,4] on cannoli) with noise-quotient residual echo estimation.
+ *   5. 4-beam cardinal (0, 2, 4, 6) LiveKit v2 Conformer wake detection with 75/25 top-2 logit
+ *      fusion, quiet-idle 1-Conformer fast path, and decoupled 0.65 s causal ref veto.
+ *   6. Closed-form 3x3 Cholesky Whitened Capon DOA + continuous exponential directional focus.
  */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
@@ -44,10 +48,13 @@
 #define FL_DOA_BINS   (FL_DOA_HI - FL_DOA_LO + 1)
 #define FL_DOA_GRID   72 /* 5 deg grid */
 
-#define FL_BEAMS      8                        /* 8 fixed scan azimuths (45 deg spacing) */
-#define FL_WPD_TAPS   2
-#define FL_WPD_LAG    4                        /* 40 ms (= FL_WIN, strictly past direct path) */
-#define FL_WPD_DIM    (MAX_MICS * FL_WPD_TAPS) /* 6 (3 mics x 2 taps, 4+2 NEON) */
+#define FL_BEAMS        8                            /* 8 fixed scan azimuths (45 deg spacing) */
+#define FL_WAKE_BEAMS   4                            /* 4 cardinal wake beams (0, 2, 4, 6) */
+#define FL_WPD_MAX_TAPS 3                            /* churro: 3 taps [0,2,4]; cannoli: 2 [0,4] */
+#define FL_WPD_LAG      4                            /* 40 ms max lag (= FL_WIN, past direct path) */
+#define FL_WPD_MAX_DIM  (MAX_MICS * FL_WPD_MAX_TAPS) /* 9 max (6 on cannoli, 9 on churro) */
+
+static const int k_fl_wake_beams[FL_WAKE_BEAMS] = {0, 2, 4, 6};
 
 #define FL_AEC_N      512
 #define FL_AEC_K      (FL_AEC_N / 2 + 1) /* 257 */
@@ -136,9 +143,9 @@ static void fl_diffuse_coherence(const FLGeometry *g, const double *freqs, int n
     }
 }
 
-/* ---- Compact NEON Hermitian Cholesky & 6-dim SIMD kernels (zero Jacobi eigh) ---- */
+/* ---- Compact NEON Hermitian Cholesky & WPD SIMD kernels (zero Jacobi eigh) ---- */
 static int fl_cholesky_invd(int n, const c64 *A, c64 *L, real_t *inv_diag) {
-    real_t id_local[FL_WPD_DIM];
+    real_t id_local[FL_WPD_MAX_DIM];
     real_t *id = inv_diag ? inv_diag : id_local;
     for (int i = 0; i < n; i++) {
         c64 *Li = L + i * n;
@@ -185,7 +192,7 @@ static int fl_cholesky_invd(int n, const c64 *A, c64 *L, real_t *inv_diag) {
 }
 
 static void fl_solve_basis_cols(int K, int M, const c64 *L, const real_t *inv_diag, c64 *U_cols) {
-    c64 y[FL_WPD_DIM];
+    c64 y[FL_WPD_MAX_DIM];
     for (int m = 0; m < M; m++) {
         for (int k = 0; k < m; k++) {
             y[k].r = 0.0f;
@@ -236,31 +243,46 @@ static inline double fl_quad_herm_lower(int K, const c64 *R, const c64 *w) {
     return (double)acc;
 }
 
-static inline c64 fl_dot6_conj_a(const c64 w[FL_WPD_DIM], const c64 x[FL_WPD_DIM]) {
-#if FL_NEON_F32 && (FL_WPD_DIM == 6)
-    const float *wf = &w[0].r, *xf = &x[0].r;
-    float32x4x2_t w0 = vld2q_f32(wf), x0 = vld2q_f32(xf);
-    float32x2x2_t w1 = vld2_f32(wf + 8), x1 = vld2_f32(xf + 8);
-    float32x4_t ar = vmlaq_f32(vmulq_f32(w0.val[0], x0.val[0]), w0.val[1], x0.val[1]);
-    float32x4_t ai = vmlsq_f32(vmulq_f32(w0.val[0], x0.val[1]), w0.val[1], x0.val[0]);
-    float32x2_t r2 = vadd_f32(vget_low_f32(ar), vget_high_f32(ar));
-    float32x2_t i2 = vadd_f32(vget_low_f32(ai), vget_high_f32(ai));
-    r2 = vmla_f32(vmla_f32(r2, w1.val[0], x1.val[0]), w1.val[1], x1.val[1]);
-    i2 = vmls_f32(vmla_f32(i2, w1.val[0], x1.val[1]), w1.val[1], x1.val[0]);
-    c64 z = {vget_lane_f32(r2, 0) + vget_lane_f32(r2, 1),
-             vget_lane_f32(i2, 0) + vget_lane_f32(i2, 1)};
-    return z;
-#else
+static inline c64 fl_dot_wpd_conj_a(int K, const c64 *w, const c64 *x) {
+#if FL_NEON_F32
+    if (K == 6) {
+        const float *wf = &w[0].r, *xf = &x[0].r;
+        float32x4x2_t w0 = vld2q_f32(wf), x0 = vld2q_f32(xf);
+        float32x2x2_t w1 = vld2_f32(wf + 8), x1 = vld2_f32(xf + 8);
+        float32x4_t ar = vmlaq_f32(vmulq_f32(w0.val[0], x0.val[0]), w0.val[1], x0.val[1]);
+        float32x4_t ai = vmlsq_f32(vmulq_f32(w0.val[0], x0.val[1]), w0.val[1], x0.val[0]);
+        float32x2_t r2 = vadd_f32(vget_low_f32(ar), vget_high_f32(ar));
+        float32x2_t i2 = vadd_f32(vget_low_f32(ai), vget_high_f32(ai));
+        r2 = vmla_f32(vmla_f32(r2, w1.val[0], x1.val[0]), w1.val[1], x1.val[1]);
+        i2 = vmls_f32(vmla_f32(i2, w1.val[0], x1.val[1]), w1.val[1], x1.val[0]);
+        c64 z = {vget_lane_f32(r2, 0) + vget_lane_f32(r2, 1),
+                 vget_lane_f32(i2, 0) + vget_lane_f32(i2, 1)};
+        return z;
+    }
+    if (K == 9) {
+        const float *wf = &w[0].r, *xf = &x[0].r;
+        float32x4x2_t w0 = vld2q_f32(wf), x0 = vld2q_f32(xf);
+        float32x4x2_t w1 = vld2q_f32(wf + 8), x1 = vld2q_f32(xf + 8);
+        float32x4_t ar = vmlaq_f32(vmulq_f32(w0.val[0], x0.val[0]), w0.val[1], x0.val[1]);
+        float32x4_t ai = vmlsq_f32(vmulq_f32(w0.val[0], x0.val[1]), w0.val[1], x0.val[0]);
+        ar = vmlaq_f32(vmlaq_f32(ar, w1.val[0], x1.val[0]), w1.val[1], x1.val[1]);
+        ai = vmlsq_f32(vmlaq_f32(ai, w1.val[0], x1.val[1]), w1.val[1], x1.val[0]);
+        float32x2_t r2 = vadd_f32(vget_low_f32(ar), vget_high_f32(ar));
+        float32x2_t i2 = vadd_f32(vget_low_f32(ai), vget_high_f32(ai));
+        c64 z = {vget_lane_f32(r2, 0) + vget_lane_f32(r2, 1) + w[8].r * x[8].r + w[8].i * x[8].i,
+                 vget_lane_f32(i2, 0) + vget_lane_f32(i2, 1) + w[8].r * x[8].i - w[8].i * x[8].r};
+        return z;
+    }
+#endif
     c64 z = c64_make(0.0, 0.0);
-    for (int k = 0; k < FL_WPD_DIM; k++)
+    for (int k = 0; k < K; k++)
         z = c64_add(z, c64_mul_conj_a(w[k], x[k]));
     return z;
-#endif
 }
 
-static inline void fl_rank1_lower6(c64 *R, const c64 y[FL_WPD_DIM], real_t aw, real_t step) {
-    for (int i = 0; i < FL_WPD_DIM; i++) {
-        c64 *row = R + i * FL_WPD_DIM;
+static inline void fl_rank1_lower(int K, c64 *R, const c64 *y, real_t aw, real_t step) {
+    for (int i = 0; i < K; i++) {
+        c64 *row = R + i * K;
         real_t yir = y[i].r * step, yii = y[i].i * step;
         for (int j = 0; j <= i; j++) {
             row[j].r = row[j].r * aw + (yir * y[j].r + yii * y[j].i);
@@ -447,6 +469,7 @@ typedef struct {
     double y_pwr[MAX_MICS];
     bool use_shad;
     bool p_seeded;
+    bool nl_tanh; /* true on churro (soft-clipping tanh(2r)), false on cannoli (2r^3) */
     int seed_cnt;
     double seed_y;
     double seed_x;
@@ -506,8 +529,9 @@ static void fl_aec_reset(FLAEC *a) {
     a->silent_blks = FL_AEC_PLIN + 4;
 }
 
-static void fl_aec_init(FLAEC *a) {
+static void fl_aec_init(FLAEC *a, bool nl_tanh) {
     memset(a, 0, sizeof(*a));
+    a->nl_tanh = nl_tanh;
     rfft_init(&a->fft, FL_AEC_N);
     fl_aec_reset(a);
 }
@@ -538,7 +562,7 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
     for (int i = 0; i < FL_HOP; i++) {
         double r = clamp_d(ref[i], -1.0, 1.0);
         double re = r * r;
-        double ro = 2.0 * r * re;
+        double ro = a->nl_tanh ? tanh(2.0 * r) : (2.0 * r * re);
         m_ev += re;
         m_or += ro * r;
         m_r2 += re;
@@ -786,15 +810,16 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
     }
 }
 
-/* ---- Per-slot LiveKit v2 Conformer wake state ---- */
+/* ---- Per-slot LiveKit v2 Conformer wake state (4 cardinal beams + playback ref) ---- */
 typedef struct {
     LKModel *model;
-    LKCoreState *state;
+    LKCoreState *states[FL_WAKE_BEAMS];
     LKCoreState *ref_state;
     uint32_t loaded_gen;
     uint32_t err_gen;
     bool model_err;
     bool was_active;
+    bool states_synced; /* true when states[0..3] are identical (steady quiet idle) */
     float last_score;
     bool rearmed;
     int64_t last_trig_sample;
@@ -803,6 +828,7 @@ typedef struct {
 
 /* ---- Unified Single-Struct Synchronous Engine State ---- */
 typedef struct {
+    uint32_t board_id;
     FLGeometry geom;
     RealFFTPlan fft1024;
     double freqs[FL_BINS];
@@ -817,7 +843,9 @@ typedef struct {
     int sb_f0, sb_f1;
     int doa_f0, doa_f1;
     int omni_ref_mic;
-    int wpd_lags[FL_WPD_TAPS];
+    int wpd_taps;
+    int wpd_dim;
+    int wpd_lags[FL_WPD_MAX_TAPS];
 
     FLHPF2 hp_mics;
     FLHPF2 hp_ref;
@@ -836,9 +864,9 @@ typedef struct {
     int ring_ptr;
     int64_t hop_count;
 
-    c64 R_cov[FL_BINS][FL_WPD_DIM * FL_WPD_DIM];
-    c64 W_tar[FL_BINS][FL_WPD_DIM];
-    c64 W_scan[FL_BINS][FL_BEAMS][FL_WPD_DIM];
+    c64 R_cov[FL_BINS][FL_WPD_MAX_DIM * FL_WPD_MAX_DIM];
+    c64 W_tar[FL_BINS][FL_WPD_MAX_DIM];
+    c64 W_scan[FL_BINS][FL_BEAMS][FL_WPD_MAX_DIM];
     int64_t bg_updates;
     int64_t bg_elev_hops;
 
@@ -848,6 +876,8 @@ typedef struct {
 
     double echo_ema[FL_BINS];
     double scan_res[FL_BINS][FL_BEAMS];
+    double scan_res_num[FL_BINS][FL_BEAMS];
+    double scan_res_den[FL_BINS];
     double tar_res[FL_BINS];
     double tar_gain_sm[FL_BINS];
     int64_t echo_updates;
@@ -863,27 +893,28 @@ typedef struct {
     double ref_rms_ema;
     int ref_hold_samples;
 
-    /* Shared wake frontend + multi-slot LiveKit v2 Conformer bank */
+    /* Shared 4-beam wake frontend + multi-slot LiveKit v2 Conformer bank */
     LKScratch lk_scratch;
     FLWakeSlot slots[ECHO_MIC_WAKE_SLOTS];
-    FLAGC lk_agc;
+    FLAGC lk_agc4[FL_WAKE_BEAMS];
 #define FL_SEL_FLOOR_LEN 150 /* 1.5 s sliding minimum noise-floor window at 10 ms hops */
     struct {
         double p_fast[FL_BEAMS];
         double p_slow[FL_BEAMS];
         double floor_ring[FL_BEAMS][FL_SEL_FLOOR_LEN];
         double snr_sm[FL_BEAMS];
-        double w_sm[FL_BEAMS];
-        real_t wake_ola[FL_WIN];
-        FLHPF2 hp_wake;
+        real_t wake_ola[FL_WAKE_BEAMS][FL_WIN];
+        FLHPF2 hp_wake[FL_WAKE_BEAMS];
         int ring_pos;
         int ring_filled;
         int cur_beam;
         int hold_hops;
         double rho_sm;
     } lk_sel;
-    float lk_pcm[LK_CHUNK];
+    float lk_pcm4[FL_WAKE_BEAMS][LK_CHUNK];
     int lk_pcm_fill;
+    bool lk_chunk_quiet;
+    int lk_quiet_chunks;
     float lk_ref_pcm[LK_CHUNK];
     int lk_ref_tail_hops;
 
@@ -954,10 +985,11 @@ static double fl_whitened_capon_doa(const FLEngine *e, bool use_ring_win, int wi
             idxs[k] = fl_ring_idx(e->ring_ptr - 1 - margin - k);
 
         if (n_use >= 6 && win_beam >= 0 && win_beam < FL_BEAMS) {
+            const int K = e->wpd_dim;
             double bg_bp[FL_BINS];
             for (int f = e->sb_f0; f < e->sb_f1; f++)
                 bg_bp[f] =
-                    fmax(fl_quad_herm_lower(FL_WPD_DIM, e->R_cov[f], e->W_scan[f][win_beam]), 0.0) +
+                    fmax(fl_quad_herm_lower(K, e->R_cov[f], e->W_scan[f][win_beam]), 0.0) +
                     1e-15;
             int pos_cnt = 0;
             double w_sum = 0.0;
@@ -965,13 +997,13 @@ static double fl_whitened_capon_doa(const FLEngine *e, bool use_ring_win, int wi
             for (int ti = 0; ti < n_use; ti++) {
                 double snr_s = 0.0;
                 for (int f = e->sb_f0; f < e->sb_f1; f++) {
-                    c64 st[FL_WPD_DIM];
-                    for (int t = 0; t < FL_WPD_TAPS; t++) {
+                    c64 st[FL_WPD_MAX_DIM];
+                    for (int t = 0; t < e->wpd_taps; t++) {
                         const c64 *src = e->Y_ring[fl_ring_idx(idxs[ti] - e->wpd_lags[t])][f];
                         for (int m = 0; m < MAX_MICS; m++)
                             st[t * MAX_MICS + m] = src[m];
                     }
-                    c64 zb = fl_dot6_conj_a(e->W_scan[f][win_beam], st);
+                    c64 zb = fl_dot_wpd_conj_a(K, e->W_scan[f][win_beam], st);
                     snr_s += (double)c64_abs2(zb) / bg_bp[f];
                 }
                 double fsnr = snr_s / (double)n_sb;
@@ -1126,10 +1158,10 @@ static double fl_whitened_capon_doa(const FLEngine *e, bool use_ring_win, int wi
 }
 
 /* Prepare regularized lower-triangular covariance R_base and initial diagonal loading for bin f. */
-static void fl_cov_prep_bin(const c64 *R_in, const c64 *gamma_diff, double diag_reg,
-                            c64 R_base[FL_WPD_DIM * FL_WPD_DIM], real_t bdiag[FL_WPD_DIM],
-                            double *tr_out, double *extra_out) {
-    const int K = FL_WPD_DIM, M = MAX_MICS;
+static void fl_cov_prep_bin(int K, const c64 *R_in, const c64 *gamma_diff, double diag_reg,
+                            c64 R_base[FL_WPD_MAX_DIM * FL_WPD_MAX_DIM],
+                            real_t bdiag[FL_WPD_MAX_DIM], double *tr_out, double *extra_out) {
+    const int M = MAX_MICS;
     double tr = 0.0;
     for (int i = 0; i < K; i++) {
         for (int j = 0; j <= i; j++)
@@ -1169,13 +1201,13 @@ static void fl_cov_prep_bin(const c64 *R_in, const c64 *gamma_diff, double diag_
     *extra_out = diag_reg + 0.50 * u_iso * u_iso;
 }
 
-static bool fl_apply_basis_beams(const c64 U_cols[MAX_MICS * FL_WPD_DIM], int n_beams,
+static bool fl_apply_basis_beams(int K, const c64 U_cols[MAX_MICS * FL_WPD_MAX_DIM], int n_beams,
                                  const c64 (*D_in)[MAX_MICS], double max_norm2_lim,
-                                 c64 (*W_out)[FL_WPD_DIM]) {
-    const int K = FL_WPD_DIM, M = MAX_MICS;
+                                 c64 (*W_out)[FL_WPD_MAX_DIM]) {
+    const int M = MAX_MICS;
     for (int b = 0; b < n_beams; b++) {
         const c64 *db = D_in[b];
-        c64 v[FL_WPD_DIM];
+        c64 v[FL_WPD_MAX_DIM];
         for (int k = 0; k < K; k++) {
             real_t vr = 0.0f, vi = 0.0f;
             for (int m = 0; m < M; m++) {
@@ -1202,11 +1234,12 @@ static bool fl_apply_basis_beams(const c64 U_cols[MAX_MICS * FL_WPD_DIM], int n_
     return true;
 }
 
-static void fl_das_fallback(int n_beams, const c64 (*D_in)[MAX_MICS], c64 (*W_out)[FL_WPD_DIM]) {
+static void fl_das_fallback(int K, int n_beams, const c64 (*D_in)[MAX_MICS],
+                            c64 (*W_out)[FL_WPD_MAX_DIM]) {
     for (int b = 0; b < n_beams; b++) {
         for (int m = 0; m < MAX_MICS; m++)
             W_out[b][m] = c64_scale(D_in[b][m], 1.0 / (double)MAX_MICS);
-        for (int k = MAX_MICS; k < FL_WPD_DIM; k++)
+        for (int k = MAX_MICS; k < K; k++)
             W_out[b][k] = c64_make(0.0, 0.0);
     }
 }
@@ -1220,21 +1253,21 @@ static void fl_build_tar_sv(const FLEngine *e, double rho, int f, c64 d_eff[MAX_
 
 /* Factor R_cov[f] once per bin and solve requested beam sets (scan and/or target) from it. */
 static void fl_update_weights(FLEngine *e, bool do_scan) {
-    const int K = FL_WPD_DIM, M = MAX_MICS;
+    const int K = e->wpd_dim, M = MAX_MICS;
     double f_mag = hypot(e->focus_x, e->focus_y);
     double rho = clamp_d(e->wake_hold > f_mag ? e->wake_hold : f_mag, 0.0, 1.0);
     for (int f = 0; f < FL_BINS; f++) {
         c64 d_eff[MAX_MICS];
         fl_build_tar_sv(e, rho, f, d_eff);
 
-        c64 R_base[FL_WPD_DIM * FL_WPD_DIM];
-        real_t bdiag[FL_WPD_DIM];
+        c64 R_base[FL_WPD_MAX_DIM * FL_WPD_MAX_DIM];
+        real_t bdiag[FL_WPD_MAX_DIM];
         double tr = 0.0, extra = 0.0;
-        fl_cov_prep_bin(e->R_cov[f], e->gamma_diff[f], FL_DIAG_REG, R_base, bdiag, &tr, &extra);
+        fl_cov_prep_bin(K, e->R_cov[f], e->gamma_diff[f], FL_DIAG_REG, R_base, bdiag, &tr, &extra);
 
-        c64 L[FL_WPD_DIM * FL_WPD_DIM];
-        c64 U_cols[MAX_MICS * FL_WPD_DIM];
-        real_t inv_d[FL_WPD_DIM];
+        c64 L[FL_WPD_MAX_DIM * FL_WPD_MAX_DIM];
+        c64 U_cols[MAX_MICS * FL_WPD_MAX_DIM];
+        real_t inv_d[FL_WPD_MAX_DIM];
         bool done_scan = !do_scan, done_tar = false;
         for (int att = 0; att <= 5; att++) {
             for (int i = 0; i < K; i++) {
@@ -1244,22 +1277,22 @@ static void fl_update_weights(FLEngine *e, bool do_scan) {
             if (fl_cholesky_invd(K, R_base, L, inv_d) == 0) {
                 fl_solve_basis_cols(K, M, L, inv_d, U_cols);
                 if (!done_scan)
-                    done_scan = fl_apply_basis_beams(U_cols, FL_BEAMS, e->D_scan[f],
+                    done_scan = fl_apply_basis_beams(K, U_cols, FL_BEAMS, e->D_scan[f],
                                                      e->max_norm2_scan[f], e->W_scan[f]);
                 if (!done_tar)
-                    done_tar = fl_apply_basis_beams(U_cols, 1, (const c64(*)[MAX_MICS]) & d_eff,
+                    done_tar = fl_apply_basis_beams(K, U_cols, 1, (const c64(*)[MAX_MICS]) & d_eff,
                                                     e->max_norm2[f],
-                                                    (c64(*)[FL_WPD_DIM]) & e->W_tar[f]);
+                                                    (c64(*)[FL_WPD_MAX_DIM]) & e->W_tar[f]);
                 if (done_scan && done_tar)
                     break;
             }
             extra *= 3.5;
         }
         if (!done_scan)
-            fl_das_fallback(FL_BEAMS, e->D_scan[f], e->W_scan[f]);
+            fl_das_fallback(K, FL_BEAMS, e->D_scan[f], e->W_scan[f]);
         if (!done_tar)
-            fl_das_fallback(1, (const c64(*)[MAX_MICS]) & d_eff,
-                            (c64(*)[FL_WPD_DIM]) & e->W_tar[f]);
+            fl_das_fallback(K, 1, (const c64(*)[MAX_MICS]) & d_eff,
+                            (c64(*)[FL_WPD_MAX_DIM]) & e->W_tar[f]);
     }
 }
 
@@ -1272,11 +1305,11 @@ static void fl_lk_sel_reset(FLEngine *e) {
         e->lk_sel.p_fast[b] = 1e-10;
         e->lk_sel.p_slow[b] = 1e-10;
         e->lk_sel.snr_sm[b] = 1.0;
-        e->lk_sel.w_sm[b] = (b == 0) ? 1.0 : 0.0;
         for (int k = 0; k < FL_SEL_FLOOR_LEN; k++)
             e->lk_sel.floor_ring[b][k] = 1e-10;
     }
-    fl_hpf_init(&e->lk_sel.hp_wake, 115.0, 1);
+    for (int k = 0; k < FL_WAKE_BEAMS; k++)
+        fl_hpf_init(&e->lk_sel.hp_wake[k], 115.0, 1);
 }
 
 static inline double fl_scan_res_raw(const FLEngine *e, int f, int b, c64 z) {
@@ -1287,20 +1320,20 @@ static inline double fl_scan_res_raw(const FLEngine *e, int f, int b, c64 z) {
     return fl + (1.0 - fl) * zp / (zp + phi_r);
 }
 
-static inline c64 fl_eval_scan_beam_bin(const FLEngine *e, const int tap_idx[FL_WPD_TAPS], int b,
-                                        int f) {
-    c64 yc[FL_WPD_DIM];
-    for (int t = 0; t < FL_WPD_TAPS; t++) {
+static inline c64 fl_eval_scan_beam_bin(const FLEngine *e, const int tap_idx[FL_WPD_MAX_TAPS],
+                                        int b, int f) {
+    c64 yc[FL_WPD_MAX_DIM];
+    for (int t = 0; t < e->wpd_taps; t++) {
         const c64 *ys = e->Y_ring[tap_idx[t]][f];
         for (int m = 0; m < MAX_MICS; m++)
             yc[t * MAX_MICS + m] = ys[m];
     }
-    return fl_dot6_conj_a(e->W_scan[f][b], yc);
+    return fl_dot_wpd_conj_a(e->wpd_dim, e->W_scan[f][b], yc);
 }
 
 /* Fill out-of-band bins [0, sb_f0) and [sb_f1, FL_BINS) for one active scan beam lazily (bit-exact). */
 static void fl_lk_fill_beam_oob(const FLEngine *e, c64 z_beam[FL_BINS],
-                                const int tap_idx[FL_WPD_TAPS], int b, bool echo_res_on,
+                                const int tap_idx[FL_WPD_MAX_TAPS], int b, bool echo_res_on,
                                 const double gr_lo[2], const double gr_hi[2]) {
     const int f0 = e->sb_f0;
     const int f1 = e->sb_f1;
@@ -1344,16 +1377,15 @@ static void fl_lk_fill_beam_oob(const FLEngine *e, c64 z_beam[FL_BINS],
 }
 
 /*
- * STFT SNR beam selector for the single-Conformer wake stream.
- * Ranks the 8 post-RES WPD MVDR scan beams by speech-band SNR over a 1.5 s sliding
- * minimum floor, lazily evaluates out-of-band bins only for beams with nonzero weight
- * in the winning beam's local 3-beam neighborhood (0 in quiet idle, 1 in steady speech),
- * and blends smoothly with the reference omni mic in quiet idle rooms.
+ * 4-beam cardinal wake frontend: tracks speech/playback activity to blend smoothly with the
+ * omni mic in quiet idle rooms (returning true when rho == 0 so all 4 beams carry identical
+ * omni audio and steady quiet runs only 1 Conformer), and synthesizes the 4 cardinal WPD MVDR
+ * post-RES beams (0, 2, 4, 6) with dedicated detector AGCs during playback or directional speech.
  */
-static void fl_lk_select_wake_hop(FLEngine *e, c64 Z_scan[FL_BEAMS][FL_BINS], int cur,
-                                  const int tap_idx[FL_WPD_TAPS], bool echo_res_on,
-                                  const double gr_lo[FL_BEAMS][2], const double gr_hi[FL_BEAMS][2],
-                                  bool ref_active, double wake_raw[FL_HOP]) {
+static bool fl_lk_wake_beams_hop(FLEngine *e, c64 Z_scan[FL_BEAMS][FL_BINS], int cur,
+                                 const int tap_idx[FL_WPD_MAX_TAPS], bool echo_res_on,
+                                 const double gr_lo[FL_BEAMS][2], const double gr_hi[FL_BEAMS][2],
+                                 bool ref_active, float lk_hops[FL_WAKE_BEAMS][FL_HOP]) {
     const int f0 = e->sb_f0;
     const int f1 = e->sb_f1;
     const double inv_nb = (f1 > f0) ? (1.0 / (double)(f1 - f0)) : 1.0;
@@ -1433,81 +1465,62 @@ static void fl_lk_select_wake_hop(FLEngine *e, c64 Z_scan[FL_BEAMS][FL_BINS], in
             e->lk_sel.rho_sm = 0.0;
     }
 
-    const int b0 = e->lk_sel.cur_beam;
-    const int bm = (b0 + FL_BEAMS - 1) % FL_BEAMS;
-    const int bp = (b0 + 1) % FL_BEAMS;
-    for (int b = 0; b < FL_BEAMS; b++) {
-        double tw = (b == b0) ? 1.0 : 0.0;
-        double nw = 0.55 * e->lk_sel.w_sm[b] + 0.45 * tw;
-        e->lk_sel.w_sm[b] = (nw < 1e-9) ? 0.0 : nw;
-    }
-
-    const real_t wb_m = (real_t)e->lk_sel.w_sm[bm];
-    const real_t wb_0 = (real_t)e->lk_sel.w_sm[b0];
-    const real_t wb_p = (real_t)e->lk_sel.w_sm[bp];
-    const real_t wsum = wb_m + wb_0 + wb_p;
-    const real_t wm = (wsum > (real_t)1e-4) ? (wb_m / wsum) : (real_t)0.0;
-    const real_t w0 = (wsum > (real_t)1e-4) ? (wb_0 / wsum) : (real_t)1.0;
-    const real_t wp = (wsum > (real_t)1e-4) ? (wb_p / wsum) : (real_t)0.0;
     const real_t rho_f = (real_t)e->lk_sel.rho_sm;
     const real_t om_f = (real_t)1.0 - rho_f;
     const int om_m = e->omni_ref_mic;
 
-    c64 S_wake[FL_BINS];
     if (rho_f == (real_t)0.0) {
+        /* Quiet idle: synthesize clean omni once and mirror into beams 1..3 for seamless wake-up. */
+        c64 S_omni[FL_BINS];
         for (int f = 0; f < FL_BINS; f++) {
             c64 yo = e->Y_ring[cur][f][om_m];
             if (!isfinite((double)yo.r) || !isfinite((double)yo.i)) {
-                S_wake[f].r = (real_t)0.0;
-                S_wake[f].i = (real_t)0.0;
+                S_omni[f].r = (real_t)0.0;
+                S_omni[f].i = (real_t)0.0;
             } else {
-                S_wake[f] = yo;
+                S_omni[f] = yo;
             }
         }
-    } else {
+        real_t td_wake[FL_FFT];
+        double raw_omni[FL_HOP];
+        rfft_inverse(&e->fft1024, S_omni, td_wake);
+        fl_ola_hop(e->lk_sel.wake_ola[0], td_wake, e->win_f, raw_omni, true);
+        fl_hpf_step(&e->lk_sel.hp_wake[0], raw_omni, raw_omni, FL_HOP);
+        fl_agc_step(&e->lk_agc4[0], raw_omni, lk_hops[0], FL_HOP, 256.0, 0.0, 0.0);
+        for (int k = 1; k < FL_WAKE_BEAMS; k++) {
+            memcpy(e->lk_sel.wake_ola[k], e->lk_sel.wake_ola[0], sizeof(e->lk_sel.wake_ola[0]));
+            e->lk_sel.hp_wake[k] = e->lk_sel.hp_wake[0];
+            e->lk_agc4[k] = e->lk_agc4[0];
+            memcpy(lk_hops[k], lk_hops[0], sizeof(lk_hops[0]));
+        }
+        return true;
+    }
+
+    for (int k = 0; k < FL_WAKE_BEAMS; k++) {
+        int b = k_fl_wake_beams[k];
         if (tap_idx) {
-            const int cand[3] = {bm, b0, bp};
-            const real_t cw[3] = {wm, w0, wp};
-            for (int c = 0; c < 3; c++) {
-                if (cw[c] > (real_t)0.0) {
-                    int b = cand[c];
-                    fl_lk_fill_beam_oob(e, Z_scan[b], tap_idx, b, echo_res_on,
-                                        gr_lo ? gr_lo[b] : NULL, gr_hi ? gr_hi[b] : NULL);
-                }
-            }
+            fl_lk_fill_beam_oob(e, Z_scan[b], tap_idx, b, echo_res_on,
+                                gr_lo ? gr_lo[b] : NULL, gr_hi ? gr_hi[b] : NULL);
         }
+        c64 Sb[FL_BINS];
         for (int f = 0; f < FL_BINS; f++) {
-            real_t sr = (real_t)0.0, si = (real_t)0.0;
-            if (wm > (real_t)0.0) {
-                sr += wm * Z_scan[bm][f].r;
-                si += wm * Z_scan[bm][f].i;
-            }
-            if (w0 > (real_t)0.0) {
-                sr += w0 * Z_scan[b0][f].r;
-                si += w0 * Z_scan[b0][f].i;
-            }
-            if (wp > (real_t)0.0) {
-                sr += wp * Z_scan[bp][f].r;
-                si += wp * Z_scan[bp][f].i;
-            }
+            real_t sr = Z_scan[b][f].r, si = Z_scan[b][f].i;
             if (om_f > (real_t)1e-4) {
                 c64 yo = e->Y_ring[cur][f][om_m];
                 sr = rho_f * sr + om_f * yo.r;
                 si = rho_f * si + om_f * yo.i;
             }
-            if (!isfinite((double)sr) || !isfinite((double)si)) {
-                sr = (real_t)0.0;
-                si = (real_t)0.0;
-            }
-            S_wake[f].r = sr;
-            S_wake[f].i = si;
+            Sb[f].r = isfinite((double)sr) ? sr : (real_t)0.0;
+            Sb[f].i = isfinite((double)si) ? si : (real_t)0.0;
         }
+        real_t tdb[FL_FFT];
+        double rawb[FL_HOP];
+        rfft_inverse(&e->fft1024, Sb, tdb);
+        fl_ola_hop(e->lk_sel.wake_ola[k], tdb, e->win_f, rawb, true);
+        fl_hpf_step(&e->lk_sel.hp_wake[k], rawb, rawb, FL_HOP);
+        fl_agc_step(&e->lk_agc4[k], rawb, lk_hops[k], FL_HOP, 256.0, 0.0, 0.0);
     }
-
-    real_t td_wake[FL_FFT];
-    rfft_inverse(&e->fft1024, S_wake, td_wake);
-    fl_ola_hop(e->lk_sel.wake_ola, td_wake, e->win_f, wake_raw, true);
-    fl_hpf_step(&e->lk_sel.hp_wake, wake_raw, wake_raw, FL_HOP);
+    return false;
 }
 
 static inline bool fl_slot_has_model(const FLWakeSlot *sl) {
@@ -1524,18 +1537,24 @@ static bool fl_any_loaded(const FLEngine *e) {
 
 static void fl_lk_reset_frontend(FLEngine *e) {
     fl_lk_sel_reset(e);
-    fl_leveler_agc_init(&e->lk_agc);
+    for (int k = 0; k < FL_WAKE_BEAMS; k++)
+        fl_leveler_agc_init(&e->lk_agc4[k]);
     e->lk_pcm_fill = 0;
+    e->lk_chunk_quiet = true;
+    e->lk_quiet_chunks = 0;
     e->lk_ref_tail_hops = 0;
 }
 
 static void fl_slot_reset_stream(FLWakeSlot *sl) {
     if (sl->model && sl->model->valid) {
-        if (sl->state)
-            lk_state_reset_warm(sl->model, sl->state);
+        for (int k = 0; k < FL_WAKE_BEAMS; k++) {
+            if (sl->states[k])
+                lk_state_reset_warm(sl->model, sl->states[k]);
+        }
         if (sl->ref_state)
             lk_state_reset_warm(sl->model, sl->ref_state);
     }
+    sl->states_synced = true;
     sl->last_score = 0.0f;
     sl->rearmed = true;
 }
@@ -1546,11 +1565,14 @@ static void fl_slot_free(FLWakeSlot *sl) {
         free(sl->model);
         sl->model = NULL;
     }
-    free(sl->state);
-    sl->state = NULL;
+    for (int k = 0; k < FL_WAKE_BEAMS; k++) {
+        free(sl->states[k]);
+        sl->states[k] = NULL;
+    }
     free(sl->ref_state);
     sl->ref_state = NULL;
     sl->was_active = false;
+    sl->states_synced = true;
     sl->last_score = 0.0f;
     sl->rearmed = true;
     sl->last_trig_sample = -(int64_t)10 * FL_SR;
@@ -1573,9 +1595,9 @@ static void fl_free_all_models(FLEngine *e) {
     fl_lk_reset_frontend(e);
 }
 
-/* Take ownership of buf, parse an LKWW model, and allocate/warm its two streaming states. */
-static int fl_init_lk_from_owned(uint8_t *buf, size_t len, LKModel **out_m, LKCoreState **out_st,
-                                 LKCoreState **out_ref) {
+/* Take ownership of buf, parse an LKWW model, and allocate/warm its 4 beam + ref states. */
+static int fl_init_lk_from_owned(uint8_t *buf, size_t len, LKModel **out_m,
+                                 LKCoreState *out_st[FL_WAKE_BEAMS], LKCoreState **out_ref) {
     LKModel *nm = (LKModel *)calloc(1, sizeof(LKModel));
     if (!nm || lk_model_load_owned_buffer(nm, buf, len) != 0) {
         if (!nm)
@@ -1584,20 +1606,29 @@ static int fl_init_lk_from_owned(uint8_t *buf, size_t len, LKModel **out_m, LKCo
             free(nm);
         return -1;
     }
-    LKCoreState *s0 = (LKCoreState *)calloc(1, sizeof(LKCoreState));
-    LKCoreState *s1 = (LKCoreState *)calloc(1, sizeof(LKCoreState));
-    if (!s0 || !s1) {
-        free(s0);
-        free(s1);
+    LKCoreState *sts[FL_WAKE_BEAMS] = {NULL};
+    bool ok = true;
+    for (int k = 0; k < FL_WAKE_BEAMS; k++) {
+        sts[k] = (LKCoreState *)calloc(1, sizeof(LKCoreState));
+        if (!sts[k])
+            ok = false;
+    }
+    LKCoreState *sref = (LKCoreState *)calloc(1, sizeof(LKCoreState));
+    if (!ok || !sref) {
+        for (int k = 0; k < FL_WAKE_BEAMS; k++)
+            free(sts[k]);
+        free(sref);
         lk_model_free(nm);
         free(nm);
         return -1;
     }
-    lk_state_reset_warm(nm, s0);
-    lk_state_reset_warm(nm, s1);
+    for (int k = 0; k < FL_WAKE_BEAMS; k++) {
+        lk_state_reset_warm(nm, sts[k]);
+        out_st[k] = sts[k];
+    }
+    lk_state_reset_warm(nm, sref);
     *out_m = nm;
-    *out_st = s0;
-    *out_ref = s1;
+    *out_ref = sref;
     return 0;
 }
 
@@ -1626,7 +1657,9 @@ int echo_mic_fl_init(uint32_t board_id) {
         {0.00912, 0.00000},
         {-0.00456, 0.02607},
     };
-    if (board_id == ECHO_MIC_BOARD_CHURRO)
+    g_fl.board_id = board_id;
+    bool is_churro = (board_id == ECHO_MIC_BOARD_CHURRO);
+    if (is_churro)
         fl_geom_init(&g_fl.geom, churro_xy, 0.0188, 1.04);
     else
         fl_geom_init(&g_fl.geom, dot5_xy, 0.0, 1.08);
@@ -1638,8 +1671,17 @@ int echo_mic_fl_init(uint32_t board_id) {
         g_fl.win_f[n] = (real_t)g_fl.win[n];
     }
 
-    g_fl.wpd_lags[0] = 0;
-    g_fl.wpd_lags[1] = FL_WPD_LAG;
+    if (is_churro) {
+        g_fl.wpd_taps = 3;
+        g_fl.wpd_lags[0] = 0;
+        g_fl.wpd_lags[1] = 2;
+        g_fl.wpd_lags[2] = 4;
+    } else {
+        g_fl.wpd_taps = 2;
+        g_fl.wpd_lags[0] = 0;
+        g_fl.wpd_lags[1] = FL_WPD_LAG;
+    }
+    g_fl.wpd_dim = MAX_MICS * g_fl.wpd_taps;
 
     double best_r2 = 1e30;
     for (int m = 0; m < MAX_MICS; m++) {
@@ -1699,8 +1741,8 @@ int echo_mic_fl_init(uint32_t board_id) {
     for (int f = 0; f < FL_BINS; f++) {
         memcpy(g_fl.gamma_diff[f], &tmp_gd[f * MAX_MICS * MAX_MICS],
                sizeof(c64) * MAX_MICS * MAX_MICS);
-        for (int k = 0; k < FL_WPD_DIM; k++)
-            g_fl.R_cov[f][k * FL_WPD_DIM + k] = c64_make(1e-8, 0.0);
+        for (int k = 0; k < g_fl.wpd_dim; k++)
+            g_fl.R_cov[f][k * g_fl.wpd_dim + k] = c64_make(1e-8, 0.0);
         if (f >= FL_DOA_LO && f <= FL_DOA_HI) {
             for (int i = 0; i < MAX_MICS * MAX_MICS; i++) {
                 g_fl.R_bg1[f - FL_DOA_LO][i] = c64_scale(g_fl.gamma_diff[f][i], 1e-8);
@@ -1716,10 +1758,11 @@ int echo_mic_fl_init(uint32_t board_id) {
     fl_hpf_init(&g_fl.hp_mics, 80.0, MAX_MICS);
     fl_hpf_init(&g_fl.hp_ref, 80.0, 1);
     fl_hpf_init(&g_fl.hp_out, 115.0, 1);
-    fl_aec_init(&g_fl.aec);
+    fl_aec_init(&g_fl.aec, is_churro);
     fl_leveler_agc_init(&g_fl.out_agc);
     fl_lk_reset_frontend(&g_fl);
     for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
+        g_fl.slots[s].states_synced = true;
         g_fl.slots[s].rearmed = true;
         g_fl.slots[s].last_trig_sample = -(int64_t)10 * FL_SR;
         g_fl.slots[s].last_ref_wake_sample = -(int64_t)10 * FL_SR;
@@ -1761,7 +1804,7 @@ void echo_mic_fl_unload_model(uint32_t slot) {
 
 struct echo_mic_fl_prepared {
     LKModel *lk_model;
-    LKCoreState *lk_state;
+    LKCoreState *lk_states[FL_WAKE_BEAMS];
     LKCoreState *lk_ref_state;
 };
 
@@ -1772,7 +1815,8 @@ void echo_mic_fl_free_prepared(echo_mic_fl_prepared_t *prep) {
         lk_model_free(prep->lk_model);
         free(prep->lk_model);
     }
-    free(prep->lk_state);
+    for (int k = 0; k < FL_WAKE_BEAMS; k++)
+        free(prep->lk_states[k]);
     free(prep->lk_ref_state);
     free(prep);
 }
@@ -1788,7 +1832,7 @@ echo_mic_fl_prepared_t *echo_mic_fl_prepare_model(uint8_t *owned_buf, uint32_t l
         free(owned_buf);
         return NULL;
     }
-    if (fl_init_lk_from_owned(owned_buf, len, &prep->lk_model, &prep->lk_state,
+    if (fl_init_lk_from_owned(owned_buf, len, &prep->lk_model, prep->lk_states,
                               &prep->lk_ref_state) != 0) {
         free(prep);
         return NULL;
@@ -1820,8 +1864,10 @@ void echo_mic_fl_install_prepared(uint32_t slot, uint32_t model_gen, echo_mic_fl
         return;
     }
     sl->model = prep->lk_model;
-    sl->state = prep->lk_state;
+    for (int k = 0; k < FL_WAKE_BEAMS; k++)
+        sl->states[k] = prep->lk_states[k];
     sl->ref_state = prep->lk_ref_state;
+    sl->states_synced = true;
     sl->model_err = false;
     sl->err_gen = 0;
     free(prep);
@@ -2030,25 +2076,28 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             bool do_cov = (e->bg_updates <= 30) || ((e->bg_updates & 1) == 0);
             bool do_scan_res = ec_active;
             if (do_cov || do_scan_res) {
+                const int K = e->wpd_dim;
                 double aw = (e->bg_updates <= 30) ? alpha : (alpha * alpha);
                 real_t r_aw = (real_t)aw;
                 real_t r_step = (real_t)((1.0 - aw) * sc2);
-                double a_sc = 0.97;
                 for (int f = 0; f < FL_BINS; f++) {
-                    c64 y_st[FL_WPD_DIM];
-                    for (int t = 0; t < FL_WPD_TAPS; t++) {
+                    c64 y_st[FL_WPD_MAX_DIM];
+                    for (int t = 0; t < e->wpd_taps; t++) {
                         const c64 *ys = e->Y_ring[fl_ring_idx(old - e->wpd_lags[t])][f];
                         for (int m = 0; m < MAX_MICS; m++)
                             y_st[t * MAX_MICS + m] = ys[m];
                     }
                     if (do_cov)
-                        fl_rank1_lower6(e->R_cov[f], y_st, r_aw, r_step);
+                        fl_rank1_lower(K, e->R_cov[f], y_st, r_aw, r_step);
                     if (do_scan_res) {
-                        double ef = (double)e->echo_pwr_ring[old][f] + 1e-12;
+                        double ef = (double)e->echo_pwr_ring[old][f];
+                        e->scan_res_den[f] = 0.98 * e->scan_res_den[f] + 0.02 * ef;
+                        double q = e->scan_res_den[f] + 1e-12;
                         for (int b = 0; b < FL_BEAMS; b++) {
-                            c64 zb = fl_dot6_conj_a(e->W_scan[f][b], y_st);
-                            double ic = clamp_d((double)c64_abs2(zb) * sc2 / ef, 0.0, 0.5);
-                            e->scan_res[f][b] = a_sc * e->scan_res[f][b] + (1.0 - a_sc) * ic;
+                            c64 zb = fl_dot_wpd_conj_a(K, e->W_scan[f][b], y_st);
+                            double num = (double)c64_abs2(zb) * sc2;
+                            e->scan_res_num[f][b] = 0.98 * e->scan_res_num[f][b] + 0.02 * num;
+                            e->scan_res[f][b] = clamp_d(e->scan_res_num[f][b] / q, 0.0, 0.5);
                         }
                     }
                 }
@@ -2102,11 +2151,11 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
         }
     }
 
-    /* 7. Evaluate in-band scan beams (lazy out-of-band in selector) + target ASR stream */
+    /* 7. Evaluate in-band scan beams (lazy out-of-band in 4-beam wake synth) + target ASR stream */
     c64 Z_scan[FL_BEAMS][FL_BINS];
     c64 S_hat[FL_BINS];
-    int tap_idx[FL_WPD_TAPS];
-    for (int t = 0; t < FL_WPD_TAPS; t++)
+    int tap_idx[FL_WPD_MAX_TAPS];
+    for (int t = 0; t < e->wpd_taps; t++)
         tap_idx[t] = fl_ring_idx(cur - e->wpd_lags[t]);
 
     /* Keep the delayed noise estimates warm even when only clean PCM is requested. */
@@ -2120,20 +2169,21 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     double G_res_raw[FL_BINS];
     double lk_gr_lo[FL_BEAMS][2];
     double lk_gr_hi[FL_BEAMS][2];
+    const int K_wpd = e->wpd_dim;
 
     for (int f = 0; f < FL_BINS; f++) {
-        c64 yc[FL_WPD_DIM];
-        for (int t = 0; t < FL_WPD_TAPS; t++) {
+        c64 yc[FL_WPD_MAX_DIM];
+        for (int t = 0; t < e->wpd_taps; t++) {
             const c64 *ys = e->Y_ring[tap_idx[t]][f];
             for (int m = 0; m < MAX_MICS; m++)
                 yc[t * MAX_MICS + m] = ys[m];
         }
         if (scan_count > 0 && f >= z_f0 && f < z_f1) {
             for (int b = 0; b < scan_count; b++)
-                Z_scan[b][f] = fl_dot6_conj_a(e->W_scan[f][b], yc);
+                Z_scan[b][f] = fl_dot_wpd_conj_a(K_wpd, e->W_scan[f][b], yc);
         }
 
-        c64 z_bf = fl_dot6_conj_a(e->W_tar[f], yc);
+        c64 z_bf = fl_dot_wpd_conj_a(K_wpd, e->W_tar[f], yc);
         S_hat[f] = z_bf;
 
         if (echo_res_on) {
@@ -2185,7 +2235,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     fl_ola_hop(e->out_ola, td_out, e->win_f, target_raw, false);
     fl_hpf_step(&e->hp_out, target_raw, target_raw, FL_HOP);
 
-    /* 8. Multi-slot SNR-selected LiveKit v2 Conformer wake detection */
+    /* 8. Multi-slot 4-beam cardinal LiveKit v2 Conformer wake detection (75/25 top-2 logit fusion) */
     bool fired = false;
     *locked_beam_out = false;
     *trig_slot_out = 0u;
@@ -2193,15 +2243,15 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
     *live_score_out = 0.0f;
 
     if (run_wake) {
-        /* Synthesize the SNR-selected 3-beam wake stream once across all active slots. */
-        double wake_raw[FL_HOP];
-        fl_lk_select_wake_hop(e, Z_scan, cur, tap_idx, echo_res_on,
-                              echo_res_on ? lk_gr_lo : NULL, echo_res_on ? lk_gr_hi : NULL,
-                              e->ref_rms_ema > 0.0015, wake_raw);
-
-        /* Dedicated detector AGC on wake_raw (no idle_echo cap so weak barge-in keeps full headroom). */
-        float lk_hop[FL_HOP];
-        fl_agc_step(&e->lk_agc, wake_raw, lk_hop, FL_HOP, 256.0, 0.0, 0.0);
+        /* Synthesize the 4 cardinal wake streams (or 1 omni mirrored in quiet idle). */
+        float lk_hops[FL_WAKE_BEAMS][FL_HOP];
+        bool hop_quiet = fl_lk_wake_beams_hop(
+            e, Z_scan, cur, tap_idx, echo_res_on, echo_res_on ? lk_gr_lo : NULL,
+            echo_res_on ? lk_gr_hi : NULL, e->ref_rms_ema > 0.0015, lk_hops);
+        if (e->lk_pcm_fill == 0)
+            e->lk_chunk_quiet = hop_quiet;
+        else
+            e->lk_chunk_quiet = e->lk_chunk_quiet && hop_quiet;
 
         /*
          * Phase-locked playback reference veto: runs on the exact same 80 ms chunk boundary
@@ -2236,15 +2286,25 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             }
         }
 
-        for (int i = 0; i < FL_HOP; i++) {
-            float v = lk_hop[i];
-            e->lk_pcm[e->lk_pcm_fill + i] =
-                isfinite(v) ? (float)clamp_d((double)v, -1.0, 1.0) : 0.0f;
+        for (int k = 0; k < FL_WAKE_BEAMS; k++) {
+            for (int i = 0; i < FL_HOP; i++) {
+                float v = lk_hops[k][i];
+                e->lk_pcm4[k][e->lk_pcm_fill + i] =
+                    isfinite(v) ? (float)clamp_d((double)v, -1.0, 1.0) : 0.0f;
+            }
         }
         e->lk_pcm_fill += FL_HOP;
 
         if (e->lk_pcm_fill >= LK_CHUNK) {
             e->lk_pcm_fill = 0;
+            bool chunk_quiet = e->lk_chunk_quiet;
+            if (chunk_quiet) {
+                if (e->lk_quiet_chunks < 1000)
+                    e->lk_quiet_chunks++;
+            } else {
+                e->lk_quiet_chunks = 0;
+            }
+
             uint32_t win_slot = 0u;
             float win_score = -1.0f;
 
@@ -2259,11 +2319,42 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                 if (e->lk_ref_tail_hops > 0) {
                     float rsc = lk_conformer_step(sl->model, sl->ref_state, &e->lk_scratch,
                                                   e->lk_ref_pcm);
-                    if ((double)rsc >= fmin(eff_th, 0.35))
+                    /* Decoupled causal ref veto (~raw z >= 3.8 on T=2.0 calibrated models). */
+                    if ((double)rsc >= fmin(eff_th, 0.29))
                         sl->last_ref_wake_sample = sample_cursor;
                 }
 
-                float score = lk_conformer_step(sl->model, sl->state, &e->lk_scratch, e->lk_pcm);
+                float score;
+                if (chunk_quiet && sl->states_synced) {
+                    score = lk_conformer_step(sl->model, sl->states[0], &e->lk_scratch,
+                                              e->lk_pcm4[0]);
+                    for (int k = 1; k < FL_WAKE_BEAMS; k++)
+                        memcpy(sl->states[k], sl->states[0], sizeof(LKCoreState));
+                } else {
+                    float u1 = -1e9f, u2 = -1e9f;
+                    for (int k = 0; k < FL_WAKE_BEAMS; k++) {
+                        float pk = lk_conformer_step(sl->model, sl->states[k], &e->lk_scratch,
+                                                     e->lk_pcm4[k]);
+                        float pc = pk < 1e-6f ? 1e-6f : (pk > 1.0f - 1e-6f ? (1.0f - 1e-6f) : pk);
+                        float uk = logf(pc / (1.0f - pc));
+                        if (uk > u1) {
+                            u2 = u1;
+                            u1 = uk;
+                        } else if (uk > u2) {
+                            u2 = uk;
+                        }
+                    }
+                    /* Affine logit fusion: sigmoid(0.75*u1 + 0.25*u2) = sigmoid((0.75*z1+0.25*z2 - b)/T). */
+                    float u_top2 = 0.75f * u1 + 0.25f * u2;
+                    score = 1.0f / (1.0f + expf(-u_top2));
+                    if (chunk_quiet && e->lk_quiet_chunks >= 48) {
+                        for (int k = 1; k < FL_WAKE_BEAMS; k++)
+                            memcpy(sl->states[k], sl->states[0], sizeof(LKCoreState));
+                        sl->states_synced = true;
+                    } else if (!chunk_quiet) {
+                        sl->states_synced = false;
+                    }
+                }
                 bool veto = sample_cursor - sl->last_ref_wake_sample <= (int64_t)(0.65 * FL_SR);
 
                 sl->last_score = veto ? 0.0f : score;
