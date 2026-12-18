@@ -5,9 +5,10 @@
  * Replaces the shell PID 1 and per-package respawn loops with a single static
  * binary: early pseudo-FS mounts, in-process /dev/watchdog keepalive, idme MAC
  * extraction + permission lockdown, non-blocking Wi-Fi/DHCP/NTP bring-up,
- * uniform daemon supervision (/etc/echo64/services.d/ .conf) with hold-file
- * pause and 5 MB log rotation, /data/echo64/boot-ok-_<slot> health stamping,
- * first-boot OTA convergence, and clean /data unmount on reboot/halt/poweroff.
+ * uniform daemon supervision (/etc/echo64/services.d/ and /data/echo64/services.d/
+ * .conf) with env_file, hold-file pause and 5 MB log rotation,
+ * /data/echo64/boot-ok-_<slot> health stamping, first-boot OTA convergence,
+ * and clean /data unmount on reboot/halt/poweroff.
  */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
@@ -71,6 +72,7 @@ typedef struct {
 	int wait_file_sec;
 	char data_log[160];
 	char log_path[160];
+	char env_file[160];
 	char tty_dev[64];
 	int respawn_sec;
 	bool enabled;
@@ -377,6 +379,11 @@ static int e64_parse_service_conf(const char *path, e64_daemon_t *d)
 				fclose(fp);
 				return -1;
 			}
+		} else if (strcmp(k, "env_file") == 0) {
+			if (!e64_copy_str(d->env_file, sizeof(d->env_file), v)) {
+				fclose(fp);
+				return -1;
+			}
 		} else if (strcmp(k, "respawn_sec") == 0) {
 			d->respawn_sec = atoi(v);
 			if (d->respawn_sec < 1)
@@ -506,6 +513,126 @@ static void e64_setup_wpa_paths(const char *run_dir, const char *etc_conf, const
 	if (etc_conf && etc_conf[0] && data_conf && data_conf[0] && access(data_conf, R_OK) == 0) {
 		(void)unlink(etc_conf);
 		e64_symlink_ignore(data_conf, etc_conf);
+	}
+}
+
+static int cmp_str(const void *a, const void *b)
+{
+	const char * const *sa = a;
+	const char * const *sb = b;
+	return strcmp(*sa, *sb);
+}
+
+static int list_dir_sorted(const char *dir, const char *suffix, char *out[], int max_items)
+{
+	DIR *dp = opendir(dir);
+	if (!dp)
+		return 0;
+	size_t slen = strlen(suffix);
+	int n = 0;
+	struct dirent *de;
+	while ((de = readdir(dp)) != NULL && n < max_items) {
+		size_t len = strlen(de->d_name);
+		if (len <= slen || strcmp(de->d_name + len - slen, suffix) != 0)
+			continue;
+		char full[PATH_MAX];
+		if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) < (int)sizeof(full)) {
+			char *dup = strdup(full);
+			if (dup)
+				out[n++] = dup;
+		}
+	}
+	closedir(dp);
+	if (n > 1)
+		qsort(out, (size_t)n, sizeof(out[0]), cmp_str);
+	return n;
+}
+
+static bool e64_is_valid_env_key(const char *k)
+{
+	if (!k || !k[0])
+		return false;
+	unsigned char c0 = (unsigned char)k[0];
+	if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_'))
+		return false;
+	for (const unsigned char *p = (const unsigned char *)k + 1; *p; p++) {
+		if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+		      (*p >= '0' && *p <= '9') || *p == '_'))
+			return false;
+	}
+	return true;
+}
+
+static void e64_apply_env_file(const char *path)
+{
+	if (!path || !path[0])
+		return;
+	FILE *fp = fopen(path, "r");
+	if (!fp)
+		return;
+	char line[1024];
+	while (fgets(line, sizeof(line), fp)) {
+		trim_ws(line);
+		char *s = line;
+		while (*s == ' ' || *s == '\t')
+			s++;
+		if (*s == '\0' || *s == '#')
+			continue;
+		if (strncmp(s, "export", 6) == 0 && (s[6] == ' ' || s[6] == '\t')) {
+			s += 6;
+			while (*s == ' ' || *s == '\t')
+				s++;
+		}
+		char *eq = strchr(s, '=');
+		if (!eq)
+			continue;
+		*eq = '\0';
+		trim_ws(s);
+		if (!e64_is_valid_env_key(s))
+			continue;
+		char *v = eq + 1;
+		while (*v == ' ' || *v == '\t')
+			v++;
+		size_t vlen = strlen(v);
+		if (vlen >= 2 && ((v[0] == '"' && v[vlen - 1] == '"') ||
+				  (v[0] == '\'' && v[vlen - 1] == '\''))) {
+			v[vlen - 1] = '\0';
+			v++;
+		}
+		(void)setenv(s, v, 1);
+	}
+	fclose(fp);
+}
+
+static void e64_load_service_confs(const char *dir, e64_daemon_t daemons[],
+				   int *n_daemons, int max_daemons)
+{
+	char *confs[E64_MAX_DAEMONS];
+	int nc = list_dir_sorted(dir, ".conf", confs, E64_MAX_DAEMONS);
+	for (int i = 0; i < nc; i++) {
+		e64_daemon_t parsed;
+		if (e64_parse_service_conf(confs[i], &parsed) == 0) {
+			int slot = -1;
+			for (int j = 0; j < *n_daemons; j++) {
+				if (strcmp(daemons[j].name, parsed.name) == 0) {
+					slot = j;
+					break;
+				}
+			}
+			if (slot < 0 && *n_daemons < max_daemons) {
+				slot = (*n_daemons)++;
+			}
+			if (slot >= 0) {
+				daemons[slot] = parsed;
+				/* Rebase argv pointers so they reference daemons[slot].cmd_buf. */
+				for (int k = 0; k < parsed.argc; k++) {
+					daemons[slot].argv[k] =
+						daemons[slot].cmd_buf + (parsed.argv[k] - parsed.cmd_buf);
+				}
+				daemons[slot].argv[parsed.argc] = NULL;
+			}
+		}
+		free(confs[i]);
 	}
 }
 
@@ -1049,38 +1176,6 @@ static void ensure_dropbear_key(void)
 	}
 }
 
-static int cmp_str(const void *a, const void *b)
-{
-	const char * const *sa = a;
-	const char * const *sb = b;
-	return strcmp(*sa, *sb);
-}
-
-static int list_dir_sorted(const char *dir, const char *suffix, char *out[], int max_items)
-{
-	DIR *dp = opendir(dir);
-	if (!dp)
-		return 0;
-	size_t slen = strlen(suffix);
-	int n = 0;
-	struct dirent *de;
-	while ((de = readdir(dp)) != NULL && n < max_items) {
-		size_t len = strlen(de->d_name);
-		if (len <= slen || strcmp(de->d_name + len - slen, suffix) != 0)
-			continue;
-		char full[PATH_MAX];
-		if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) < (int)sizeof(full)) {
-			char *dup = strdup(full);
-			if (dup)
-				out[n++] = dup;
-		}
-	}
-	closedir(dp);
-	if (n > 1)
-		qsort(out, (size_t)n, sizeof(out[0]), cmp_str);
-	return n;
-}
-
 static int add_builtin_daemon(e64_daemon_t tbl[], int *cnt, const char *name,
 			      const char *cmd, const char *log_path,
 			      const char *tty_dev, bool enabled, int respawn_sec)
@@ -1201,6 +1296,8 @@ static void spawn_daemon(e64_daemon_t *d)
 					close(out_fd);
 			}
 		}
+		if (d->env_file[0])
+			e64_apply_env_file(d->env_file);
 		execv(resolved, exec_argv);
 		_exit(127);
 	}
@@ -1249,15 +1346,18 @@ static void perform_shutdown(int sig, int wdt_fd, e64_daemon_t daemons[], int n_
 	signal(SIGTERM, SIG_IGN);
 	signal(SIGINT, SIG_IGN);
 
-	char *hooks[64];
-	int nh = list_dir_sorted("/etc/echo64/shutdown.d", ".sh", hooks, 64);
-	for (int i = nh - 1; i >= 0; i--) {
-		feed_watchdog(wdt_fd);
-		if (access(hooks[i], X_OK) == 0) {
-			char *argv[] = { hooks[i], NULL };
-			(void)run_cmd_sync(argv, NULL, 5000);
+	const char *shut_dirs[2] = { "/data/echo64/shutdown.d", "/etc/echo64/shutdown.d" };
+	for (int d_idx = 0; d_idx < 2; d_idx++) {
+		char *hooks[64];
+		int nh = list_dir_sorted(shut_dirs[d_idx], ".sh", hooks, 64);
+		for (int i = nh - 1; i >= 0; i--) {
+			feed_watchdog(wdt_fd);
+			if (access(hooks[i], X_OK) == 0) {
+				char *argv[] = { hooks[i], NULL };
+				(void)run_cmd_sync(argv, NULL, 5000);
+			}
+			free(hooks[i]);
 		}
-		free(hooks[i]);
 	}
 
 	for (int i = n_daemons - 1; i >= 0; i--) {
@@ -1396,24 +1496,23 @@ int main(int argc, char **argv)
 	const char *shell_cmd = access("/bin/bash", X_OK) == 0 ? "/bin/bash -l" : "/bin/sh -l";
 	int idx_console = add_builtin_daemon(daemons, &n_daemons, "console", shell_cmd, NULL, "-", false, 1);
 
-	/* Run one-shot setup hooks (*.sh) and load supervised services (*.conf). */
-	char *scripts[32];
-	int ns = list_dir_sorted("/etc/echo64/services.d", ".sh", scripts, 32);
-	for (int i = 0; i < ns; i++) {
-		if (access(scripts[i], X_OK) == 0) {
-			char *sargv[] = { scripts[i], NULL };
-			(void)run_cmd_sync(sargv, NULL, 10000);
+	/* Run one-shot setup hooks (*.sh) and load supervised services (*.conf)
+	 * from the immutable rootfs first, then persistent /data/echo64/services.d. */
+	const char *svc_dirs[2] = { "/etc/echo64/services.d", "/data/echo64/services.d" };
+	for (int d_idx = 0; d_idx < 2; d_idx++) {
+		char *scripts[32];
+		int ns = list_dir_sorted(svc_dirs[d_idx], ".sh", scripts, 32);
+		for (int i = 0; i < ns; i++) {
+			if (access(scripts[i], X_OK) == 0) {
+				char *sargv[] = { scripts[i], NULL };
+				(void)run_cmd_sync(sargv, NULL, 10000);
+			}
+			free(scripts[i]);
 		}
-		free(scripts[i]);
 	}
 
-	char *confs[E64_MAX_DAEMONS];
-	int nc = list_dir_sorted("/etc/echo64/services.d", ".conf", confs, E64_MAX_DAEMONS);
-	for (int i = 0; i < nc; i++) {
-		if (n_daemons < E64_MAX_DAEMONS &&
-		    e64_parse_service_conf(confs[i], &daemons[n_daemons]) == 0)
-			n_daemons++;
-		free(confs[i]);
+	for (int d_idx = 0; d_idx < 2; d_idx++) {
+		e64_load_service_confs(svc_dirs[d_idx], daemons, &n_daemons, E64_MAX_DAEMONS);
 	}
 
 	const int64_t boot_t0 = mono_sec();

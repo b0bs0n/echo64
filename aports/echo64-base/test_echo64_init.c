@@ -105,6 +105,77 @@ static void test_service_conf_and_logs(void)
 	assert(strcmp(d.wait_proc_bin, "/usr/bin/bluealsad") == 0);
 	assert(strcmp(d.wait_proc_comm, "bluealsad") == 0);
 	assert(d.respawn_sec == 3);
+	assert(d.env_file[0] == '\0');
+
+	/* Test env_file parsing + multi-dir service loading and override with pointer rebasing */
+	char etc_svc[PATH_MAX], data_svc[PATH_MAX], p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX], envp[PATH_MAX];
+	assert(snprintf(etc_svc, sizeof(etc_svc), "%s/etc_svc", dir) < (int)sizeof(etc_svc));
+	assert(snprintf(data_svc, sizeof(data_svc), "%s/data_svc", dir) < (int)sizeof(data_svc));
+	assert(e64_mkdir_p(etc_svc, 0755) == 0);
+	assert(e64_mkdir_p(data_svc, 0755) == 0);
+	assert(snprintf(p1, sizeof(p1), "%s/20-demo.conf", etc_svc) < (int)sizeof(p1));
+	assert(snprintf(p2, sizeof(p2), "%s/20-demo.conf", data_svc) < (int)sizeof(p2));
+	assert(snprintf(p3, sizeof(p3), "%s/35-extra.conf", data_svc) < (int)sizeof(p3));
+	assert(snprintf(envp, sizeof(envp), "%s/extra.env", dir) < (int)sizeof(envp));
+
+	fp = fopen(p1, "w");
+	assert(fp != NULL);
+	fputs("cmd=/usr/bin/demo --orig one\n", fp);
+	fclose(fp);
+	fp = fopen(p2, "w");
+	assert(fp != NULL);
+	fputs("cmd=/data/demo --override two three\nrespawn_sec=5\n", fp);
+	fclose(fp);
+	fp = fopen(p3, "w");
+	assert(fp != NULL);
+	fprintf(fp, "cmd=/data/extra --flag\nenv_file=%s\n", envp);
+	fclose(fp);
+	fp = fopen(envp, "w");
+	assert(fp != NULL);
+	fputs("# comment\n"
+	      "E64_TEST_A=hello\n"
+	      "export E64_TEST_B=\"quoted value\"\n"
+	      "  E64_TEST_C = 'single quoted'  \n"
+	      "1BAD_KEY=skip\n", fp);
+	fclose(fp);
+
+	e64_daemon_t tbl[E64_MAX_DAEMONS];
+	int n_tbl = 0;
+	e64_load_service_confs(etc_svc, tbl, &n_tbl, E64_MAX_DAEMONS);
+	assert(n_tbl == 1);
+	assert(tbl[0].argc == 3);
+	assert(strcmp(tbl[0].argv[0], "/usr/bin/demo") == 0);
+	assert(strcmp(tbl[0].argv[2], "one") == 0);
+
+	e64_load_service_confs(data_svc, tbl, &n_tbl, E64_MAX_DAEMONS);
+	assert(n_tbl == 2);
+	/* Overridden entry must have rebased pointers inside tbl[0].cmd_buf */
+	assert(strcmp(tbl[0].name, "20-demo") == 0);
+	assert(tbl[0].argc == 4);
+	assert(tbl[0].argv[0] >= tbl[0].cmd_buf && tbl[0].argv[0] < tbl[0].cmd_buf + sizeof(tbl[0].cmd_buf));
+	assert(strcmp(tbl[0].argv[0], "/data/demo") == 0);
+	assert(strcmp(tbl[0].argv[1], "--override") == 0);
+	assert(strcmp(tbl[0].argv[3], "three") == 0);
+	assert(tbl[0].respawn_sec == 5);
+	/* Appended entry from /data/echo64/services.d */
+	assert(strcmp(tbl[1].name, "35-extra") == 0);
+	assert(tbl[1].argc == 2);
+	assert(strcmp(tbl[1].argv[0], "/data/extra") == 0);
+	assert(strcmp(tbl[1].argv[1], "--flag") == 0);
+	assert(strcmp(tbl[1].env_file, envp) == 0);
+
+	unsetenv("E64_TEST_A");
+	unsetenv("E64_TEST_B");
+	unsetenv("E64_TEST_C");
+	e64_apply_env_file("/tmp/e64-nonexistent.env");
+	e64_apply_env_file(envp);
+	assert(getenv("E64_TEST_A") && strcmp(getenv("E64_TEST_A"), "hello") == 0);
+	assert(getenv("E64_TEST_B") && strcmp(getenv("E64_TEST_B"), "quoted value") == 0);
+	assert(getenv("E64_TEST_C") && strcmp(getenv("E64_TEST_C"), "single quoted") == 0);
+	assert(getenv("1BAD_KEY") == NULL);
+	unsetenv("E64_TEST_A");
+	unsetenv("E64_TEST_B");
+	unsetenv("E64_TEST_C");
 
 	/* Bad key must fail closed */
 	char bad_conf[PATH_MAX];
