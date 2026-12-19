@@ -179,12 +179,22 @@ int main(void) {
     ASSERT_STREQ(hn, "kitchen-echo-dot-5");
     ASSERT_TRUE(check_host("kitchen-echo-5") == 0 && check_host("-bad") < 0 &&
                 check_host("BadCaps") < 0);
-    char world[64], cc_ok[8] = "de", cc_bad[8] = "D1";
-    ASSERT_TRUE(build_world_packages("cannoli", "techo5-echod,techo5-airplay2", world,
+    char world[128], sfn[64], cc_ok[8] = "de", cc_bad[8] = "D1";
+    ASSERT_TRUE(build_world_packages("cannoli", "echo64-bluetooth,echo64-debug", world,
                                      sizeof(world)) == 0);
-    ASSERT_STREQ(world, "echo64-board-cannoli\ntecho5-echod\ntecho5-airplay2\n");
+    ASSERT_STREQ(world, "echo64-board-cannoli\necho64-bluetooth\necho64-debug\n");
     ASSERT_TRUE(build_world_packages("cannoli", "-badpkg", world, sizeof(world)) < 0);
     ASSERT_TRUE(build_world_packages("cannoli", "a,b,c", world, 24) < 0);
+    ASSERT_TRUE(resolve_profile_image("cannoli", "", "", false, sfn, sizeof(sfn), world,
+                                      sizeof(world), err, sizeof(err)) == 0);
+    ASSERT_STREQ(sfn, "system-cannoli-base.sqfs");
+    ASSERT_STREQ(world, "");
+    ASSERT_TRUE(resolve_profile_image("churro", "full", "", false, sfn, sizeof(sfn), world,
+                                      sizeof(world), err, sizeof(err)) == 0);
+    ASSERT_STREQ(sfn, "system-churro-base.sqfs");
+    ASSERT_STREQ(world, "echo64-board-churro\necho64-bluetooth\necho64-debug\n");
+    ASSERT_TRUE(resolve_profile_image("cannoli", "techo5", "", false, sfn, sizeof(sfn), world,
+                                      sizeof(world), err, sizeof(err)) < 0);
     ASSERT_TRUE(check_country_code(cc_ok) == 0 && strcmp(cc_ok, "DE") == 0);
     ASSERT_TRUE(check_country_code(cc_bad) < 0);
     ASSERT_TRUE(parse_psk("gen", psk) == 0 && strlen(psk) == 44 &&
@@ -240,7 +250,7 @@ int main(void) {
                 !e64_atomic_write(sqfsp, sqfs, sizeof(sqfs), NULL, 0));
     snprintf(
         cmd, sizeof(cmd),
-        "E64_MOCK_DIR='%s' ./echo64 --dir '%s' --mock install --board cannoli --boot '%s' --system '%s' --wifi-reuse --ssh-gen --name 'Desk Dot' --esphome-key gen --packages 'techo5-echod,techo5-airplay2' --yes >/dev/null 2>&1",
+        "E64_MOCK_DIR='%s' ./echo64 --dir '%s' --mock install --board cannoli --boot '%s' --system '%s' --wifi-reuse --ssh-gen --name 'Desk Dot' --esphome-key gen --packages 'echo64-bluetooth,echo64-debug' --yes >/dev/null 2>&1",
         mdir, ws, fitp, sqfsp);
     ASSERT_TRUE(system(cmd) == 0);
     snprintf(p, sizeof(p), "%s/mnt/data/techo5-linux/hostname", mdir);
@@ -257,7 +267,7 @@ int main(void) {
     ASSERT_TRUE(stat(p, &st) == 0 && (st.st_mode & 0777) == 0600 && st.st_size == 45);
     snprintf(p, sizeof(p), "%s/mnt/data/techo5-linux/firstboot-world", mdir);
     rb = e64_read_file(p, &rl);
-    ASSERT_TRUE(rb && strstr((char *)rb, "techo5-airplay2\n"));
+    ASSERT_TRUE(rb && strstr((char *)rb, "echo64-debug\n"));
     free(rb);
     snprintf(p, sizeof(p), "%s/dev/ubi0_0", mdir);
     rb = e64_read_file(p, &rl);

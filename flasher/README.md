@@ -1,7 +1,7 @@
 # `echo64` Native C11 Flasher
 
 Zero-dependency single-file C11 installer, backup tool, and RAM-boot utility (`flasher/echo64.c`)
-for 64-bit Linux (`echo64` + TECHO5) on MT8519 Echo devices (**Echo Dot 5th Gen `cannoli`** and
+for 64-bit Linux (`echo64`) on MT8519 Echo devices (**Echo Dot 5th Gen `cannoli`** and
 **Echo Pop 1st Gen `churro`**).
 
 - **Guided wizard & CLI:** Run `./echo64` for interactive setup, or automate via subcommands (`--dir` keeps all firmware, verified releases, SSH keys, and `devices/<serial>/backups/<ts>/` self-contained).

@@ -3168,6 +3168,21 @@ static int build_world_packages(const char *board_name, const char *pkgs, char *
     return 0;
 }
 
+static int resolve_profile_image(const char *board_name, const char *profile, const char *pkgs,
+                                 bool has_local_sys, char *sfn, size_t sfn_cap, char *world,
+                                 size_t world_cap, char *err, size_t err_cap) {
+    const char *p = (profile && profile[0]) ? profile : "base";
+    const char *eff_pkgs = pkgs ? pkgs : "";
+    if (strcmp(p, "base") && strcmp(p, "full"))
+        return e64_err(err, err_cap, "unknown --profile '%s' (expected base or full)", p);
+    if (!eff_pkgs[0] && !has_local_sys && !strcmp(p, "full"))
+        eff_pkgs = "echo64-bluetooth,echo64-debug";
+    if (build_world_packages(board_name, eff_pkgs, world, world_cap) < 0)
+        return e64_err(err, err_cap, "invalid package name in --packages");
+    snprintf(sfn, sfn_cap, "system-%s-base.sqfs", board_name);
+    return 0;
+}
+
 static int check_host(const char *h) {
     size_t n = strlen(h);
     if (!n || n > 63 || h[0] == '-' || h[n - 1] == '-')
@@ -3594,12 +3609,9 @@ static int exec_install(cli_opts_t *o, bool wiz, char *err, size_t cap) {
             e64_err(err, cap, "OOM");
         goto out;
     }
-    snprintf(sfn, sizeof(sfn), "system-%s-%s.sqfs", b->name,
-             o->pkgs[0] ? "base" : (o->profile[0] ? o->profile : "techo5"));
-    if (build_world_packages(b->name, o->pkgs, world, sizeof(world)) < 0) {
-        e64_err(err, cap, "invalid package name in --packages");
+    if (resolve_profile_image(b->name, o->profile, o->pkgs, o->sys_path[0] != '\0', sfn,
+                              sizeof(sfn), world, sizeof(world), err, cap) < 0)
         goto out;
-    }
     if (check_country_code(o->wifi_cc) < 0) {
         e64_err(err, cap, "invalid --wifi-country (expected 2-letter ISO code)");
         goto out;
@@ -3901,10 +3913,9 @@ static int exec_migrate(cli_opts_t *o, char *err, size_t cap) {
     int ret = -1;
     e64_gadget_t *g = NULL;
 
-    if (build_world_packages("cannoli", o->pkgs, world, sizeof(world)) < 0) {
-        e64_err(err, cap, "invalid package name in --packages");
+    if (resolve_profile_image("cannoli", o->profile, o->pkgs, o->sys_path[0] != '\0', sfn,
+                              sizeof(sfn), world, sizeof(world), err, cap) < 0)
         goto out;
-    }
     if (check_country_code(o->wifi_cc) < 0) {
         e64_err(err, cap, "invalid --wifi-country (expected 2-letter ISO code)");
         goto out;
@@ -3933,8 +3944,6 @@ static int exec_migrate(cli_opts_t *o, char *err, size_t cap) {
             goto out;
         }
     }
-    snprintf(sfn, sizeof(sfn), "system-cannoli-%s.sqfs",
-             o->pkgs[0] ? "base" : (o->profile[0] ? o->profile : "techo5"));
     if (load_fit(o->ws_dir, b, o->boot_path, &fit, &fl, err, cap) < 0)
         goto out;
     if (o->sys_path[0]) {
@@ -4146,9 +4155,7 @@ out:
 }
 
 static int run_wizard(cli_opts_t *o, char *err, size_t cap) {
-    static const char *P[7] = {"techo5-echod",     "techo5-airplay2", "techo5-librespot",
-                               "echo64-bluetooth", "techo5-aec",      "techo5-tailscale",
-                               "echo64-debug"};
+    static const char *P[2] = {"echo64-bluetooth", "echo64-debug"};
     char a[256], dh[64] = "";
     fprintf(stderr, "=== echo64 Guided Flasher v" E64_VERSION " ===\n");
     ask("Workspace directory", o->ws_dir, false, o->ws_dir, sizeof(o->ws_dir));
@@ -4163,9 +4170,8 @@ static int run_wizard(cli_opts_t *o, char *err, size_t cap) {
         ask("SSH target (e.g. root@192.0.2.10)", NULL, false, o->ssh_target, sizeof(o->ssh_target));
         ask("SSH private key (-i, blank = default SSH agent/key)", NULL, false, o->ssh_id_path,
             sizeof(o->ssh_id_path));
-        ask("Profile (1 = techo5, 2 = base, 3 = full)", "1", false, a, sizeof(a));
-        snprintf(o->profile, sizeof(o->profile), "%s",
-                 a[0] == '2' ? "base" : a[0] == '3' ? "full" : "techo5");
+        ask("Profile (1 = base, 2 = full)", "1", false, a, sizeof(a));
+        snprintf(o->profile, sizeof(o->profile), "%s", a[0] == '2' ? "full" : "base");
         return exec_migrate(o, err, cap);
     }
     if (a[0] == '5' && !o->boot_path[0])
@@ -4179,16 +4185,16 @@ static int run_wizard(cli_opts_t *o, char *err, size_t cap) {
         ask("Backup directory", NULL, false, o->bkp_dir, sizeof(o->bkp_dir));
         return exec_restore(o, err, cap);
     }
-    ask("Profile (1 = techo5, 2 = base, 3 = full, 4 = custom)", "1", false, a, sizeof(a));
-    if (a[0] == '2' || a[0] == '3')
-        snprintf(o->profile, sizeof(o->profile), "%s", a[0] == '2' ? "base" : "full");
-    else if (a[0] == '4') {
-        for (int i = 0; i < 7; i++)
+    ask("Profile (1 = base, 2 = full, 3 = custom)", "1", false, a, sizeof(a));
+    if (a[0] == '2')
+        snprintf(o->profile, sizeof(o->profile), "full");
+    else if (a[0] == '3') {
+        for (int i = 0; i < 2; i++)
             fprintf(stderr, "  %d) %s\n", i + 1, P[i]);
-        ask("Select numbers (e.g. 1,2,4)", "1,2,3,4", false, a, sizeof(a));
-        bool picked[7] = {false};
+        ask("Select numbers (e.g. 1,2)", "1", false, a, sizeof(a));
+        bool picked[2] = {false};
         for (size_t l = 0, k = 0; a[k]; k++)
-            if (a[k] >= '1' && a[k] <= '7' && !picked[a[k] - '1']) {
+            if (a[k] >= '1' && a[k] <= '2' && !picked[a[k] - '1']) {
                 picked[a[k] - '1'] = true;
                 int add = snprintf(o->pkgs + l, sizeof(o->pkgs) - l, "%s%s", l ? "," : "",
                                    P[a[k] - '1']);
@@ -4196,7 +4202,7 @@ static int run_wizard(cli_opts_t *o, char *err, size_t cap) {
                     l += (size_t)add;
             }
     } else
-        snprintf(o->profile, sizeof(o->profile), "techo5");
+        snprintf(o->profile, sizeof(o->profile), "base");
     ask("Wi-Fi (1 = reuse /data Wi-Fi, 2 = configure new)", "1", false, a, sizeof(a));
     if (a[0] == '2') {
         ask("  SSID", NULL, false, o->wifi_ssid, sizeof(o->wifi_ssid));
@@ -4278,7 +4284,7 @@ int main(int argc, char **argv) {
             puts("Usage: echo64 [--dir DIR] [--mock] [--skip-bl2] [--attach-console PORT]\n"
                  "              [prep | install | migrate <root@host> | backup | restore | "
                  "rescue | ramboot | setup-linux]\n"
-                 "              [--board cannoli|churro] [--profile techo5|base|full] [--boot FIT] "
+                 "              [--board cannoli|churro] [--profile base|full] [--boot FIT] "
                  "[--system SQFS]\n"
                  "              [-i KEY] [-p PORT] [--ubiblock BIN] [--dry-run] [--yes] [--reboot]");
             return 0;

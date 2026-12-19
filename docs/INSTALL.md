@@ -13,7 +13,7 @@ Choose the path that fits your setup:
 
 ### 1. Download & Verify the Flasher
 
-Download the binary for your OS plus `SHA256SUMS` from [GitHub Releases (`flasher-v0.2.0`)](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.2.0):
+Download the binary for your OS plus `SHA256SUMS` from [GitHub Releases (`flasher-v0.3.0`)](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.3.0):
 
 | Platform | Archive |
 |---|---|
@@ -29,7 +29,7 @@ Create a dedicated workspace folder (the flasher keeps all firmware, caches, key
 mkdir -p echo64-flasher && cd echo64-flasher
 
 # Example for macOS Apple Silicon (swap filename for your platform):
-gh release download flasher-v0.2.0 --repo b0bs0n/echo64 \
+gh release download flasher-v0.3.0 --repo b0bs0n/echo64 \
   -p "echo64-aarch64-apple-darwin.tar.gz" -p "SHA256SUMS"
 
 shasum -a 256 -c --ignore-missing SHA256SUMS   # Linux: sha256sum -c --ignore-missing SHA256SUMS
@@ -67,7 +67,7 @@ Running `./echo64` with no arguments launches the guided interactive wizard (fir
 
 1. **Board & Action:** Pick your board (`cannoli` or `churro`) and action (`Install USB`, `Backup`, `Restore`, `Rescue Shell`, `RAM-Boot`, or `Migrate 32-bit TECHO5 over SSH`).
 2. **Profile & Credentials:**
-   - **Packages:** Pick a preset (`techo5`, `base`, or `full`) or select a custom package list (seeds `/data/techo5-linux/firstboot-world` so `echo64-ota` converges the custom package set on first boot).
+   - **Packages:** Pick a preset (`base` or `full`) or select a custom package list (`echo64-bluetooth`, `echo64-debug` — seeds `/data/techo5-linux/firstboot-world` so `echo64-ota` converges the package set on first boot).
    - **Wi-Fi & SSH:** Defaults to reusing saved Wi-Fi directly from `/data` on the Echo (previous TECHO5, `echo64`, or stock OS — passphrases never leave the device) or configure new Wi-Fi credentials (kept strictly in RAM, wiped after push) and generate/import an Ed25519 SSH key.
    - **Identity & ESPHome key (optional):** Set a **TECHO5 display name** (`/data/misc/echolocal/name`), **Linux hostname** (`/data/techo5-linux/hostname`, auto-derived from the TECHO5 name when blank), and **ESPHome / Home Assistant encryption key** (`/data/misc/echolocal/psk`, mode `0600` — leave blank to keep an existing key or enter `gen` to generate a fresh 32-byte key).
 3. **Connect & RAM-Boot:** Unplug the Echo's power cable for 5 seconds, connect USB, and plug power back in. The flasher prepares the 8349 bootloader + TEE (~925 KiB HTTPS `Range` slice) automatically if needed, catches the 500 ms BL2 window (`0e8d:2000`) with an in-memory EL3 GICv3 + SMC handoff (bypassing whatever bootloader or corrupted `ubi0` state is on NAND), boots the Linux 6.12 installer FIT in RAM (**zero flash writes**), probes `ubi0`, and inspects existing `/data` credentials.
@@ -109,7 +109,7 @@ Because 32-bit TECHO5 runs from **slot B (`boot_b`)**, **slot A (`boot_a` / `sys
 ./echo64 migrate root@<ECHO_IP> --reboot
 ```
 
-Optional flags: `-i <ssh_privkey>`, `-p <ssh_port>`, `--profile base|techo5|full`, `--packages pkg1,pkg2`, `--boot <boot.itb>`, `--system <sys.sqfs>`, `--ubiblock <armv7-ubiblock>`.
+Optional flags: `-i <ssh_privkey>`, `-p <ssh_port>`, `--profile base|full`, `--packages pkg1,pkg2`, `--boot <boot.itb>`, `--system <sys.sqfs>`, `--ubiblock <armv7-ubiblock>`.
 
 After rebooting into 64-bit `echo64` on slot A, your existing `/data/misc/echolocal/` settings (name, ESPHome key, state), Wi-Fi, and SSH keys remain intact, and holding **Vol+** at power-on boots back into your previous 32-bit TECHO5 slot B until your first `echo64-ota upgrade` / `add` / `del` populates slot B.
 
@@ -123,7 +123,7 @@ After installing `echo64`, all future kernel and userspace updates run directly 
 echo64-ota status
 echo64-ota upgrade --dry-run
 echo64-ota upgrade --reboot
-echo64-ota add techo5-librespot --reboot
+echo64-ota add echo64-bluetooth --reboot
 echo64-ota add echo64-debug --reboot
 ```
 
