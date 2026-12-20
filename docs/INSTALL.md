@@ -13,7 +13,7 @@ Choose the path that fits your setup:
 
 ### 1. Download & Verify the Flasher
 
-Download the binary for your OS plus `SHA256SUMS` from [GitHub Releases (`flasher-v0.3.0`)](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.3.0):
+Download the binary for your OS plus `SHA256SUMS` from [GitHub Releases (`flasher-v0.3.1`)](https://github.com/b0bs0n/echo64/releases/tag/flasher-v0.3.1):
 
 | Platform | Archive |
 |---|---|
@@ -29,7 +29,7 @@ Create a dedicated workspace folder (the flasher keeps all firmware, caches, key
 mkdir -p echo64-flasher && cd echo64-flasher
 
 # Example for macOS Apple Silicon (swap filename for your platform):
-gh release download flasher-v0.3.0 --repo b0bs0n/echo64 \
+gh release download flasher-v0.3.1 --repo b0bs0n/echo64 \
   -p "echo64-aarch64-apple-darwin.tar.gz" -p "SHA256SUMS"
 
 shasum -a 256 -c --ignore-missing SHA256SUMS   # Linux: sha256sum -c --ignore-missing SHA256SUMS

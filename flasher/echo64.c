@@ -81,7 +81,7 @@ static uint64_t now_ms(void) {
 #include <linux/usbdevice_fs.h>
 #endif
 
-#define E64_VERSION     "0.3.0"
+#define E64_VERSION     "0.3.1"
 #define E64_RELEASE_URL "https://github.com/b0bs0n/echo64/releases/download/rolling"
 #include "echo64_boards.h"
 
@@ -1920,6 +1920,47 @@ static int os_find_serial(uint16_t vid, uint16_t pid, char *out, size_t cap) {
     return cnt;
 }
 
+static size_t sys_read_bin(const char *path, uint8_t *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    size_t got = 0;
+    while (got < cap) {
+        ssize_t n = read(fd, buf + got, cap - got);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+    close(fd);
+    return got;
+}
+
+static bool fb_parse_desc(const uint8_t *raw, size_t dl, int *ifn_out, int *ei_out, int *eo_out) {
+    bool infb = false;
+    int cif = -1, ci = -1, co = -1;
+    for (size_t i = 0; i + 2 <= dl && raw[i] >= 2 && i + raw[i] <= dl; i += raw[i]) {
+        if (raw[i + 1] == 4 && raw[i] >= 9) {
+            infb = (raw[i + 5] == 0xff && raw[i + 6] == 0x42 && raw[i + 7] == 0x03);
+            cif = raw[i + 2];
+            ci = co = -1;
+        } else if (raw[i + 1] == 5 && raw[i] >= 7 && infb && (raw[i + 3] & 3) == 2) {
+            if (raw[i + 2] & 0x80)
+                ci = raw[i + 2];
+            else
+                co = raw[i + 2];
+            if (ci >= 0 && co >= 0) {
+                *ifn_out = cif;
+                *ei_out = ci;
+                *eo_out = co;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
     DIR *d = opendir("/sys/bus/usb/devices");
     if (!d)
@@ -1935,28 +1976,10 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
             v != vid || p != pid)
             continue;
         snprintf(dp, sizeof(dp), "%s/descriptors", dir);
-        size_t dl = 0;
-        uint8_t *raw = e64_read_file(dp, &dl);
-        if (!raw)
-            continue;
-        bool infb = false;
+        uint8_t raw[4096];
+        size_t dl = sys_read_bin(dp, raw, sizeof(raw));
         int cif = -1, ci = -1, co = -1;
-        for (size_t i = 0; i + 2 <= dl && raw[i] >= 2 && i + raw[i] <= dl; i += raw[i]) {
-            if (raw[i + 1] == 4 && raw[i] >= 9) {
-                infb = (raw[i + 5] == 0xff && raw[i + 6] == 0x42 && raw[i + 7] == 0x03);
-                cif = raw[i + 2];
-                ci = co = -1;
-            } else if (raw[i + 1] == 5 && raw[i] >= 7 && infb && (raw[i + 3] & 3) == 2) {
-                if (raw[i + 2] & 0x80)
-                    ci = raw[i + 2];
-                else
-                    co = raw[i + 2];
-                if (ci >= 0 && co >= 0)
-                    break;
-            }
-        }
-        free(raw);
-        if (ci < 0 || co < 0)
+        if (dl < 18 || !fb_parse_desc(raw, dl, &cif, &ci, &co))
             continue;
         if (cnt++ == 0) {
             if (sys_num(dir, "busnum", "%u", &bn) && sys_num(dir, "devnum", "%u", &dn))
@@ -1977,7 +2000,7 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
     if (cnt != 1)
         return cnt > 1 ? -2 : 0;
     if ((f->fd = open(node, O_RDWR)) < 0)
-        return -1;
+        return (errno == EACCES || errno == EPERM) ? -3 : -1;
     f->ifn = ifn;
     f->pin = (uint8_t)ei;
     f->pout = (uint8_t)eo;
@@ -2000,13 +2023,28 @@ static void fb_close(fb_t *f) {
 }
 
 static int fb_wr(fb_t *f, const void *b, size_t n) {
-    struct usbdevfs_bulktransfer t = {f->pout, (unsigned)n, 15000, (void *)(uintptr_t)b};
-    return ioctl(f->fd, USBDEVFS_BULK, &t) == (int)n ? 0 : -1;
+    const uint8_t *p = (const uint8_t *)b;
+    for (size_t o = 0; o < n;) {
+        unsigned chunk = (unsigned)(n - o > 16384u ? 16384u : n - o);
+        struct usbdevfs_bulktransfer t = {f->pout, chunk, 15000, (void *)(uintptr_t)(p + o)};
+        int r;
+        do {
+            r = ioctl(f->fd, USBDEVFS_BULK, &t);
+        } while (r < 0 && errno == EINTR);
+        if (r <= 0)
+            return -1;
+        o += (size_t)r;
+    }
+    return 0;
 }
 
 static int fb_rd(fb_t *f, void *b, size_t c) {
-    struct usbdevfs_bulktransfer t = {f->pin, (unsigned)c, 15000, b};
-    return ioctl(f->fd, USBDEVFS_BULK, &t);
+    struct usbdevfs_bulktransfer t = {f->pin, (unsigned)(c > 16384u ? 16384u : c), 15000, b};
+    int r;
+    do {
+        r = ioctl(f->fd, USBDEVFS_BULK, &t);
+    } while (r < 0 && errno == EINTR);
+    return r;
 }
 #elif defined(_WIN32)
 static const GUID GUID_USB = {
@@ -2411,7 +2449,9 @@ static int e64_fastboot_boot_fit(const e64_board_t *b, const uint8_t *fit, size_
     }
     if (st != 1)
         return e64_err(err, cap,
-                       st == -2 ? "multiple Fastboot devices" : "timed out opening Fastboot USB");
+                       st == -2   ? "multiple Fastboot devices"
+                       : st == -3 ? "permission denied opening Fastboot USB (run sudo or ./echo64 setup-linux)"
+                                  : "timed out opening Fastboot USB");
     if (fb_cmd(&fb, "getvar:product", rep) < 0 || strncmp(rep, "OKAY", 4) ||
         (rep[4] && strncmp(rep + 4, b->name, strlen(b->name)))) {
         fb_close(&fb);

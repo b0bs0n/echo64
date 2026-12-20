@@ -486,6 +486,34 @@ int main(void) {
     if (system(cmd)) {
     }
 #endif
+#ifdef __linux__
+    /* Verify Fastboot USB descriptor parsing and sysfs binary reads (st_size=65553 > EOF). */
+    static const uint8_t fb_desc[] = {
+        18,   1,    0x00, 0x02, 0x00, 0x00, 0x00, 64,   0x49, 0x19, 0x60, 0x06,
+        0x00, 0x01, 1,    2,    3,    1,    9,    2,    32,   0,    1,    1,
+        0,    0xc0, 50,   9,    4,    0,    0,    2,    0xff, 0x42, 0x03, 0,
+        7,    5,    0x81, 0x02, 0x00, 0x02, 0,    7,    5,    0x01, 0x02, 0x00,
+        0x02, 0};
+    int lifn = -1, lei = -1, leo = -1;
+    ASSERT_TRUE(fb_parse_desc(fb_desc, sizeof(fb_desc), &lifn, &lei, &leo));
+    ASSERT_TRUE(lifn == 0 && lei == 0x81 && leo == 0x01);
+    ASSERT_TRUE(!fb_parse_desc(fb_desc, 18, &lifn, &lei, &leo));
+    DIR *ud = opendir("/sys/bus/usb/devices");
+    if (ud) {
+        struct dirent *ude;
+        while ((ude = readdir(ud)) != NULL) {
+            char dp[512];
+            uint8_t dbin[4096];
+            snprintf(dp, sizeof(dp), "/sys/bus/usb/devices/%s/descriptors", ude->d_name);
+            if (access(dp, R_OK) != 0)
+                continue;
+            size_t dn = sys_read_bin(dp, dbin, sizeof(dbin));
+            ASSERT_TRUE(dn >= 18 && dbin[0] == 18 && dbin[1] == 1);
+            break;
+        }
+        closedir(ud);
+    }
+#endif
     static const struct {
         const char *env, *pfx;
         uint32_t code_off;
