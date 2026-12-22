@@ -3094,9 +3094,9 @@ static const char TARGET_AGENT_SH[] =
     "  if [ -d \"$R/data\" ] && { [ -n \"$R\" ] || grep -q ' /data ' /proc/mounts 2>/dev/null; }; then D=\"$R/data\"; mnt=0; else D=\"$R/mnt/data\"; mkdir -p \"$D\"; mnt=0; if [ -z \"$R\" ] && ! grep -q ' /mnt/data ' /proc/mounts 2>/dev/null; then mount -t ubifs -o rw,noatime ubi0:userdata /mnt/data || exit 1; mnt=1; fi; fi\n"
     "  umask 077; mkdir -p -m 0700 \"$D/techo5-linux\"; dstw=\"$D/techo5-linux/wpa_supplicant.conf\"\n"
     "  if [ \"$1\" = new ]; then mv -f \"$R/tmp/e64/wpa.conf\" \"$dstw\" && chmod 600 \"$dstw\"\n  elif [ \"$1\" = reuse ]; then case \"$2\" in\n"
-    "    *WifiConfigStore.xml) awk -v cc=\"$3\" 'BEGIN{print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc;print \"\"}{gsub(/></,\">\\n<\");n=split($0,a,\"\\n\");for(i=1;i<=n;i++){if(a[i]~/<Network>/){b=1;s=\"\";k=\"\"}else if(b&&a[i]~/name=\"SSID\">/){s=a[i];sub(/^[^>]*>/,\"\",s);sub(/<.*$/,\"\",s);gsub(/&quot;/,\"\\\"\",s)}else if(b&&a[i]~/name=\"PreSharedKey\">/){k=a[i];sub(/^[^>]*>/,\"\",k);sub(/<.*$/,\"\",k);gsub(/&quot;/,\"\\\"\",k)}else if(b&&a[i]~/<\\/Network>/){if(s!=\"\"){print \"network={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\";print(k!=\"\"?\"\\tpsk=\"k:\"\\tkey_mgmt=NONE\");print \"}\";ok++}b=0}}}END{if(!ok)exit 1}' \"$2\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;;\n"
-    "    *wifi.conf) awk -v cc=\"$3\" '/^[ \\t]*ssid=/{sub(/^[ \\t]*ssid=/,\"\");sub(/\\r$/,\"\");s=$0}/^[ \\t]*psk=/{sub(/^[ \\t]*psk=/,\"\");sub(/\\r$/,\"\");k=$0}END{if(s==\"\"||k==\"\")exit 1;print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc;print \"\\nnetwork={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\\tpsk=\"k\"\\n}\"}' \"$2\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;;\n"
-    "    *) awk -v cc=\"$3\" 'BEGIN{print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc}/^[ \\t]*network[ \\t]*=/{b=1;print \"\\nnetwork={\";next}b&&/^[ \\t]*\\}/{b=0;print \"}\";ok++;next}b&&/^[ \\t]*(ssid|psk|key_mgmt|scan_ssid|priority|ieee80211w)[ \\t]*=/{sub(/^[ \\t]+/,\"\");sub(/\\r$/,\"\");print \"\\t\"$0}END{if(!ok)exit 1}' \"$2\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;; esac || { [ \"$mnt\" = 1 ] && umount /mnt/data; exit 1; }; fi\n"
+    "    *WifiConfigStore.xml) awk -v cc=\"$3\" -v fl=\"5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700 5720 5745 5765 5785 5805 5825\" 'BEGIN{print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc;print \"\"}{gsub(/></,\">\\n<\");n=split($0,a,\"\\n\");for(i=1;i<=n;i++){if(a[i]~/<Network>/){b=1;s=\"\";k=\"\"}else if(b&&a[i]~/name=\"SSID\">/){s=a[i];sub(/^[^>]*>/,\"\",s);sub(/<.*$/,\"\",s);gsub(/&quot;/,\"\\\"\",s)}else if(b&&a[i]~/name=\"PreSharedKey\">/){k=a[i];sub(/^[^>]*>/,\"\",k);sub(/<.*$/,\"\",k);gsub(/&quot;/,\"\\\"\",k)}else if(b&&a[i]~/<\\/Network>/){if(s!=\"\"){km=(k!=\"\"?\"\\tpsk=\"k:\"\\tkey_mgmt=NONE\");print \"network={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\"km\"\\n\\tfreq_list=\"fl\"\\n\\tpriority=10\\n}\\n\\nnetwork={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\"km\"\\n\\tpriority=1\\n}\";ok++}b=0}}}END{if(!ok)exit 1}' \"$2\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;;\n"
+    "    *wifi.conf) awk -v cc=\"$3\" -v fl=\"5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700 5720 5745 5765 5785 5805 5825\" '/^[ \\t]*ssid=/{sub(/^[ \\t]*ssid=/,\"\");sub(/\\r$/,\"\");s=$0}/^[ \\t]*psk=/{sub(/^[ \\t]*psk=/,\"\");sub(/\\r$/,\"\");k=$0}END{if(s==\"\"||k==\"\")exit 1;print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc;print \"\\nnetwork={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\\tpsk=\"k\"\\n\\tfreq_list=\"fl\"\\n\\tpriority=10\\n}\\n\\nnetwork={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\\tpsk=\"k\"\\n\\tpriority=1\\n}\"}' \"$2\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;;\n"
+    "    *) awk -v cc=\"$3\" 'BEGIN{print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc}/^[ \\t]*network[ \\t]*=/{b=1;print \"\\nnetwork={\";next}b&&/^[ \\t]*\\}/{b=0;print \"}\";ok++;next}b&&/^[ \\t]*(ssid|psk|key_mgmt|scan_ssid|priority|freq_list|ieee80211w)[ \\t]*=/{sub(/^[ \\t]+/,\"\");sub(/\\r$/,\"\");print \"\\t\"$0}END{if(!ok)exit 1}' \"$2\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;; esac || { [ \"$mnt\" = 1 ] && umount /mnt/data; exit 1; }; fi\n"
     "  if [ \"$4\" = new ]; then mv -f \"$R/tmp/e64/authorized_keys\" \"$D/techo5-linux/authorized_keys\" && chmod 600 \"$D/techo5-linux/authorized_keys\" && rm -f \"$D/cannoli64/authorized_keys\"; elif [ \"$4\" = reuse ] && [ \"$5\" != \"$D/techo5-linux/authorized_keys\" ]; then cp \"$5\" \"$D/techo5-linux/authorized_keys\" && chmod 600 \"$D/techo5-linux/authorized_keys\"; fi\n"
     "  for p in \"name|$D/misc/echolocal/name|644\" \"hostname|$D/techo5-linux/hostname|644\" \"psk|$D/misc/echolocal/psk|600\" \"world|$D/techo5-linux/firstboot-world|644\"; do k=\"${p%%|*}\"; r=\"${p#*|}\"; d=\"${r%%|*}\"; m=\"${r#*|}\"; [ -f \"$R/tmp/e64/$k\" ] && mkdir -p -m 0700 \"${d%/*}\" && mv -f \"$R/tmp/e64/$k\" \"$d\" && chmod \"$m\" \"$d\"; done; sync; [ \"$mnt\" = 1 ] && umount /mnt/data || true; echo \"SEED=OK\" ;;\nesac\n";
 typedef struct {
@@ -3280,11 +3280,19 @@ static int build_wpa(const char *ssid, const char *psk, const char *cc, char *ou
     }
     es[eo] = '\0';
     ep[po] = '\0';
+    static const char FREQ_5GHZ[] =
+        "5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 "
+        "5680 5700 5720 5745 5765 5785 5805 5825";
+    const char *pq = h64 ? "" : "\"", *pv = h64 ? psk : ep;
     int n = snprintf(
         out, cap,
-        "ctrl_interface=/run/wpa\nupdate_config=1\ncountry=%c%c\n\nnetwork={\n    ssid=\"%s\"\n    psk=%s%s%s\n    key_mgmt=WPA-PSK\n}\n",
-        toupper((unsigned char)cc[0]), toupper((unsigned char)cc[1]), es, h64 ? "" : "\"",
-        h64 ? psk : ep, h64 ? "" : "\"");
+        "ctrl_interface=/run/wpa\nupdate_config=1\ncountry=%c%c\n\n"
+        "network={\n    ssid=\"%s\"\n    psk=%s%s%s\n    key_mgmt=WPA-PSK\n"
+        "    freq_list=%s\n    priority=10\n}\n\n"
+        "network={\n    ssid=\"%s\"\n    psk=%s%s%s\n    key_mgmt=WPA-PSK\n"
+        "    priority=1\n}\n",
+        toupper((unsigned char)cc[0]), toupper((unsigned char)cc[1]), es, pq, pv, pq, FREQ_5GHZ, es,
+        pq, pv, pq);
     e64_wipe(ep, sizeof(ep));
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }

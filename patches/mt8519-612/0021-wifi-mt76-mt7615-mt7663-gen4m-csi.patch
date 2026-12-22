@@ -13,9 +13,15 @@ completely unchanged, and when detected:
   UNI-only offload features (hw_scan, PS/WoWLAN, ARP_FILTER, beacon_filter).
 - Clear MT_DMA_RCFR0 MCU_RX_MGMT/CTL bits so mac80211 software scan receives
   beacons and probe responses.
-- Apply minstrel_ht's active rate via MT_TXD2_FIX_RATE so data frames honor
-  TXD7 SPE_IDX on 1x1 WF1 boards, and decline RX A-MPDU (IEEE80211_AMPDU_RX_START)
-  so bulk TCP RX runs at full rate without stalling on unpopulated WTBL RX BA.
+- Populate hardware WTBL DW3 SPE_IDX (=24) and DW5 Short GI flags directly on
+  station add/rate update (gen4m ignores STA_REC_WTBL inside STA_REC_UPDATE)
+  so native hardware 4-rate auto-rate TX with retry fallback works on 1x1 WF1
+  boards, with a 6 Mbps OFDM fallback only until the first rate table write.
+- Decline both RX and TX A-MPDU (IEEE80211_AMPDU_{RX,TX}_START) and set
+  MT_TXD2_BA_DISABLE so bulk TCP RX and TX run without stalling on unpopulated
+  WTBL BA windows.
+- Stop hardware CSI capture before CHANNEL_SWITCH / disassoc and re-arm on
+  operating-channel return / assoc so scans and band roams never wedge N9.
 - Register /dev/mt76_csi (256-frame kernel ring buffer, per-open reader cursors,
   blocking read()/poll(), ktime_get_ns() RX timestamps, fixed 1072-byte parsed
   frames with 256-subcarrier complex I/Q and TA MAC) plus write() control
@@ -44,7 +50,15 @@ completely unchanged, and when detected:
  
  #define MT7615_MAX_INTERFACES		16
  #define MT7615_MAX_WMM_SETS		4
-@@ -272,6 +273,7 @@
+@@ -136,6 +137,7 @@
+ 	u8 n_rates;
+ 
+ 	u8 rate_probe;
++	u32 gen4m_w5_sgi;
+ };
+ 
+ struct mt7615_vif {
+@@ -272,6 +274,7 @@
  	bool fw_debug;
  	bool flash_eeprom;
  	bool dbdc_support;
@@ -52,7 +66,7 @@ completely unchanged, and when detected:
  
  	u8 fw_ver;
  
-@@ -285,6 +287,7 @@
+@@ -285,6 +288,7 @@
  
  	struct mt76_connac_pm pm;
  	struct mt76_connac_coredump coredump;
@@ -60,6 +74,17 @@ completely unchanged, and when detected:
  };
  
  enum tx_pkt_queue_idx {
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/regs.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/regs.h
+@@ -419,6 +419,8 @@
+ 
+ #define MT_WTBL_W2_KEY_TYPE		GENMASK(7, 4)
+ 
++#define MT_WTBL_W3_SPE_IDX		GENMASK(20, 16)
++
+ #define MT_WTBL_UPDATE			MT_WTBL_OFF(0x030)
+ #define MT_WTBL_UPDATE_WLAN_IDX		GENMASK(7, 0)
+ #define MT_WTBL_UPDATE_RXINFO_UPDATE	BIT(11)
 --- a/drivers/net/wireless/mediatek/mt76/mt7615/init.c
 +++ b/drivers/net/wireless/mediatek/mt76/mt7615/init.c
 @@ -117,7 +117,7 @@
@@ -90,7 +115,15 @@ completely unchanged, and when detected:
  
 --- a/drivers/net/wireless/mediatek/mt76/mt7615/main.c
 +++ b/drivers/net/wireless/mediatek/mt76/mt7615/main.c
-@@ -238,6 +238,8 @@
+@@ -10,6 +10,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/module.h>
+ #include "mt7615.h"
++#include "mac.h"
+ #include "mcu.h"
+ 
+ static bool mt7615_dev_running(struct mt7615_dev *dev)
+@@ -238,6 +239,8 @@
  	}
  
  	ret = mt7615_mcu_add_dev_info(phy, vif, true);
@@ -99,7 +132,7 @@ completely unchanged, and when detected:
  out:
  	mt7615_mutex_release(dev);
  
-@@ -270,6 +272,10 @@
+@@ -270,6 +273,10 @@
  
  	rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
  
@@ -110,7 +143,28 @@ completely unchanged, and when detected:
  	dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
  	dev->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
  	phy->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
-@@ -531,7 +537,19 @@
+@@ -303,6 +310,9 @@
+ 			goto out;
+ 	}
+ 
++	if (dev->gen4m_fw && !ext_phy && dev->csi.enabled)
++		mt7615_csi_stop_hw_locked(dev);
++
+ 	ret = mt7615_mcu_set_chan_info(phy, MCU_EXT_CMD(CHANNEL_SWITCH));
+ 	if (ret)
+ 		goto out;
+@@ -321,6 +331,10 @@
+ 	phy->noise = 0;
+ 	phy->chfreq = mt76_rr(dev, MT_CHFREQ(ext_phy));
+ 
++	if (dev->gen4m_fw && !ext_phy && dev->csi.enabled &&
++	    !mphy->offchannel && dev->csi.sta_omac_idx >= 0)
++		mt7615_csi_apply_locked(dev);
++
+ out:
+ 	mt76_connac_power_save_sched(mphy, &dev->pm);
+ 
+@@ -531,7 +545,19 @@
  			     MT_WF_RFCR_DROP_NDPA);
  
  	*total_flags = flags;
@@ -131,7 +185,7 @@ completely unchanged, and when detected:
  
  	if (*total_flags & FIF_CONTROL)
  		mt76_clear(dev, MT_WF_RFCR1(band), ctl_flags);
-@@ -606,15 +624,19 @@
+@@ -606,15 +632,23 @@
  		mt76_connac_mcu_set_vif_ps(&dev->mt76, vif);
  
  	if ((changed & BSS_CHANGED_ARP_FILTER) &&
@@ -147,13 +201,45 @@ completely unchanged, and when detected:
 +	if (changed & BSS_CHANGED_ASSOC) {
  		mt7615_mac_set_beacon_filter(phy, vif, vif->cfg.assoc);
 +		if (dev->gen4m_fw && vif->type == NL80211_IFTYPE_STATION &&
-+		    vif->cfg.assoc && dev->csi.enabled)
-+			mt7615_csi_apply_locked(dev);
++		    dev->csi.enabled) {
++			if (vif->cfg.assoc)
++				mt7615_csi_apply_locked(dev);
++			else
++				mt7615_csi_stop_hw_locked(dev);
++		}
 +	}
  
  	if (changed & BSS_CHANGED_MU_GROUPS)
  		 mt7615_update_mu_group(hw, vif, info);
-@@ -824,6 +846,10 @@
+@@ -670,6 +704,27 @@
+ 	if (err)
+ 		return err;
+ 
++	if (dev->gen4m_fw) {
++		u32 addr = mt7615_mac_wtbl_addr(dev, idx);
++		u32 sgi = 0;
++
++		mt76_rmw(dev, addr + 3 * 4, MT_WTBL_W3_SPE_IDX,
++			 FIELD_PREP(MT_WTBL_W3_SPE_IDX, 24));
++		if (sta->deflink.ht_cap.ht_supported) {
++			if (sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_SGI_20)
++				sgi |= MT_WTBL_W5_SHORT_GI_20;
++			if (sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_SGI_40)
++				sgi |= MT_WTBL_W5_SHORT_GI_40;
++		}
++		if (sta->deflink.vht_cap.vht_supported) {
++			if (sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_SHORT_GI_80)
++				sgi |= MT_WTBL_W5_SHORT_GI_80;
++			if (sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_SHORT_GI_160)
++				sgi |= MT_WTBL_W5_SHORT_GI_160;
++		}
++		msta->gen4m_w5_sgi = sgi;
++	}
++
+ 	mt76_connac_power_save_sched(phy->mt76, &dev->pm);
+ 
+ 	return err;
+@@ -824,6 +879,10 @@
  
  	switch (action) {
  	case IEEE80211_AMPDU_RX_START:
@@ -164,7 +250,18 @@ completely unchanged, and when detected:
  		mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn,
  				   params->buf_size);
  		ret = mt7615_mcu_add_rx_ba(dev, params, true);
-@@ -1094,7 +1120,7 @@
+@@ -846,6 +905,10 @@
+ 		ret = mt7615_mcu_add_tx_ba(dev, params, false);
+ 		break;
+ 	case IEEE80211_AMPDU_TX_START:
++		if (dev->gen4m_fw) {
++			ret = -EOPNOTSUPP;
++			break;
++		}
+ 		ssn = mt7615_mac_get_sta_tid_sn(dev, msta->wcid.idx, tid);
+ 		params->ssn = ssn;
+ 		ret = IEEE80211_AMPDU_TX_START_IMMEDIATE;
+@@ -1094,7 +1157,7 @@
  	int err;
  
  	/* fall-back to sw-scan */
@@ -175,36 +272,24 @@ completely unchanged, and when detected:
  	mt7615_mutex_acquire(dev);
 --- a/drivers/net/wireless/mediatek/mt76/mt7615/mac.c
 +++ b/drivers/net/wireless/mediatek/mt76/mt7615/mac.c
-@@ -862,6 +862,38 @@
+@@ -796,7 +796,7 @@
+ 	}
+ 	txwi[2] = cpu_to_le32(val);
+ 
+-	if (!(info->flags & IEEE80211_TX_CTL_AMPDU))
++	if (dev->gen4m_fw || !(info->flags & IEEE80211_TX_CTL_AMPDU))
+ 		txwi[2] |= cpu_to_le32(MT_TXD2_BA_DISABLE);
+ 
+ 	txwi[4] = 0;
+@@ -862,6 +862,17 @@
  	if (info->flags & IEEE80211_TX_CTL_NO_ACK)
  		txwi[3] |= cpu_to_le32(MT_TXD3_NO_ACK);
  
 +	if (dev->gen4m_fw && !beacon && !(txwi[2] & cpu_to_le32(MT_TXD2_FIX_RATE))) {
-+		bool applied = false;
++		struct mt7615_sta *msta_r = sta ? (struct mt7615_sta *)sta->drv_priv : NULL;
 +
-+		if (sta) {
-+			struct mt7615_sta *msta_r = (struct mt7615_sta *)sta->drv_priv;
-+			u32 rs_idx = READ_ONCE(msta_r->rate_set_tsf) & 1;
-+			struct ieee80211_tx_rate r0 = msta_r->rateset[rs_idx].rates[0];
-+
-+			if (r0.idx >= 0) {
-+				bool stbc = info->flags & IEEE80211_TX_CTL_STBC;
-+				u8 rbw = 0;
-+				u16 rv = mt7615_mac_tx_rate_val(dev, mphy, &r0, stbc, &rbw);
-+
-+				txwi[2] |= cpu_to_le32(MT_TXD2_FIX_RATE);
-+				txwi[6] = cpu_to_le32(MT_TXD6_FIXED_BW |
-+						      FIELD_PREP(MT_TXD6_BW, rbw) |
-+						      FIELD_PREP(MT_TXD6_TX_RATE, rv));
-+				if (r0.flags & IEEE80211_TX_RC_SHORT_GI)
-+					txwi[6] |= cpu_to_le32(MT_TXD6_SGI);
-+				if (info->flags & IEEE80211_TX_CTL_LDPC)
-+					txwi[6] |= cpu_to_le32(MT_TXD6_LDPC);
-+				applied = true;
-+			}
-+		}
-+		if (!applied) {
-+			/* Fallback to 6 Mbps OFDM until minstrel_ht populates rateset */
++		if (!msta_r || !(msta_r->wcid.tx_info & MT_WCID_TX_INFO_SET)) {
++			/* Fallback to 6 Mbps OFDM until WTBL rate table is populated */
 +			txwi[2] |= cpu_to_le32(MT_TXD2_FIX_RATE | MT_TXD2_BA_DISABLE);
 +			txwi[6] = cpu_to_le32(MT_TXD6_FIXED_BW |
 +					      FIELD_PREP(MT_TXD6_TX_RATE, 0x04b));
@@ -214,7 +299,7 @@ completely unchanged, and when detected:
  	val = FIELD_PREP(MT_TXD7_TYPE, fc_type) |
  	      FIELD_PREP(MT_TXD7_SUB_TYPE, fc_stype) |
  	      FIELD_PREP(MT_TXD7_SPE_IDX, 0x18);
-@@ -2281,7 +2313,7 @@
+@@ -2281,7 +2292,7 @@
  	bool ext_phy = phy != &dev->phy;
  	int err;
  
@@ -258,7 +343,7 @@ completely unchanged, and when detected:
  	return mt76_connac_mcu_set_pm(&dev->mt76, band, state);
  }
  
-@@ -1560,6 +1579,12 @@
+@@ -1561,6 +1580,12 @@
  	dev_info(dev->mt76.dev, "N9 Firmware Version: %.10s, Build Time: %.15s\n",
  		 hdr->fw_ver, hdr->build_date);
  	dev_info(dev->mt76.dev, "Region number: 0x%x\n", hdr->n_region);
@@ -271,7 +356,7 @@ completely unchanged, and when detected:
  
  	base_addr = fw->data + fw->size - FW_V3_COMMON_TAILER_SIZE;
  	for (i = 0; i < hdr->n_region; i++) {
-@@ -1686,7 +1711,7 @@
+@@ -1687,7 +1712,7 @@
  	}
  
  #ifdef CONFIG_PM
@@ -290,9 +375,23 @@ completely unchanged, and when detected:
  	ieee80211_unregister_hw(dev->mt76.hw);
  	mt76s_deinit(&dev->mt76);
  	mt76_free_device(&dev->mt76);
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/usb_sdio.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/usb_sdio.c
+@@ -83,6 +83,11 @@
+ 	w5 |= FIELD_PREP(MT_WTBL_W5_BW_CAP, rate->bw) |
+ 	      FIELD_PREP(MT_WTBL_W5_CHANGE_BW_RATE,
+ 			 rate->bw_idx ? rate->bw_idx - 1 : 7);
++	if (dev->gen4m_fw) {
++		w5 &= ~(MT_WTBL_W5_SHORT_GI_20 | MT_WTBL_W5_SHORT_GI_40 |
++			MT_WTBL_W5_SHORT_GI_80 | MT_WTBL_W5_SHORT_GI_160);
++		w5 |= sta->gen4m_w5_sgi;
++	}
+ 
+ 	mt76_wr(dev, MT_WTBL_RIUCR0, w5);
+ 
 --- /dev/null
 +++ b/drivers/net/wireless/mediatek/mt76/mt7615/csi.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,71 @@
 +/* SPDX-License-Identifier: ISC */
 +/*
 + * MediaTek MT7663 gen4m Channel State Information (CSI) ring buffer interface.
@@ -361,11 +460,12 @@ completely unchanged, and when detected:
 +void mt7615_csi_exit(struct mt7615_dev *dev);
 +void mt7615_csi_rx_event(struct mt7615_dev *dev, struct sk_buff *skb);
 +int mt7615_csi_apply_locked(struct mt7615_dev *dev);
++void mt7615_csi_stop_hw_locked(struct mt7615_dev *dev);
 +
 +#endif
 --- /dev/null
 +++ b/drivers/net/wireless/mediatek/mt76/mt7615/csi.c
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,521 @@
 +// SPDX-License-Identifier: ISC
 +/*
 + * MediaTek MT7663 gen4m CSI capture and /dev/mt76_csi ring buffer.
@@ -450,6 +550,14 @@ completely unchanged, and when detected:
 +			  MT_WF_RFCR_DROP_PROBEREQ);
 +
 +	mt76_wr(dev, MT_WF_RFCR(0), rfcr);
++}
++
++void mt7615_csi_stop_hw_locked(struct mt7615_dev *dev)
++{
++	if (!dev->gen4m_fw)
++		return;
++
++	mt7615_csi_send_cmd(dev, CSI_CTRL_MODE_STOP, 0, 0, 0, 0);
 +}
 +
 +int mt7615_csi_apply_locked(struct mt7615_dev *dev)

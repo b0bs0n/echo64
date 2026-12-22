@@ -79,7 +79,7 @@ static void make_synth_uboot(const e64_board_t *b, int var, uint8_t *buf) {
 }
 
 int main(void) {
-    char h[65], b64[45], nh[65], rh[65], err[256] = "", wpa[512], hn[64], psk[45];
+    char h[65], b64[45], nh[65], rh[65], err[256] = "", wpa[1024], hn[64], psk[45];
     uint8_t dec[128], rnd[32];
     e64_sha256_hex((const uint8_t *)"", 0, h);
     ASSERT_STREQ(h, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -172,7 +172,9 @@ int main(void) {
             e64_validate_boot_fit(fit, 392, &E64_BOARDS[1 - i], false, NULL, err, sizeof(err)) < 0);
     }
     ASSERT_TRUE(build_wpa("My\"Net", "secret123", "de", wpa, sizeof(wpa)) == 0 &&
-                strstr(wpa, "country=DE") && strstr(wpa, "ssid=\"My\\\"Net\""));
+                strstr(wpa, "country=DE") && strstr(wpa, "ssid=\"My\\\"Net\"") &&
+                strstr(wpa, "freq_list=5180 ") && strstr(wpa, "priority=10") &&
+                strstr(wpa, "priority=1\n"));
     ASSERT_TRUE(build_wpa("Net", "short", "US", wpa, sizeof(wpa)) < 0 &&
                 build_wpa("Net", "secret123", "USA", wpa, sizeof(wpa)) < 0);
     derive_host("  Kitchen Echo (Dot 5)! ", hn);
@@ -463,7 +465,9 @@ int main(void) {
     ASSERT_STREQ(h, orig_ub_sha);
     snprintf(p, sizeof(p), "%s/data/techo5-linux/wpa_supplicant.conf", migd);
     rb = e64_read_file(p, &rl);
-    ASSERT_TRUE(rb && strstr((char *)rb, "ssid=\"MigNet\""));
+    ASSERT_TRUE(rb && strstr((char *)rb, "ssid=\"MigNet\"") &&
+                strstr((char *)rb, "freq_list=5180 ") && strstr((char *)rb, "priority=10") &&
+                strstr((char *)rb, "priority=1\n"));
     free(rb);
     snprintf(p, sizeof(p), "%s/data/techo5-linux/authorized_keys", migd);
     rb = e64_read_file(p, &rl);
