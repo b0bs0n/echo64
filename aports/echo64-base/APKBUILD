@@ -19,11 +19,9 @@ depends="
 	ca-certificates-bundle
 	dropbear
 	dropbear-scp
-	echo64-firmware-mt7663
 	echo64-keys
 	iproute2-minimal
 	iw
-	mtd-utils-ubi
 	musl
 	musl-utils
 	openssh-sftp-server

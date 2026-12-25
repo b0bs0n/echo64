@@ -38,20 +38,32 @@
 
 #include "echo64_boards.h"
 
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
 typedef struct {
     const char *name;
     const char *compatible;
+    e64_storage_t storage;
+    e64_boot_fmt_t boot_fmt;
+    uint32_t boot_limit;
+    uint32_t system_max;
+    const char *boot_filename;
+    const char *boot_dev;
     uint32_t payload_len;
     uint32_t hash_off;
     uint32_t i1_off;
     uint32_t i2_off;
 } ota_board_t;
 
-static const ota_board_t OTA_BOARDS[2] = {
-    {"cannoli", "amazon,cannoli", E64_CANNOLI_PAYLOAD_LEN, E64_CANNOLI_HASH_OFF, E64_CANNOLI_B0,
+static const ota_board_t OTA_BOARDS[] = {
+    {"cannoli", "amazon,cannoli", E64_STORAGE_UBI, E64_BOOT_FIT, E64_BOOT_LIMIT, E64_SYSTEM_MAX,
+     "boot.itb", NULL, E64_CANNOLI_PAYLOAD_LEN, E64_CANNOLI_HASH_OFF, E64_CANNOLI_B0,
      E64_CANNOLI_B1},
-    {"churro", "amazon,churro", E64_CHURRO_PAYLOAD_LEN, E64_CHURRO_HASH_OFF, E64_CHURRO_B0,
+    {"churro", "amazon,churro", E64_STORAGE_UBI, E64_BOOT_FIT, E64_BOOT_LIMIT, E64_SYSTEM_MAX,
+     "boot.itb", NULL, E64_CHURRO_PAYLOAD_LEN, E64_CHURRO_HASH_OFF, E64_CHURRO_B0,
      E64_CHURRO_B1},
+    {"crown", "amazon,crown", E64_STORAGE_EMMC, E64_BOOT_ANDROID, E64_CROWN_BOOT_LIMIT,
+     E64_EMMC_SYSTEM_MAX, "boot.img", "/dev/block/by-name/boot", 0u, 0u, 0u, 0u},
 };
 
 /* --- Streaming FIPS 180-4 SHA-256 --- */
@@ -185,8 +197,10 @@ static const char *dev_dir(void) { return env_or("ECHO64_OTA_DEV_DIR", "/dev"); 
 static const char *slot_file_path(void) { return env_or("ECHO64_OTA_SLOT_FILE", "/etc/echo64-slot"); }
 static const char *board_file_path(void) { return env_or("ECHO64_OTA_BOARD_FILE", "/etc/echo64-board"); }
 static const char *data_dir_path(void) { return env_or("ECHO64_OTA_DATA_DIR", "/data"); }
+static const char *store_dir_path(void) { return env_or("ECHO64_OTA_STORE_DIR", "/store"); }
 static const char *crit_log_path(void) { return env_or("ECHO64_OTA_LOG", "/run/echo64-ota.log"); }
 static const char *lock_file_path(void) { return env_or("ECHO64_OTA_LOCK", "/run/echo64-ota.lock"); }
+static const char *sys_block_dir(void) { return env_or("ECHO64_OTA_SYS_BLOCK", "/sys/class/block"); }
 static bool is_fake_ubi(void) { return strcmp(env_or("ECHO64_OTA_FAKE_UBI", "0"), "1") == 0; }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -198,6 +212,51 @@ static bool fmt_str(char *dst, size_t cap, const char *fmt, ...) {
     int n = vsnprintf(dst, cap, fmt, ap);
     va_end(ap);
     return n >= 0 && (size_t)n < cap;
+}
+
+static bool emmc_boot_dev_path(const ota_board_t *b, char out[PATH_MAX]) {
+    const char *ov = getenv("ECHO64_OTA_BOOT_DEV");
+    if (ov && *ov)
+        return fmt_str(out, PATH_MAX, "%s", ov);
+    const char *def = (b && b->boot_dev) ? b->boot_dev : "/dev/block/by-name/boot";
+    if (access(def, F_OK) == 0)
+        return fmt_str(out, PATH_MAX, "%s", def);
+    DIR *d = opendir(sys_block_dir());
+    if (!d)
+        return false;
+    struct dirent *de;
+    bool found = false;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "mmcblk0p", 8) != 0 || !isdigit((unsigned char)de->d_name[8]))
+            continue;
+        char uev[PATH_MAX];
+        if (!fmt_str(uev, sizeof(uev), "%s/%s/uevent", sys_block_dir(), de->d_name))
+            continue;
+        FILE *f = fopen(uev, "r");
+        if (!f)
+            continue;
+        char ln[256];
+        bool is_boot = false;
+        while (fgets(ln, sizeof(ln), f)) {
+            ln[strcspn(ln, "\r\n")] = '\0';
+            if (strcmp(ln, "PARTNAME=boot") == 0) {
+                is_boot = true;
+                break;
+            }
+        }
+        fclose(f);
+        if (is_boot) {
+            char cand[PATH_MAX];
+            if (fmt_str(cand, sizeof(cand), "%s/%s", dev_dir(), de->d_name) &&
+                access(cand, F_OK) == 0) {
+                (void)fmt_str(out, PATH_MAX, "%s", cand);
+                found = true;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return found;
 }
 
 static int g_crit_fd = -1;
@@ -414,7 +473,7 @@ static bool sha256_path_prefix(const char *path, uint64_t limit, uint8_t out[32]
 /* --- Board, Active Slot, and UBI Discovery --- */
 
 static const ota_board_t *find_board_by_name(const char *name) {
-    for (size_t i = 0; i < 2; i++)
+    for (size_t i = 0; i < ARRAY_SIZE(OTA_BOARDS); i++)
         if (strcmp(OTA_BOARDS[i].name, name) == 0)
             return &OTA_BOARDS[i];
     return NULL;
@@ -439,7 +498,7 @@ static const ota_board_t *detect_board(void) {
     for (ssize_t off = 0; off < n;) {
         const char *s = buf + off;
         size_t sl = strlen(s);
-        for (size_t i = 0; i < 2; i++)
+        for (size_t i = 0; i < ARRAY_SIZE(OTA_BOARDS); i++)
             if (strcmp(s, OTA_BOARDS[i].compatible) == 0)
                 return &OTA_BOARDS[i];
         off += (ssize_t)sl + 1;
@@ -694,6 +753,12 @@ static int slot_ctl_run(const char *cmd, char target, const char *vol_name, cons
     if (!board) {
         if (!quiet)
             ota_err("ERROR: unsupported or unknown echo64 board");
+        return 1;
+    }
+    if (board->storage != E64_STORAGE_UBI) {
+        if (!quiet)
+            ota_err("ERROR: echo64-slot-ctl only applies to UBI boards; use echo64-ota on %s",
+                    board->name);
         return 1;
     }
     char dev_path[PATH_MAX];
@@ -1162,6 +1227,682 @@ static void clear_boot_ok_stamp(char slot) {
     (void)unlink(p);
 }
 
+/* --- eMMC A/B Slot Storage & Android boot.img v0 Support --- */
+
+typedef struct {
+    char active;
+    char prev;
+    int trial;
+    int tries;
+    int boot_restored;
+    char boot_sha[65];
+} emmc_slot_state_t;
+
+static void fsync_dir(const char *dir) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)fsync(fd);
+        close(fd);
+    }
+}
+
+static void fsync_parent_dir(const char *path) {
+    char dir[PATH_MAX];
+    const char *sl = strrchr(path, '/');
+    if (!sl)
+        return;
+    size_t len = (sl == path) ? 1u : (size_t)(sl - path);
+    if (len >= sizeof(dir))
+        return;
+    memcpy(dir, path, len);
+    dir[len] = '\0';
+    fsync_dir(dir);
+}
+
+static bool ota_fdt_root_has_compat(const uint8_t *b, size_t len, const char *compat,
+                                    uint32_t *total_out) {
+    if (len < 40u || memcmp(b, FIT_MAGIC, 4u) != 0)
+        return false;
+    uint32_t total = be32(b + 4u);
+    uint32_t off_s = be32(b + 8u);
+    uint32_t off_str = be32(b + 12u);
+    uint32_t off_rsv = be32(b + 16u);
+    uint32_t sz_str = be32(b + 32u);
+    uint32_t sz_s = be32(b + 36u);
+    if (total < 40u || total > len || off_s < 40u || off_rsv < 40u || off_rsv > off_s ||
+        (uint64_t)off_s + sz_s > total || (uint64_t)off_str + sz_str > total)
+        return false;
+    if (total_out)
+        *total_out = total;
+
+    const uint8_t *st = b + off_str;
+    size_t pos = off_s, end = (size_t)off_s + (size_t)sz_s, depth = 0;
+    size_t clen = strlen(compat);
+    while (pos + 4u <= end) {
+        uint32_t tag = be32(b + pos);
+        pos += 4u;
+        if (tag == 1u) {
+            const uint8_t *nul = (const uint8_t *)memchr(b + pos, 0, end - pos);
+            if (!nul || depth >= 32u)
+                return false;
+            depth++;
+            pos = ((size_t)(nul - b) + 4u) & ~3u;
+        } else if (tag == 2u) {
+            if (depth == 0u)
+                return false;
+            depth--;
+        } else if (tag == 3u) {
+            if (pos + 8u > end || depth == 0u)
+                return false;
+            uint32_t pl = be32(b + pos), no = be32(b + pos + 4u);
+            pos += 8u;
+            if (no >= sz_str || (size_t)pl > end - pos || !memchr(st + no, 0, sz_str - no))
+                return false;
+            size_t tend = (pos + (size_t)pl + 3u) & ~(size_t)3u;
+            if (depth == 1u && strcmp((const char *)(st + no), "compatible") == 0) {
+                for (size_t i = 0; i < pl;) {
+                    const uint8_t *nul = (const uint8_t *)memchr(b + pos + i, 0, pl - i);
+                    size_t sl = nul ? (size_t)(nul - (b + pos + i)) : (pl - i);
+                    if (sl == clen && memcmp(b + pos + i, compat, clen) == 0)
+                        return true;
+                    i += sl + 1u;
+                }
+            }
+            pos = tend;
+        } else if (tag == 9u) {
+            break;
+        } else if (tag != 4u) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool validate_android_boot_file(const ota_board_t *b, const char *path,
+                                       uint64_t *sz_out) {
+    struct stat st;
+    if (stat(path, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 2048 ||
+        (uint64_t)st.st_size > b->boot_limit) {
+        ota_err("ERROR: %s missing or outside 2048..%u B for Android boot.img", path,
+                b->boot_limit);
+        return false;
+    }
+    uint8_t hdr[2048];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || !read_full(fd, hdr, sizeof(hdr))) {
+        if (fd >= 0)
+            close(fd);
+        ota_err("ERROR: failed reading Android boot header from %s", path);
+        return false;
+    }
+    e64_aboot_info_t info;
+    if (!e64_aboot_parse_hdr(hdr, (size_t)st.st_size, b->boot_limit, &info)) {
+        close(fd);
+        ota_err("ERROR: %s failed Android boot.img v0 header validation", path);
+        return false;
+    }
+    if (strcmp(b->name, "crown") == 0 && strlen(info.cmdline) > E64_CROWN_CMDLINE_MAX) {
+        close(fd);
+        ota_err("ERROR: %s header cmdline (%zu chars) exceeds %s limit (%u)", path,
+                strlen(info.cmdline), b->name, E64_CROWN_CMDLINE_MAX);
+        return false;
+    }
+    if (strstr(info.cmdline, "echo64.install=1") != NULL) {
+        close(fd);
+        ota_err("ERROR: %s contains echo64.install=1; refusing to flash installer image", path);
+        return false;
+    }
+
+    /* Verify appended DTB /compatible matches this board */
+    uint8_t *kbuf = malloc(info.kernel_size);
+    if (!kbuf) {
+        close(fd);
+        ota_err("ERROR: out of memory validating %s", path);
+        return false;
+    }
+    bool kread = (lseek(fd, (off_t)info.page_size, SEEK_SET) == (off_t)info.page_size &&
+                  read_full(fd, kbuf, info.kernel_size));
+    close(fd);
+    if (!kread) {
+        free(kbuf);
+        ota_err("ERROR: failed reading kernel payload from %s", path);
+        return false;
+    }
+    bool compat_ok = false;
+    for (size_t off = 0; off + 40u <= info.kernel_size; off++) {
+        if (kbuf[off] != FIT_MAGIC[0] || memcmp(kbuf + off, FIT_MAGIC, 4u) != 0)
+            continue;
+        uint32_t dt_sz = 0;
+        if (ota_fdt_root_has_compat(kbuf + off, info.kernel_size - off, b->compatible, &dt_sz)) {
+            compat_ok = true;
+            break;
+        }
+        if (dt_sz >= 40u && dt_sz <= info.kernel_size - off)
+            off += (size_t)dt_sz - 1u;
+    }
+    free(kbuf);
+    if (!compat_ok) {
+        ota_err("ERROR: %s missing appended DTB matching compatible '%s'", path, b->compatible);
+        return false;
+    }
+
+    if (sz_out)
+        *sz_out = (uint64_t)st.st_size;
+    return true;
+}
+
+static bool emmc_read_slot_state(emmc_slot_state_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->active = '?';
+    st->prev = '?';
+    char p[PATH_MAX];
+    if (!fmt_str(p, sizeof(p), "%s/slot.state", store_dir_path()))
+        return false;
+    FILE *f = fopen(p, "r");
+    if (!f)
+        return false;
+    char ln[256];
+    while (fgets(ln, sizeof(ln), f)) {
+        ln[strcspn(ln, "\r\n")] = '\0';
+        if (strncmp(ln, "active=", 7) == 0 && (ln[7] == 'a' || ln[7] == 'b') && ln[8] == '\0')
+            st->active = ln[7];
+        else if (strncmp(ln, "prev=", 5) == 0 && (ln[5] == 'a' || ln[5] == 'b') && ln[6] == '\0')
+            st->prev = ln[5];
+        else if (strncmp(ln, "trial=", 6) == 0)
+            st->trial = atoi(ln + 6);
+        else if (strncmp(ln, "tries=", 6) == 0)
+            st->tries = atoi(ln + 6);
+        else if (strncmp(ln, "boot_restored=", 14) == 0)
+            st->boot_restored = atoi(ln + 14);
+        else if (strncmp(ln, "boot_sha=", 9) == 0)
+            (void)fmt_str(st->boot_sha, sizeof(st->boot_sha), "%s", ln + 9);
+    }
+    fclose(f);
+    return (st->active == 'a' || st->active == 'b');
+}
+
+static bool emmc_write_slot_state(const emmc_slot_state_t *st) {
+    char p[PATH_MAX], txt[512];
+    if (!fmt_str(p, sizeof(p), "%s/slot.state", store_dir_path()))
+        return false;
+    int n = snprintf(txt, sizeof(txt),
+                     "active=%c\nprev=%c\ntrial=%d\ntries=%d\nboot_restored=%d\nboot_sha=%s\n",
+                     st->active, (st->prev == 'a' || st->prev == 'b') ? st->prev : st->active,
+                     st->trial ? 1 : 0, st->tries < 0 ? 0 : st->tries,
+                     st->boot_restored ? 1 : 0, st->boot_sha);
+    if (n <= 0 || (size_t)n >= sizeof(txt))
+        return false;
+    if (!write_text_atomic(p, txt, 0644))
+        return false;
+    fsync_parent_dir(p);
+    return true;
+}
+
+static bool copy_file_atomic_sha256(const char *src, const char *dst, mode_t mode,
+                                    uint8_t sha_out[32], uint64_t *sz_out) {
+    char tmp[PATH_MAX];
+    if (!fmt_str(tmp, sizeof(tmp), "%s.tmp.%d", dst, (int)getpid()))
+        return false;
+    ensure_parent_dir(dst, 0755);
+    int sfd = open(src, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0)
+        return false;
+    int dfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (dfd < 0) {
+        close(sfd);
+        return false;
+    }
+    uint8_t *buf = malloc(65536u);
+    if (!buf) {
+        close(sfd);
+        close(dfd);
+        unlink(tmp);
+        return false;
+    }
+    sha256_t ctx;
+    sha256_init(&ctx);
+    uint64_t tot = 0;
+    bool ok = true;
+    for (;;) {
+        ssize_t n = read(sfd, buf, 65536u);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            ok = false;
+            break;
+        }
+        if (n == 0)
+            break;
+        if (!write_full(dfd, buf, (size_t)n)) {
+            ok = false;
+            break;
+        }
+        sha256_update(&ctx, buf, (size_t)n);
+        tot += (uint64_t)n;
+    }
+    free(buf);
+    close(sfd);
+    if (ok && fsync(dfd) != 0)
+        ok = false;
+    close(dfd);
+    if (!ok || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    fsync_parent_dir(dst);
+    sha256_final(&ctx, sha_out);
+    if (sz_out)
+        *sz_out = tot;
+    return true;
+}
+
+static bool emmc_parse_slot_manifest(char slot, char boot_sha[65], char sys_sha[65]) {
+    boot_sha[0] = '\0';
+    sys_sha[0] = '\0';
+    char mp[PATH_MAX];
+    if (!fmt_str(mp, sizeof(mp), "%s/slots/%c/sha256", store_dir_path(), slot))
+        return false;
+    FILE *f = fopen(mp, "r");
+    if (!f)
+        return false;
+    char ln[256];
+    while (fgets(ln, sizeof(ln), f)) {
+        char h[65], nm[64];
+        if (sscanf(ln, "%64s %63s", h, nm) == 2 && strlen(h) == 64) {
+            const char *base = (nm[0] == '*') ? nm + 1 : nm;
+            if (strcmp(base, "boot.img") == 0)
+                memcpy(boot_sha, h, 65);
+            else if (strcmp(base, "system.sqfs") == 0)
+                memcpy(sys_sha, h, 65);
+        }
+    }
+    fclose(f);
+    return boot_sha[0] != '\0' && sys_sha[0] != '\0';
+}
+
+static bool emmc_stage_slot(const ota_board_t *b, char target, const char *boot_img,
+                            const char *sys_img) {
+    char sdir[PATH_MAX], dst_boot[PATH_MAX], dst_sys[PATH_MAX], mf_path[PATH_MAX];
+    if (!fmt_str(sdir, sizeof(sdir), "%s/slots/%c", store_dir_path(), target) ||
+        !fmt_str(dst_boot, sizeof(dst_boot), "%s/boot.img", sdir) ||
+        !fmt_str(dst_sys, sizeof(dst_sys), "%s/system.sqfs", sdir) ||
+        !fmt_str(mf_path, sizeof(mf_path), "%s/sha256", sdir)) {
+        ota_err("ERROR: eMMC slot path exceeds PATH_MAX");
+        return false;
+    }
+    if (boot_img && !validate_android_boot_file(b, boot_img, NULL))
+        return false;
+    if (sys_img) {
+        struct stat st;
+        uint8_t m[4];
+        if (stat(sys_img, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            (uint64_t)st.st_size > b->system_max || !read_magic4(sys_img, m) ||
+            memcmp(m, SQFS_MAGIC, 4) != 0) {
+            ota_err("ERROR: %s is not a valid SquashFS image within %u B", sys_img, b->system_max);
+            return false;
+        }
+    }
+    if (mkdir_p(sdir, 0755) < 0) {
+        ota_err("ERROR: cannot create slot directory %s: %s", sdir, strerror(errno));
+        return false;
+    }
+
+    uint8_t bsha[32], ssha[32];
+    char bhex[65] = "", shex[65] = "";
+    uint64_t bsz = 0, ssz = 0;
+
+    if (sys_img) {
+        ota_log("[ota] Staging %s -> %s...", sys_img, dst_sys);
+        if (!copy_file_atomic_sha256(sys_img, dst_sys, 0644, ssha, &ssz)) {
+            ota_err("ERROR: failed staging %s: %s", dst_sys, strerror(errno));
+            return false;
+        }
+        hex_fmt(ssha, 32, shex);
+    } else if (access(dst_sys, R_OK) == 0) {
+        struct stat st;
+        uint8_t m[4];
+        if (stat(dst_sys, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            (uint64_t)st.st_size > b->system_max || !read_magic4(dst_sys, m) ||
+            memcmp(m, SQFS_MAGIC, 4) != 0 || !sha256_path_prefix(dst_sys, (uint64_t)st.st_size, ssha, &ssz)) {
+            ota_err("ERROR: existing sibling %s is invalid; refusing to sign into manifest", dst_sys);
+            return false;
+        }
+        hex_fmt(ssha, 32, shex);
+    }
+
+    if (boot_img) {
+        ota_log("[ota] Staging %s -> %s...", boot_img, dst_boot);
+        if (!copy_file_atomic_sha256(boot_img, dst_boot, 0644, bsha, &bsz)) {
+            ota_err("ERROR: failed staging %s: %s", dst_boot, strerror(errno));
+            return false;
+        }
+        hex_fmt(bsha, 32, bhex);
+    } else if (access(dst_boot, R_OK) == 0) {
+        if (!validate_android_boot_file(b, dst_boot, &bsz) ||
+            !sha256_path_prefix(dst_boot, bsz, bsha, NULL)) {
+            ota_err("ERROR: existing sibling %s is invalid; refusing to sign into manifest", dst_boot);
+            return false;
+        }
+        hex_fmt(bsha, 32, bhex);
+    }
+
+    char mf[256] = "";
+    int ml = 0;
+    if (bhex[0])
+        ml += snprintf(mf + ml, sizeof(mf) - (size_t)ml, "%s  boot.img\n", bhex);
+    if (shex[0])
+        ml += snprintf(mf + ml, sizeof(mf) - (size_t)ml, "%s  system.sqfs\n", shex);
+    if (!mf[0] || !write_text_atomic(mf_path, mf, 0644)) {
+        ota_err("ERROR: failed writing %s", mf_path);
+        return false;
+    }
+    fsync_dir(sdir);
+    clear_boot_ok_stamp(target);
+    ota_log("[ota] Staged eMMC slot _%c (boot=%s, system=%s)", target,
+            bhex[0] ? bhex : "none", shex[0] ? shex : "none");
+    return true;
+}
+
+static bool emmc_verify_slot(const ota_board_t *b, char slot, uint8_t boot_sha_out[32],
+                             uint64_t *boot_sz_out) {
+    char exp_b[65], exp_s[65], bpath[PATH_MAX], spath[PATH_MAX];
+    if (!emmc_parse_slot_manifest(slot, exp_b, exp_s)) {
+        ota_err("ERROR: slot _%c missing or incomplete sha256 manifest", slot);
+        return false;
+    }
+    if (!fmt_str(bpath, sizeof(bpath), "%s/slots/%c/boot.img", store_dir_path(), slot) ||
+        !fmt_str(spath, sizeof(spath), "%s/slots/%c/system.sqfs", store_dir_path(), slot))
+        return false;
+
+    uint64_t bsz = 0, ssz = 0;
+    if (!validate_android_boot_file(b, bpath, &bsz))
+        return false;
+    uint8_t got_b[32], got_s[32];
+    char got_bhex[65], got_shex[65];
+    if (!sha256_path_prefix(bpath, bsz, got_b, NULL)) {
+        ota_err("ERROR: cannot hash %s", bpath);
+        return false;
+    }
+    hex_fmt(got_b, 32, got_bhex);
+    if (strcmp(got_bhex, exp_b) != 0) {
+        ota_err("ERROR: %s SHA-256 mismatch (exp=%s got=%s)", bpath, exp_b, got_bhex);
+        return false;
+    }
+
+    struct stat st;
+    uint8_t m[4];
+    if (stat(spath, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > b->system_max || !read_magic4(spath, m) ||
+        memcmp(m, SQFS_MAGIC, 4) != 0) {
+        ota_err("ERROR: %s is missing or not a valid SquashFS image", spath);
+        return false;
+    }
+    ssz = (uint64_t)st.st_size;
+    if (!sha256_path_prefix(spath, ssz, got_s, NULL)) {
+        ota_err("ERROR: cannot hash %s", spath);
+        return false;
+    }
+    hex_fmt(got_s, 32, got_shex);
+    if (strcmp(got_shex, exp_s) != 0) {
+        ota_err("ERROR: %s SHA-256 mismatch (exp=%s got=%s)", spath, exp_s, got_shex);
+        return false;
+    }
+    if (boot_sha_out)
+        memcpy(boot_sha_out, got_b, 32);
+    if (boot_sz_out)
+        *boot_sz_out = bsz;
+    return true;
+}
+
+static bool emmc_write_boot_dev(const char *boot_dev, const char *img_path,
+                                const uint8_t exp_sha[32], uint64_t sz) {
+    int sfd = open(img_path, O_RDONLY | O_CLOEXEC);
+    int dfd = open(boot_dev, O_RDWR | O_CLOEXEC);
+    uint8_t *buf = malloc(65536u);
+    if (sfd < 0 || dfd < 0 || !buf) {
+        ota_err("ERROR: cannot open %s -> %s: %s", img_path, boot_dev, strerror(errno));
+        if (sfd >= 0)
+            close(sfd);
+        if (dfd >= 0)
+            close(dfd);
+        free(buf);
+        return false;
+    }
+    bool ok = (lseek(dfd, 0, SEEK_SET) == 0);
+    uint64_t rem = sz;
+    while (ok && rem > 0) {
+        size_t chunk = rem > 65536u ? 65536u : (size_t)rem;
+        if (!read_full(sfd, buf, chunk) || !write_full(dfd, buf, chunk)) {
+            ota_err("ERROR: write to %s failed: %s", boot_dev, strerror(errno));
+            ok = false;
+            break;
+        }
+        rem -= chunk;
+    }
+    free(buf);
+    close(sfd);
+    if (ok && fsync(dfd) != 0) {
+        ota_err("ERROR: fsync(%s) failed: %s", boot_dev, strerror(errno));
+        ok = false;
+    }
+#if defined(__linux__) && defined(BLKFLSBUF)
+    if (ok)
+        (void)ioctl(dfd, BLKFLSBUF, 0);
+#endif
+    close(dfd);
+    sync();
+    if (!ok)
+        return false;
+
+    uint8_t got[32];
+    char exp_hex[65], got_hex[65];
+    if (!sha256_path_prefix(boot_dev, sz, got, NULL)) {
+        ota_err("ERROR: readback of %s failed", boot_dev);
+        return false;
+    }
+    hex_fmt(exp_sha, 32, exp_hex);
+    hex_fmt(got, 32, got_hex);
+    if (memcmp(exp_sha, got, 32) != 0) {
+        ota_err("ERROR: %s readback SHA-256 mismatch (exp=%s got=%s)", boot_dev, exp_hex, got_hex);
+        return false;
+    }
+    ota_log("[ota] Verified %s (%" PRIu64 " B, sha256=%s)", boot_dev, sz, got_hex);
+    return true;
+}
+
+static bool emmc_activate_slot(const ota_board_t *b, char target, char cur, bool force) {
+    char bpath[PATH_MAX], boot_dev[PATH_MAX];
+    if (!fmt_str(bpath, sizeof(bpath), "%s/slots/%c/boot.img", store_dir_path(), target))
+        return false;
+    if (!emmc_boot_dev_path(b, boot_dev)) {
+        ota_err("ERROR: could not resolve eMMC boot partition (by-name/boot or PARTNAME=boot)");
+        return false;
+    }
+
+    uint8_t tgt_sha[32];
+    uint64_t tgt_sz = 0;
+    if (!force) {
+        if (!emmc_verify_slot(b, target, tgt_sha, &tgt_sz))
+            return false;
+    } else {
+        struct stat st;
+        uint8_t magic[8];
+        int mfd = open(bpath, O_RDONLY | O_CLOEXEC);
+        bool magic_ok = (mfd >= 0 && read_full(mfd, magic, sizeof(magic)) &&
+                         memcmp(magic, ANDROID_BOOT_MAGIC, 8u) == 0);
+        if (mfd >= 0)
+            close(mfd);
+        if (stat(bpath, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 2048 ||
+            (uint64_t)st.st_size > b->boot_limit || !magic_ok ||
+            !sha256_path_prefix(bpath, (uint64_t)st.st_size, tgt_sha, NULL)) {
+            ota_err("ERROR: %s missing, exceeds %u B, or lacks ANDROID! magic", bpath,
+                    b->boot_limit);
+            return false;
+        }
+        tgt_sz = (uint64_t)st.st_size;
+    }
+
+    /* Verify rollback slot boot.img before touching boot_dev (unless --force) */
+    char cur_bpath[PATH_MAX] = "";
+    uint8_t cur_sha[32] = {0};
+    uint64_t cur_sz = 0;
+    bool cur_boot_valid = false;
+    if (cur == 'a' || cur == 'b') {
+        if (fmt_str(cur_bpath, sizeof(cur_bpath), "%s/slots/%c/boot.img", store_dir_path(), cur)) {
+            char cur_exp_b[65], cur_exp_s[65], cur_got_hex[65];
+            if (emmc_parse_slot_manifest(cur, cur_exp_b, cur_exp_s) &&
+                validate_android_boot_file(b, cur_bpath, &cur_sz) &&
+                sha256_path_prefix(cur_bpath, cur_sz, cur_sha, NULL)) {
+                hex_fmt(cur_sha, 32, cur_got_hex);
+                cur_boot_valid = (strcmp(cur_got_hex, cur_exp_b) == 0);
+            }
+        }
+        if (!force && !cur_boot_valid) {
+            ota_err("ERROR: current slot _%c rollback boot.img failed verification; refusing to "
+                    "touch %s (pass --force to override)",
+                    cur, boot_dev);
+            return false;
+        }
+    }
+
+    char tgt_hex[65];
+    hex_fmt(tgt_sha, 32, tgt_hex);
+
+    emmc_slot_state_t old_st;
+    bool had_old_st = emmc_read_slot_state(&old_st);
+
+    uint8_t live_sha[32];
+    bool need_boot_write =
+        !sha256_path_prefix(boot_dev, tgt_sz, live_sha, NULL) || memcmp(live_sha, tgt_sha, 32) != 0;
+
+    /* 2-phase slot.state commit:
+     * Phase 1 writes active=target, prev=cur, trial=1, tries=0 BEFORE touching boot_dev.
+     * This proves /store is writable and guarantees stage-1 rolls back on mid-flash power loss. */
+    emmc_slot_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.active = target;
+    st.prev = (cur == 'a' || cur == 'b') ? cur : target;
+    st.trial = 1;
+    st.tries = 0;
+    st.boot_restored = 0;
+    memcpy(st.boot_sha, tgt_hex, 65);
+
+    mask_termination_signals();
+    if (!emmc_write_slot_state(&st)) {
+        ota_err("ERROR: failed writing phase-1 %s/slot.state before flashing %s", store_dir_path(),
+                boot_dev);
+        return false;
+    }
+    sync();
+
+    if (need_boot_write) {
+        ota_log("[ota] Updating %s from slot _%c boot.img (%" PRIu64 " B)...", boot_dev, target,
+                tgt_sz);
+        if (!emmc_write_boot_dev(boot_dev, bpath, tgt_sha, tgt_sz)) {
+            if (cur_boot_valid) {
+                ota_err("ERROR: restoring active slot _%c boot.img -> %s...", cur, boot_dev);
+                (void)emmc_write_boot_dev(boot_dev, cur_bpath, cur_sha, cur_sz);
+            }
+            if (had_old_st)
+                (void)emmc_write_slot_state(&old_st);
+            sync();
+            return false;
+        }
+    } else {
+        ota_log("[ota] %s already matches slot _%c boot.img; skipping raw boot write.", boot_dev,
+                target);
+    }
+
+    /* Phase 2 arms tries=2 now that boot_dev is verified on eMMC. */
+    st.tries = 2;
+    if (!emmc_write_slot_state(&st)) {
+        ota_err("ERROR: failed writing phase-2 %s/slot.state", store_dir_path());
+        if (need_boot_write && cur_boot_valid)
+            (void)emmc_write_boot_dev(boot_dev, cur_bpath, cur_sha, cur_sz);
+        if (had_old_st)
+            (void)emmc_write_slot_state(&old_st);
+        sync();
+        return false;
+    }
+    sync();
+    ota_log("[ota] Activated eMMC slot _%c (prev=_%c, trial=1, tries=2)", st.active, st.prev);
+    return true;
+}
+
+static int cmd_emmc_status(const ota_board_t *b) {
+    emmc_slot_state_t st;
+    char boot_dev[PATH_MAX];
+    bool has_state = emmc_read_slot_state(&st);
+    printf("Storage:       eMMC\n");
+    printf("Store dir:     %s\n", store_dir_path());
+    printf("Boot device:   %s\n", emmc_boot_dev_path(b, boot_dev) ? boot_dev : "not found");
+    if (has_state) {
+        if (st.trial)
+            printf("Default boot:  %c (prev=%c, trial=1, tries=%d, boot_restored=%d)\n", st.active,
+                   st.prev, st.tries, st.boot_restored);
+        else
+            printf("Default boot:  %c (committed, prev=%c)\n", st.active, st.prev);
+    } else {
+        printf("Default boot:  unknown (no slot.state)\n");
+    }
+    printf("\n%-6s %12s %12s  %s\n", "SLOT", "BOOT.IMG", "SYSTEM.SQFS", "MANIFEST");
+    for (int i = 0; i < 2; i++) {
+        char sl = (i == 0) ? 'a' : 'b';
+        char bp[PATH_MAX], sp[PATH_MAX], bs[24] = "-", ss[24] = "-", bsha[65], ssha[65];
+        struct stat bst, sst;
+        if (fmt_str(bp, sizeof(bp), "%s/slots/%c/boot.img", store_dir_path(), sl) &&
+            stat(bp, &bst) == 0)
+            snprintf(bs, sizeof(bs), "%.2f MiB", (double)bst.st_size / 1048576.0);
+        if (fmt_str(sp, sizeof(sp), "%s/slots/%c/system.sqfs", store_dir_path(), sl) &&
+            stat(sp, &sst) == 0)
+            snprintf(ss, sizeof(ss), "%.2f MiB", (double)sst.st_size / 1048576.0);
+        bool mf_ok = emmc_parse_slot_manifest(sl, bsha, ssha);
+        printf("_%-5c %12s %12s  %s\n", sl, bs, ss, mf_ok ? "present" : "missing");
+    }
+    return 0;
+}
+
+static int cmd_commit(void) {
+    if (!acquire_ota_lock())
+        return 1;
+    const ota_board_t *b = detect_board();
+    char cur = detect_active_slot();
+    char sp[PATH_MAX];
+    if (!fmt_str(sp, sizeof(sp), "%s/slot.state", store_dir_path()))
+        return 1;
+    if ((b && b->storage != E64_STORAGE_EMMC) && access(sp, R_OK) != 0) {
+        ota_log("[ota] commit: UBI board does not use eMMC slot.state (no-op)");
+        return 0;
+    }
+    if (cur != 'a' && cur != 'b') {
+        ota_err("ERROR: commit: could not determine running slot");
+        return 1;
+    }
+    emmc_slot_state_t st;
+    if (!emmc_read_slot_state(&st)) {
+        ota_err("ERROR: commit: %s missing or invalid", sp);
+        return 1;
+    }
+    if (st.active != cur) {
+        ota_err("ERROR: commit: slot.state active=_%c does not match running slot _%c", st.active,
+                cur);
+        return 1;
+    }
+    if (st.trial == 0 && st.tries == 0) {
+        ota_log("[ota] Slot _%c already committed.", cur);
+        return 0;
+    }
+    st.trial = 0;
+    st.tries = 0;
+    if (!emmc_write_slot_state(&st)) {
+        ota_err("ERROR: commit: failed updating %s", sp);
+        return 1;
+    }
+    sync();
+    ota_log("[ota] Committed eMMC slot _%c (trial=0, tries=0).", cur);
+    return 0;
+}
+
 /* --- Subprocess, APK DB, and Rootfs Staging Engine --- */
 
 static int run_argv(char *const argv[], char *out, size_t out_cap) {
@@ -1419,10 +2160,10 @@ static bool validate_pkg_token(const char *tok) {
 }
 
 static bool is_protected_core_pkg(const char *p) {
-    static const char *CORE[] = {"alpine-baselayout",   "busybox",
-                                 "echo64-base",         "echo64-keys",
-                                 "echo64-board",        "echo64-board-cannoli",
-                                 "echo64-board-churro", NULL};
+    if (strncmp(p, "echo64-board-", 13) == 0)
+        return true;
+    static const char *CORE[] = {"alpine-baselayout", "busybox", "echo64-base",
+                                 "echo64-keys",       "echo64-board", NULL};
     for (int i = 0; CORE[i]; i++)
         if (strcmp(p, CORE[i]) == 0)
             return true;
@@ -1461,7 +2202,8 @@ static void populate_busybox_applets(const char *rootfs) {
 
 static bool finalize_and_pack_rootfs(const char *rootfs, const char *board, const char *profile,
                                      time_t build_epoch, int zstd_lvl, int mem_mib,
-                                     bool reproducible, const char *sqfs_out) {
+                                     bool reproducible, uint32_t max_sqfs_bytes,
+                                     const char *sqfs_out) {
     char p[PATH_MAX];
     snprintf(p, sizeof(p), "%s/sbin/echo64-init", rootfs);
     if (access(p, X_OK) != 0) {
@@ -1562,9 +2304,9 @@ static bool finalize_and_pack_rootfs(const char *rootfs, const char *board, cons
     }
 
     struct stat st = {0};
-    if (stat(sqfs_out, &st) < 0 || (uint64_t)st.st_size > E64_SYSTEM_MAX) {
-        ota_err("ERROR: %s (%lld B) missing or exceeds system_a limit (%u B)", sqfs_out,
-                (long long)st.st_size, E64_SYSTEM_MAX);
+    if (stat(sqfs_out, &st) < 0 || (uint64_t)st.st_size > max_sqfs_bytes) {
+        ota_err("ERROR: %s (%lld B) missing or exceeds system limit (%u B)", sqfs_out,
+                (long long)st.st_size, max_sqfs_bytes);
         return false;
     }
     return true;
@@ -1826,6 +2568,14 @@ static int rebuild_slot(const char *world_file, const strvec_t *add_pkgs, const 
 
     /* Trial-boot guard: refuse to flip default again if current slot has not stamped boot-ok */
     if (!dry_run && !force) {
+        if (board->storage == E64_STORAGE_EMMC) {
+            emmc_slot_state_t est;
+            if (!emmc_read_slot_state(&est) || est.trial != 0) {
+                ota_err("ERROR: eMMC slot.state is missing or still in uncommitted trial mode "
+                        "(run 'echo64-ota commit' or pass --force)");
+                return 1;
+            }
+        }
         char ok_dir[PATH_MAX], cur_ok[PATH_MAX];
         (void)fmt_str(ok_dir, sizeof(ok_dir), "%s/echo64", data_dir_path());
         (void)fmt_str(cur_ok, sizeof(cur_ok), "%s/boot-ok-_%c", ok_dir, cur);
@@ -1848,9 +2598,16 @@ static int rebuild_slot(const char *world_file, const strvec_t *add_pkgs, const 
         }
     }
 
-    if (!dry_run && slot_ctl_run("check", '\0', "uboot_a", NULL, board->name, allow_nonatomic, NULL,
-                                 false) != 0)
-        return 1;
+    if (!dry_run) {
+        if (board->storage == E64_STORAGE_UBI) {
+            if (slot_ctl_run("check", '\0', "uboot_a", NULL, board->name, allow_nonatomic, NULL,
+                             false) != 0)
+                return 1;
+        } else if (access(store_dir_path(), W_OK) != 0) {
+            ota_err("ERROR: eMMC store %s is not writable", store_dir_path());
+            return 1;
+        }
+    }
 
     strvec_t base = {0}, desired = {0};
     const char *wf = (world_file && *world_file) ? world_file : "/etc/apk/world";
@@ -2007,7 +2764,7 @@ static int rebuild_slot(const char *world_file, const strvec_t *add_pkgs, const 
         return 1;
     }
 
-    /* Optional signed echo64-boot-<board> FIT staging & comparison */
+    /* Optional signed echo64-boot-<board> boot image staging & comparison */
     char boot_pkg[64], staged_boot[PATH_MAX] = "";
     snprintf(boot_pkg, sizeof(boot_pkg), "echo64-boot-%s", board->name);
     uint64_t staged_boot_sz = 0;
@@ -2024,40 +2781,68 @@ static int rebuild_slot(const char *world_file, const strvec_t *add_pkgs, const 
                          repos_file, "--simulate",      "add",      "--",
                          boot_pkg,   NULL};
         if (run_argv(bi_av, NULL, 0) == 0 && run_argv(bs_av, NULL, 0) == 0) {
-            ota_log("[ota] Staging signed %s for boot FIT comparison...", boot_pkg);
+            ota_log("[ota] Staging signed %s for boot comparison...", boot_pkg);
             char *ba_av[] = {"apk",         "--root",              broot,      "--no-cache",
                              "--keys-dir",  keys_dir,              "--repositories-file",
                              repos_file,    "add",                 "--no-scripts",
                              "--",          boot_pkg,              NULL};
-            uint32_t fsz = 0;
             struct stat bst;
-            (void)fmt_str(staged_boot, sizeof(staged_boot), "%s/usr/share/echo64/boot.itb", broot);
-            if (run_argv(ba_av, NULL, 0) != 0 || stat(staged_boot, &bst) < 0 || bst.st_size <= 0 ||
-                !read_fdt_totalsize(staged_boot, &fsz) || fsz < 40 ||
-                (uint64_t)fsz > (uint64_t)bst.st_size ||
-                !sha256_path_prefix(staged_boot, (uint64_t)bst.st_size, staged_boot_sha, NULL)) {
-                ota_err("ERROR: %s did not contain a valid /usr/share/echo64/boot.itb", boot_pkg);
+            (void)fmt_str(staged_boot, sizeof(staged_boot), "%s/usr/share/echo64/%s", broot,
+                          board->boot_filename);
+            bool bvalid = (run_argv(ba_av, NULL, 0) == 0 && stat(staged_boot, &bst) == 0 &&
+                           bst.st_size > 0);
+            if (bvalid) {
+                if (board->boot_fmt == E64_BOOT_ANDROID) {
+                    bvalid = validate_android_boot_file(board, staged_boot, &staged_boot_sz);
+                } else {
+                    uint32_t fsz = 0;
+                    bvalid = read_fdt_totalsize(staged_boot, &fsz) && fsz >= 40 &&
+                             (uint64_t)fsz <= (uint64_t)bst.st_size;
+                    staged_boot_sz = (uint64_t)bst.st_size;
+                }
+            }
+            if (!bvalid ||
+                !sha256_path_prefix(staged_boot, staged_boot_sz, staged_boot_sha, NULL)) {
+                ota_err("ERROR: %s did not contain a valid /usr/share/echo64/%s", boot_pkg,
+                        board->boot_filename);
                 sv_free(&sim_pkgs);
                 sv_free(&desired);
                 return 1;
             }
-            staged_boot_sz = (uint64_t)bst.st_size;
 
-            char cvn[32], tvn[32];
-            snprintf(cvn, sizeof(cvn), "boot_%c", cur);
-            snprintf(tvn, sizeof(tvn), "boot_%c", target);
-            ubi_vol_info_t cv, tv;
             uint8_t csha[32], tsha[32];
-            if (!find_ubi0_vol(cvn, &cv) ||
-                !sha256_path_prefix(cv.dev, staged_boot_sz, csha, NULL) ||
-                memcmp(csha, staged_boot_sha, 32) != 0)
-                boot_is_newer = true;
-            if (find_ubi0_vol(tvn, &tv) &&
-                sha256_path_prefix(tv.dev, staged_boot_sz, tsha, NULL) &&
-                memcmp(tsha, staged_boot_sha, 32) == 0) {
-                (void)rm_rf(broot);
-                staged_boot[0] = '\0';
-                boot_target_matched = true;
+            if (board->storage == E64_STORAGE_EMMC) {
+                char cbp[PATH_MAX], tbp[PATH_MAX];
+                struct stat cst, tst;
+                (void)fmt_str(cbp, sizeof(cbp), "%s/slots/%c/boot.img", store_dir_path(), cur);
+                (void)fmt_str(tbp, sizeof(tbp), "%s/slots/%c/boot.img", store_dir_path(), target);
+                if (stat(cbp, &cst) != 0 || (uint64_t)cst.st_size != staged_boot_sz ||
+                    !sha256_path_prefix(cbp, staged_boot_sz, csha, NULL) ||
+                    memcmp(csha, staged_boot_sha, 32) != 0)
+                    boot_is_newer = true;
+                if (stat(tbp, &tst) == 0 && (uint64_t)tst.st_size == staged_boot_sz &&
+                    sha256_path_prefix(tbp, staged_boot_sz, tsha, NULL) &&
+                    memcmp(tsha, staged_boot_sha, 32) == 0) {
+                    (void)rm_rf(broot);
+                    staged_boot[0] = '\0';
+                    boot_target_matched = true;
+                }
+            } else {
+                char cvn[32], tvn[32];
+                snprintf(cvn, sizeof(cvn), "boot_%c", cur);
+                snprintf(tvn, sizeof(tvn), "boot_%c", target);
+                ubi_vol_info_t cv, tv;
+                if (!find_ubi0_vol(cvn, &cv) ||
+                    !sha256_path_prefix(cv.dev, staged_boot_sz, csha, NULL) ||
+                    memcmp(csha, staged_boot_sha, 32) != 0)
+                    boot_is_newer = true;
+                if (find_ubi0_vol(tvn, &tv) &&
+                    sha256_path_prefix(tv.dev, staged_boot_sz, tsha, NULL) &&
+                    memcmp(tsha, staged_boot_sha, 32) == 0) {
+                    (void)rm_rf(broot);
+                    staged_boot[0] = '\0';
+                    boot_target_matched = true;
+                }
             }
         }
     }
@@ -2103,9 +2888,35 @@ static int rebuild_slot(const char *world_file, const strvec_t *add_pkgs, const 
     (void)fmt_str(sqfs_path, sizeof(sqfs_path), "%s/system.sqfs", g_work_dir);
     ota_log("[ota] Packing SquashFS (zstd level %d, -mem %dM)...", zstd_lvl, sqfs_mem);
     if (!finalize_and_pack_rootfs(root_dir, board->name, NULL, time(NULL), zstd_lvl, sqfs_mem,
-                                  false, sqfs_path))
+                                  false, board->system_max, sqfs_path))
         return 1;
     (void)rm_rf(root_dir);
+
+    if (board->storage == E64_STORAGE_EMMC) {
+        char cur_boot[PATH_MAX], boot_src[PATH_MAX] = "";
+        (void)fmt_str(cur_boot, sizeof(cur_boot), "%s/slots/%c/boot.img", store_dir_path(), cur);
+        if (staged_boot[0])
+            snprintf(boot_src, sizeof(boot_src), "%s", staged_boot);
+        else if (!boot_target_matched && access(cur_boot, R_OK) == 0)
+            snprintf(boot_src, sizeof(boot_src), "%s", cur_boot);
+
+        enter_critical_phase();
+        if (!emmc_stage_slot(board, target, boot_src[0] ? boot_src : NULL, sqfs_path))
+            return 1;
+        if (!emmc_activate_slot(board, target, cur, false))
+            return 1;
+        ota_log("[ota] eMMC slot _%c rebuilt, verified, and activated for trial boot!", target);
+        if (do_reboot) {
+            ota_log("[ota] Rebooting into slot _%c...", target);
+            g_paused_echod = false;
+            g_paused_micd = false;
+            cleanup_ota_work();
+            trigger_system_reboot();
+        } else {
+            ota_log("[ota] Run 'reboot' when ready (auto-rollback to _%c if trial fails).", cur);
+        }
+        return 0;
+    }
 
     /* Determine whether boot_<target> needs updating */
     char tvn[32], cvn[32], boot_to_flash[PATH_MAX] = "";
@@ -2326,10 +3137,11 @@ static int cmd_build_rootfs(int argc, char **argv) {
             return 1;
         }
     }
-    if (!find_board_by_name(board) || !repo || !keys_in || !out) {
-        ota_err("Usage: echo64-ota build-rootfs --board cannoli|churro --profile base|full "
-                "--repo <dir> --keys-dir <dir> --out <sqfs> [--mirror URL] [--branch v3.25] "
-                "[--extra 'pkg...'] [--epoch SEC]");
+    const ota_board_t *binfo = find_board_by_name(board);
+    if (!binfo || !repo || !keys_in || !out) {
+        ota_err("Usage: echo64-ota build-rootfs --board cannoli|churro|crown "
+                "--profile base|full|display --repo <dir> --keys-dir <dir> --out <sqfs> "
+                "[--mirror URL] [--branch v3.25] [--extra 'pkg...'] [--epoch SEC]");
         return 1;
     }
 
@@ -2341,6 +3153,8 @@ static int cmd_build_rootfs(int argc, char **argv) {
         static const char *FL[] = {"echo64-bluetooth", "echo64-debug", NULL};
         for (int i = 0; FL[i]; i++)
             (void)sv_push(&pkgs, FL[i]);
+    } else if (!strcmp(profile, "display")) {
+        (void)sv_push(&pkgs, "echo64-display");
     } else if (strcmp(profile, "base") != 0) {
         ota_err("ERROR: unknown profile '%s'", profile);
         sv_free(&pkgs);
@@ -2410,7 +3224,8 @@ static int cmd_build_rootfs(int argc, char **argv) {
     bool ok = write_text_atomic(rrepos, runtime_txt, 0644) &&
               write_text_atomic(brepos, build_txt, 0644) &&
               install_apk_world(rootfs, bkeys, brepos, &pkgs) &&
-              finalize_and_pack_rootfs(rootfs, board, profile, epoch, 19, 0, true, out);
+              finalize_and_pack_rootfs(rootfs, board, profile, epoch, 19, 0, true,
+                                       binfo->system_max, out);
 
     (void)rm_rf(rootfs);
     (void)rm_rf(bkeys);
@@ -2425,8 +3240,9 @@ static void ota_usage(void) {
     fprintf(stderr,
             "Usage:\n"
             "  echo64-ota status\n"
-            "  echo64-ota flash-slot <a|b> <boot.itb> [system.sqfs] [--force]\n"
+            "  echo64-ota flash-slot <a|b> <boot.itb|boot.img> [system.sqfs] [--force]\n"
             "  echo64-ota set-default <a|b> [--allow-nonatomic] [--force]\n"
+            "  echo64-ota commit\n"
             "  echo64-ota rebuild [--add PKG]... [--del PKG]... [--world-file FILE]\n"
             "                     [--with-boot] [--no-boot] [--dry-run] [--force]\n"
             "                     [--allow-nonatomic] [--reboot]\n"
@@ -2434,7 +3250,7 @@ static void ota_usage(void) {
             "  echo64-ota add <pkg...> [--dry-run] [--force] [--allow-nonatomic] [--reboot]\n"
             "  echo64-ota del <pkg...> [--dry-run] [--force] [--allow-nonatomic] [--reboot]\n"
             "  echo64-ota firstboot\n"
-            "  echo64-ota build-rootfs --board <cannoli|churro> --profile <base|full> ...\n");
+            "  echo64-ota build-rootfs --board <cannoli|churro|crown> --profile <base|full|display> ...\n");
 }
 
 #ifndef E64_OTA_NO_MAIN
@@ -2459,6 +3275,8 @@ int main(int argc, char **argv) {
             printf("Active slot:   _%c\n", cur);
         else
             printf("Active slot:   unknown\n");
+        if (b && b->storage == E64_STORAGE_EMMC)
+            return cmd_emmc_status(b);
         printf("Default boot:  ");
         fflush(stdout);
         if (slot_ctl_run("status", '\0', "uboot_a", NULL, b ? b->name : NULL, false, NULL, false) !=
@@ -2467,6 +3285,8 @@ int main(int argc, char **argv) {
         printf("\n");
         return cmd_lsubi();
     }
+    if (strcmp(cmd, "commit") == 0)
+        return cmd_commit();
     if (strcmp(cmd, "flash-slot") == 0) {
         if (argc < 4) {
             ota_usage();
@@ -2491,6 +3311,7 @@ int main(int argc, char **argv) {
         char slot = slot_s[0];
         if (!acquire_ota_lock())
             return 1;
+        const ota_board_t *b = detect_board();
         char cur = detect_active_slot();
         if (cur == '?' && !force) {
             ota_err("ERROR: could not determine active slot (pass --force to override)");
@@ -2500,6 +3321,34 @@ int main(int argc, char **argv) {
             ota_err("ERROR: refusing to overwrite active slot _%c (pass --force to override)",
                     slot);
             return 1;
+        }
+        if (b && b->storage == E64_STORAGE_EMMC) {
+            emmc_slot_state_t st;
+            if (!emmc_read_slot_state(&st)) {
+                if (!force) {
+                    ota_err("ERROR: could not read %s/slot.state (pass --force to override)",
+                            store_dir_path());
+                    return 1;
+                }
+            } else {
+                if (st.active == slot && !force) {
+                    ota_err("ERROR: refusing to overwrite slot _%c: it is the default boot slot in "
+                            "slot.state",
+                            slot);
+                    return 1;
+                }
+                if (st.trial && st.prev == slot && !force) {
+                    ota_err("ERROR: refusing to overwrite rollback slot _%c while trial boot is "
+                            "uncommitted (commit first or pass --force)",
+                            slot);
+                    return 1;
+                }
+            }
+            enter_critical_phase();
+            if (!emmc_stage_slot(b, slot, boot_img, sys_img))
+                return 1;
+            ota_log("[ota] eMMC slot _%c staging complete!", slot);
+            return 0;
         }
         char def = '?';
         (void)slot_ctl_run("status", '\0', "uboot_a", NULL, NULL, false, &def, true);
@@ -2546,6 +3395,11 @@ int main(int argc, char **argv) {
         }
         if (!acquire_ota_lock())
             return 1;
+        const ota_board_t *b = detect_board();
+        if (b && b->storage == E64_STORAGE_EMMC) {
+            char cur = detect_active_slot();
+            return emmc_activate_slot(b, slot_s[0], cur, force) ? 0 : 1;
+        }
         if (!force && !verify_slot_images(slot_s[0])) {
             ota_err("ERROR: refusing to make slot _%c the default boot slot (pass --force to "
                     "override)",

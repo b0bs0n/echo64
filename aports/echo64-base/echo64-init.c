@@ -173,6 +173,185 @@ static bool e64_parse_idme_mac(const char *buf, size_t len, char out[18])
 	return true;
 }
 
+static uint32_t e64_idme_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool e64_idme_table_valid(const uint8_t *buf, size_t len)
+{
+	if (!buf || len < 24u || memcmp(buf, "beefdeed", 8u) != 0)
+		return false;
+	uint32_t item_num = e64_idme_le32(buf + 20u);
+	if (item_num == 0u || item_num > 256u)
+		return false;
+	size_t pos = 24u;
+	for (uint32_t i = 0; i < item_num; i++) {
+		if (pos > len || len - pos < 28u)
+			return false;
+		uint32_t isize = e64_idme_le32(buf + pos + 16u);
+		pos += 28u;
+		if (isize > len - pos)
+			return false;
+		pos += isize;
+	}
+	return true;
+}
+
+/*
+ * Parse a binary IDME v2 ("beefdeed") table for a named item.
+ * Layout: header = magic[8] + version[12] + u32 item_num (24 B),
+ * followed by item_num entries of name[16] + u32 size + u32 exportable +
+ * u32 permission (28 B) + data[size].
+ */
+static bool e64_parse_idme_blob(const uint8_t *buf, size_t len, const char *name,
+				char *out, size_t cap)
+{
+	if (out && cap > 0)
+		out[0] = '\0';
+	if (!buf || !name || !name[0] || !out || cap == 0 || len < 24u)
+		return false;
+	size_t nlen = strlen(name);
+	if (nlen > 16u)
+		return false;
+
+	size_t base = len;
+	for (size_t off = 0; off + 24u <= len; off += 512u) {
+		if (e64_idme_table_valid(buf + off, len - off)) {
+			base = off;
+			break;
+		}
+	}
+	if (base == len)
+		return false;
+
+	uint32_t item_num = e64_idme_le32(buf + base + 20u);
+	size_t pos = base + 24u;
+	for (uint32_t i = 0; i < item_num; i++) {
+		if (pos > len || len - pos < 28u)
+			return false;
+		const char *iname = (const char *)(buf + pos);
+		uint32_t isize = e64_idme_le32(buf + pos + 16u);
+		pos += 28u;
+		if (isize > len - pos)
+			return false;
+
+		size_t inlen = 0;
+		while (inlen < 16u && iname[inlen] != '\0')
+			inlen++;
+		if (inlen == nlen && memcmp(iname, name, nlen) == 0) {
+			size_t cp = isize;
+			while (cp > 0 && buf[pos + cp - 1u] == '\0')
+				cp--;
+			if (cp >= cap)
+				cp = cap - 1u;
+			if (cp > 0)
+				memcpy(out, buf + pos, cp);
+			out[cp] = '\0';
+			return cp > 0;
+		}
+		pos += isize;
+	}
+	return false;
+}
+
+static ssize_t e64_pread_full(int fd, uint8_t *buf, size_t len, off_t off)
+{
+	size_t got = 0;
+	while (got < len) {
+		ssize_t n = pread(fd, buf + got, len - got, off + (off_t)got);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return got > 0 ? (ssize_t)got : -1;
+		}
+		if (n == 0)
+			break;
+		got += (size_t)n;
+	}
+	return (ssize_t)got;
+}
+
+static void e64_read_idme_from_blkdev(const char *path, char wifi_mac[18], char bt_mac[18])
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+
+	uint8_t *buf = malloc(65536u);
+	uint8_t *cand = malloc(65536u);
+	if (!buf || !cand) {
+		free(buf);
+		free(cand);
+		close(fd);
+		return;
+	}
+
+	/* Scan up to 4 MiB on 512-byte sector boundaries for a valid IDME v2 table. */
+	bool found = false;
+	for (off_t off = 0; off < 4 * 1024 * 1024 && !found; off += 65536) {
+		ssize_t n = e64_pread_full(fd, buf, 65536u, off);
+		if (n < 24)
+			break;
+		for (size_t i = 0; i + 24u <= (size_t)n; i += 512u) {
+			if (memcmp(buf + i, "beefdeed", 8u) != 0)
+				continue;
+			uint32_t cnt = e64_idme_le32(buf + i + 20u);
+			if (cnt == 0u || cnt > 256u)
+				continue;
+			ssize_t cn = e64_pread_full(fd, cand, 65536u, off + (off_t)i);
+			if (cn < 24 || !e64_idme_table_valid(cand, (size_t)cn))
+				continue;
+
+			char val[64];
+			if (!wifi_mac[0]) {
+				static const char * const wkeys[] = {
+					"mac_addr", "wifi_mac_addr", "wifi_mac"
+				};
+				for (size_t k = 0; k < sizeof(wkeys) / sizeof(wkeys[0]); k++) {
+					if (e64_parse_idme_blob(cand, (size_t)cn, wkeys[k], val,
+								sizeof(val)) &&
+					    e64_parse_idme_mac(val, strlen(val), wifi_mac))
+						break;
+				}
+			}
+			if (!bt_mac[0] &&
+			    e64_parse_idme_blob(cand, (size_t)cn, "bt_mac_addr", val,
+						sizeof(val))) {
+				(void)e64_parse_idme_mac(val, strlen(val), bt_mac);
+			}
+			found = true;
+			break;
+		}
+	}
+
+	free(cand);
+	free(buf);
+	close(fd);
+}
+
+static bool e64_ota_commit_due(bool *ota_committed, int64_t next_commit_sec, int64_t now,
+			       bool has_slot_state, bool has_ota_bin)
+{
+	if (*ota_committed)
+		return false;
+	if (!has_slot_state || !has_ota_bin) {
+		*ota_committed = true;
+		return false;
+	}
+	return now >= next_commit_sec;
+}
+
+static void e64_ota_commit_record(bool *ota_committed, int64_t *next_commit_sec, int64_t now,
+				  int rc)
+{
+	if (rc == 0)
+		*ota_committed = true;
+	else
+		*next_commit_sec = now + 10;
+}
+
 static bool e64_route_buf_has_default(const char *buf)
 {
 	if (!buf)
@@ -788,7 +967,9 @@ static bool find_in_path(const char *prog, char out[PATH_MAX])
 	return false;
 }
 
-static int run_cmd_sync(char *const argv[], const char *log_file, int timeout_ms)
+static void feed_watchdog(int fd);
+
+static int run_cmd_sync(char *const argv[], const char *log_file, int timeout_ms, int wdt_fd)
 {
 	char resolved[PATH_MAX];
 	if (!find_in_path(argv[0], resolved))
@@ -815,6 +996,8 @@ static int run_cmd_sync(char *const argv[], const char *log_file, int timeout_ms
 	}
 
 	int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
+	int64_t next_wdt = mono_ms() + 1000;
+	feed_watchdog(wdt_fd);
 	for (;;) {
 		int st = 0;
 		pid_t r = waitpid(pid, &st, WNOHANG);
@@ -822,7 +1005,12 @@ static int run_cmd_sync(char *const argv[], const char *log_file, int timeout_ms
 			return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 		if (r < 0 && errno != EINTR)
 			return -1;
-		if (timeout_ms > 0 && mono_ms() >= deadline) {
+		int64_t now = mono_ms();
+		if (now >= next_wdt) {
+			feed_watchdog(wdt_fd);
+			next_wdt = now + 1000;
+		}
+		if (timeout_ms > 0 && now >= deadline) {
 			kill(pid, SIGKILL);
 			/*
 			 * Reap briefly without blocking indefinitely: a child
@@ -838,6 +1026,7 @@ static int run_cmd_sync(char *const argv[], const char *log_file, int timeout_ms
 				struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
 				nanosleep(&ts, NULL);
 			}
+			feed_watchdog(wdt_fd);
 			return -1;
 		}
 		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
@@ -981,6 +1170,11 @@ static void feed_watchdog(int fd)
 	if (fd >= 0 && ioctl(fd, WDIOC_KEEPALIVE, 0) != 0)
 		(void)e64_write_all(fd, "\0", 1);
 }
+#else
+static void feed_watchdog(int fd)
+{
+	(void)fd;
+}
 #endif
 
 static void ensure_busybox_applets(void)
@@ -1094,7 +1288,13 @@ static void setup_idme_macs(char wifi_mac[18], char bt_mac[18])
 	static const char * const wifi_paths[] = {
 		"/sys/firmware/devicetree/base/idme/mac_addr/value",
 		"/sys/firmware/devicetree/base/idme/wifi_mac_addr/value",
-		"/sys/firmware/devicetree/base/idme/wifi_mac/value"
+		"/sys/firmware/devicetree/base/idme/wifi_mac/value",
+		"/proc/idme/mac_addr",
+		"/proc/idme/wifi_mac_addr"
+	};
+	static const char * const bt_paths[] = {
+		"/sys/firmware/devicetree/base/idme/bt_mac_addr/value",
+		"/proc/idme/bt_mac_addr"
 	};
 	char raw[64];
 	ssize_t n;
@@ -1103,9 +1303,13 @@ static void setup_idme_macs(char wifi_mac[18], char bt_mac[18])
 		if (n > 0 && e64_parse_idme_mac(raw, (size_t)n, wifi_mac))
 			break;
 	}
-	n = read_small_file("/sys/firmware/devicetree/base/idme/bt_mac_addr/value", raw, sizeof(raw));
-	if (n > 0)
-		(void)e64_parse_idme_mac(raw, (size_t)n, bt_mac);
+	for (size_t i = 0; i < sizeof(bt_paths) / sizeof(bt_paths[0]); i++) {
+		n = read_small_file(bt_paths[i], raw, sizeof(raw));
+		if (n > 0 && e64_parse_idme_mac(raw, (size_t)n, bt_mac))
+			break;
+	}
+	if (!wifi_mac[0] || !bt_mac[0])
+		e64_read_idme_from_blkdev("/dev/mmcblk0boot0", wifi_mac, bt_mac);
 
 	e64_lockdown_tree_perms("/sys/firmware/devicetree/base/idme");
 	e64_lockdown_tree_perms("/sys/firmware/devicetree/base/chosen/bootargs");
@@ -1132,7 +1336,7 @@ static bool file_has_prefix_line(const char *path, const char *prefix)
 	return ok;
 }
 
-static void start_system_dbus(void)
+static void start_system_dbus(int wdt_fd)
 {
 	if (access("/usr/bin/dbus-daemon", X_OK) != 0)
 		return;
@@ -1141,7 +1345,7 @@ static void start_system_dbus(void)
 
 	if (!file_has_prefix_line("/etc/group", "messagebus:")) {
 		char *argv[] = { "addgroup", "-S", "messagebus", NULL };
-		(void)run_cmd_sync(argv, NULL, 3000);
+		(void)run_cmd_sync(argv, NULL, 3000, wdt_fd);
 	}
 	if (!file_has_prefix_line("/etc/passwd", "messagebus:")) {
 		char *argv[] = {
@@ -1149,26 +1353,26 @@ static void start_system_dbus(void)
 			"-s", "/sbin/nologin", "-G", "messagebus",
 			"-g", "messagebus", "messagebus", NULL
 		};
-		(void)run_cmd_sync(argv, NULL, 3000);
+		(void)run_cmd_sync(argv, NULL, 3000, wdt_fd);
 	}
 	{
 		char *argv[] = { "dbus-uuidgen", "--ensure=/etc/machine-id", NULL };
-		(void)run_cmd_sync(argv, NULL, 3000);
+		(void)run_cmd_sync(argv, NULL, 3000, wdt_fd);
 	}
 	{
 		char *argv[] = { "/usr/bin/dbus-daemon", "--system", "--fork", NULL };
-		(void)run_cmd_sync(argv, "/var/log/dbus.log", 5000);
+		(void)run_cmd_sync(argv, "/var/log/dbus.log", 5000, wdt_fd);
 	}
 }
 
-static void ensure_dropbear_key(void)
+static void ensure_dropbear_key(int wdt_fd)
 {
 	const char *key = "/etc/dropbear/dropbear_ed25519_host_key";
 	const char *persist = "/data/techo5-linux/dropbear/dropbear_ed25519_host_key";
 
 	if (access(key, R_OK) != 0) {
 		char *argv[] = { "dropbearkey", "-t", "ed25519", "-f", (char *)key, NULL };
-		(void)run_cmd_sync(argv, NULL, 5000);
+		(void)run_cmd_sync(argv, NULL, 5000, wdt_fd);
 	}
 	if (access(key, R_OK) == 0 && access("/data", W_OK) == 0 && access(persist, R_OK) != 0) {
 		if (e64_mkdir_p("/data/techo5-linux/dropbear", 0700) == 0)
@@ -1307,9 +1511,10 @@ static void spawn_daemon(e64_daemon_t *d)
 	d->pid = pid;
 }
 
-static void maybe_stamp_boot_ok(bool *stamped)
+static void maybe_stamp_boot_ok(bool *boot_ok_stamped, bool *ota_committed,
+				int64_t *next_commit_sec, int64_t now, int wdt_fd)
 {
-	if (*stamped)
+	if (*boot_ok_stamped && *ota_committed)
 		return;
 	if (access("/etc/wpa_supplicant/wpa_supplicant.conf", R_OK) == 0 &&
 	    !e64_has_default_route("/proc/net/route"))
@@ -1327,15 +1532,24 @@ static void maybe_stamp_boot_ok(bool *stamped)
 	if (strcmp(slot, "_a") != 0 && strcmp(slot, "_b") != 0)
 		return;
 
-	if (access("/data", W_OK) == 0 && e64_mkdir_p("/data/echo64", 0755) == 0) {
+	if (!*boot_ok_stamped && access("/data", W_OK) == 0 &&
+	    e64_mkdir_p("/data/echo64", 0755) == 0) {
 		char path[96], ts[32], content[40];
 		e64_utc_iso8601(ts);
 		snprintf(path, sizeof(path), "/data/echo64/boot-ok-%s", slot);
 		snprintf(content, sizeof(content), "%s\n", ts);
 		if (write_small_file(path, content, 0644, true) == 0) {
 			sync();
-			*stamped = true;
+			*boot_ok_stamped = true;
 		}
+	}
+
+	bool has_state = (access("/store/slot.state", R_OK) == 0);
+	bool has_ota = (access("/usr/bin/echo64-ota", X_OK) == 0);
+	if (e64_ota_commit_due(ota_committed, *next_commit_sec, now, has_state, has_ota)) {
+		char *ota_argv[] = { "/usr/bin/echo64-ota", "commit", NULL };
+		int rc = run_cmd_sync(ota_argv, "/var/log/ota-commit.log", 5000, wdt_fd);
+		e64_ota_commit_record(ota_committed, next_commit_sec, now, rc);
 	}
 }
 
@@ -1354,7 +1568,7 @@ static void perform_shutdown(int sig, int wdt_fd, e64_daemon_t daemons[], int n_
 			feed_watchdog(wdt_fd);
 			if (access(hooks[i], X_OK) == 0) {
 				char *argv[] = { hooks[i], NULL };
-				(void)run_cmd_sync(argv, NULL, 5000);
+				(void)run_cmd_sync(argv, NULL, 5000, wdt_fd);
 			}
 			free(hooks[i]);
 		}
@@ -1376,12 +1590,27 @@ static void perform_shutdown(int sig, int wdt_fd, e64_daemon_t daemons[], int n_
 	feed_watchdog(wdt_fd);
 
 	(void)kill(-1, SIGKILL);
-	while (waitpid(-1, NULL, WNOHANG) > 0) {}
+	for (int step = 0; step < 10; step++) {
+		pid_t r;
+		do {
+			r = waitpid(-1, NULL, WNOHANG);
+		} while (r > 0);
+		if (r < 0 && errno == ECHILD)
+			break;
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+		nanosleep(&ts, NULL);
+	}
 
 	sync();
 	if (umount2("/data", 0) != 0) {
 		(void)mount(NULL, "/data", NULL, MS_REMOUNT | MS_RDONLY, NULL);
 		(void)umount2("/data", MNT_DETACH);
+	}
+	if (is_mounted("/store")) {
+		if (umount2("/store", 0) != 0) {
+			(void)mount(NULL, "/store", NULL, MS_REMOUNT | MS_RDONLY, NULL);
+			(void)umount2("/store", MNT_DETACH);
+		}
 	}
 	sync();
 
@@ -1466,18 +1695,19 @@ int main(int argc, char **argv)
 
 	char hn[64], wifi_mac[18], bt_mac[18];
 	setup_hostname(hn);
+	int wdt_fd = -1;
 #ifdef __linux__
 	bring_up_lo();
-	int wdt_fd = open_watchdog();
+	wdt_fd = open_watchdog();
 #endif
 	setup_idme_macs(wifi_mac, bt_mac);
-	start_system_dbus();
+	start_system_dbus(wdt_fd);
 
 	e64_daemon_t daemons[E64_MAX_DAEMONS];
 	int n_daemons = 0;
 
 	if (access("/usr/sbin/dropbear", X_OK) == 0) {
-		ensure_dropbear_key();
+		ensure_dropbear_key(wdt_fd);
 		add_builtin_daemon(daemons, &n_daemons, "dropbear",
 				   "/usr/sbin/dropbear -F -E -s -g -R -p 22 -P /run/dropbear.pid",
 				   "/var/log/dropbear.log", NULL, true, 2);
@@ -1503,9 +1733,10 @@ int main(int argc, char **argv)
 		char *scripts[32];
 		int ns = list_dir_sorted(svc_dirs[d_idx], ".sh", scripts, 32);
 		for (int i = 0; i < ns; i++) {
+			feed_watchdog(wdt_fd);
 			if (access(scripts[i], X_OK) == 0) {
 				char *sargv[] = { scripts[i], NULL };
-				(void)run_cmd_sync(sargv, NULL, 10000);
+				(void)run_cmd_sync(sargv, "/var/log/init-hooks.log", 20000, wdt_fd);
 			}
 			free(scripts[i]);
 		}
@@ -1521,6 +1752,8 @@ int main(int argc, char **argv)
 	bool ntp_started = false;
 	bool firstboot_started = false;
 	bool boot_ok_stamped = false;
+	bool ota_committed = false;
+	int64_t next_commit_sec = 0;
 
 	while (!g_shutdown_sig) {
 #ifdef __linux__
@@ -1568,19 +1801,19 @@ int main(int argc, char **argv)
 			console_init_done = true;
 		}
 
-		/* Non-blocking wlan0 initialization once mt7663s registers the netdev. */
+		/* Non-blocking wlan0 initialization once wireless driver registers the netdev. */
 		if (!wlan_init_done && access("/sys/class/net/wlan0", F_OK) == 0) {
 			if (wifi_mac[0]) {
 				char *down[] = { "ip", "link", "set", "wlan0", "down", NULL };
 				char *addr[] = { "ip", "link", "set", "dev", "wlan0", "address", wifi_mac, NULL };
-				(void)run_cmd_sync(down, NULL, 2000);
-				(void)run_cmd_sync(addr, NULL, 2000);
+				(void)run_cmd_sync(down, NULL, 2000, wdt_fd);
+				(void)run_cmd_sync(addr, NULL, 2000, wdt_fd);
 			}
 			{
 				char *up_cmd[] = { "ip", "link", "set", "wlan0", "up", NULL };
 				char *ps_cmd[] = { "iw", "dev", "wlan0", "set", "power_save", "off", NULL };
-				if (run_cmd_sync(up_cmd, NULL, 2000) == 0)
-					(void)run_cmd_sync(ps_cmd, NULL, 2000);
+				if (run_cmd_sync(up_cmd, NULL, 2000, wdt_fd) == 0)
+					(void)run_cmd_sync(ps_cmd, NULL, 2000, wdt_fd);
 			}
 			if (access("/etc/wpa_supplicant/wpa_supplicant.conf", R_OK) == 0) {
 				if (idx_wpa >= 0)
@@ -1610,8 +1843,9 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (up >= 15 && up <= 90)
-			maybe_stamp_boot_ok(&boot_ok_stamped);
+		if (up >= 15 && (!boot_ok_stamped || !ota_committed))
+			maybe_stamp_boot_ok(&boot_ok_stamped, &ota_committed, &next_commit_sec,
+					    now, wdt_fd);
 
 		for (int i = 0; i < n_daemons; i++) {
 			if (daemon_ready_to_spawn(&daemons[i], now))

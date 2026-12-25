@@ -50,6 +50,87 @@ static void make_fit(uint32_t total, size_t file_len, uint8_t *out) {
     out[7] = (uint8_t)total;
 }
 
+static void put_le32_ota(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void put_be32_ota(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static size_t make_min_dtb(const char *compat, uint8_t *out) {
+    uint8_t sb[128] = {0}, stb[32] = "compatible";
+    size_t sl = 0, stl = 11u;
+    put_be32_ota(sb + sl, 1u);
+    sl += 4u;
+    sl += 4u; /* empty root node name "" + pad */
+    size_t cl = strlen(compat) + 1u;
+    put_be32_ota(sb + sl, 3u);
+    put_be32_ota(sb + sl + 4u, (uint32_t)cl);
+    put_be32_ota(sb + sl + 8u, 0u);
+    sl += 12u;
+    memcpy(sb + sl, compat, cl);
+    sl = (sl + cl + 3u) & ~3u;
+    put_be32_ota(sb + sl, 2u);
+    sl += 4u;
+    put_be32_ota(sb + sl, 9u);
+    sl += 4u;
+
+    size_t off_rsv = 40u, off_s = 56u, off_str = off_s + sl, total = off_str + stl;
+    memset(out, 0, total);
+    memcpy(out, FIT_MAGIC, 4u);
+    put_be32_ota(out + 4u, (uint32_t)total);
+    put_be32_ota(out + 8u, (uint32_t)off_s);
+    put_be32_ota(out + 12u, (uint32_t)off_str);
+    put_be32_ota(out + 16u, (uint32_t)off_rsv);
+    put_be32_ota(out + 20u, 17u);
+    put_be32_ota(out + 24u, 16u);
+    put_be32_ota(out + 28u, 0u);
+    put_be32_ota(out + 32u, (uint32_t)stl);
+    put_be32_ota(out + 36u, (uint32_t)sl);
+    memcpy(out + off_s, sb, sl);
+    memcpy(out + off_str, stb, stl);
+    return total;
+}
+
+static void make_android_boot_compat(uint8_t *out, size_t buf_len, uint32_t ps, uint32_t ksz,
+                                     uint32_t rsz, uint32_t raddr, uint32_t hver,
+                                     const char *cmdline, const char *compat) {
+    memset(out, 0, buf_len);
+    memcpy(out, ANDROID_BOOT_MAGIC, 8);
+    put_le32_ota(out + 0x08u, ksz);
+    put_le32_ota(out + 0x0cu, 0x40080000u);
+    put_le32_ota(out + 0x10u, rsz);
+    put_le32_ota(out + 0x14u, raddr);
+    put_le32_ota(out + 0x18u, 0u);
+    put_le32_ota(out + 0x1cu, 0x40f78000u);
+    put_le32_ota(out + 0x20u, 0x48000000u);
+    put_le32_ota(out + 0x24u, ps);
+    put_le32_ota(out + 0x28u, hver);
+    if (cmdline) {
+        size_t cl = strlen(cmdline);
+        if (cl > 511u)
+            cl = 511u;
+        memcpy(out + 0x40u, cmdline, cl);
+    }
+    if (compat && (size_t)ps + 256u <= buf_len && ksz >= 256u) {
+        uint8_t dtb[256];
+        size_t dlen = make_min_dtb(compat, dtb);
+        memcpy(out + ps + 64u, dtb, dlen);
+    }
+}
+
+static void make_android_boot(uint8_t *out, size_t buf_len, uint32_t ps, uint32_t ksz, uint32_t rsz,
+                              uint32_t raddr, uint32_t hver, const char *cmdline) {
+    make_android_boot_compat(out, buf_len, ps, ksz, rsz, raddr, hver, cmdline, "amazon,crown");
+}
+
 static void add_fake_vol(const char *td, int id, const char *name, const char *type, uint64_t ebs,
                          uint64_t eb_sz, uint64_t data_bytes, int upd, const void *content,
                          size_t clen) {
@@ -116,7 +197,8 @@ int main(void) {
     ASSERT_TRUE(validate_pkg_token("techo5-echod") && validate_pkg_token("!echo64-debug") &&
                 validate_pkg_token("so:libasound.so.2") && !validate_pkg_token("--root=/tmp") &&
                 !validate_pkg_token("bad;rm"));
-    ASSERT_TRUE(is_protected_core_pkg("echo64-base") && !is_protected_core_pkg("echo64-debug"));
+    ASSERT_TRUE(is_protected_core_pkg("echo64-base") && is_protected_core_pkg("echo64-board-crown") &&
+                !is_protected_core_pkg("echo64-debug"));
 
     /* 2. Multi-call symlinks: echo64-slot-ctl and lsubi */
     char bindir[384], ota_ln[512], sc_ln[512], ls_ln[512];
@@ -299,6 +381,183 @@ int main(void) {
     close(lfd);
     snprintf(cmd, sizeof(cmd), "'%s' set-default a >/dev/null", ota_ln);
     ASSERT_TRUE(system(cmd) == 0);
+
+    /* 6. Hermetic eMMC (crown) tests: Android boot validation, flash-slot, set-default, commit, status */
+    const ota_board_t *crown = find_board_by_name("crown");
+    ASSERT_TRUE(crown != NULL && crown->storage == E64_STORAGE_EMMC &&
+                crown->boot_fmt == E64_BOOT_ANDROID);
+
+    char store_d[384], boot_dev_p[384], aboot_p[512], aboot_bad_p[512], emmc_sq_p[512];
+    ASSERT_TRUE(fmt_str(store_d, sizeof(store_d), "%s/store", td));
+    ASSERT_TRUE(fmt_str(boot_dev_p, sizeof(boot_dev_p), "%s/mmcblk0p9", td));
+    ASSERT_TRUE(fmt_str(aboot_p, sizeof(aboot_p), "%s/crown-boot.img", td));
+    ASSERT_TRUE(fmt_str(aboot_bad_p, sizeof(aboot_bad_p), "%s/crown-bad.img", td));
+    ASSERT_TRUE(fmt_str(emmc_sq_p, sizeof(emmc_sq_p), "%s/crown-sys.sqfs", td));
+    ASSERT_TRUE(mkdir_p(store_d, 0755) == 0);
+
+    ASSERT_TRUE(write_text_atomic(board_f, "crown\n", 0644));
+    ASSERT_TRUE(write_text_atomic(slot_f, "_a\n", 0644));
+    setenv("ECHO64_OTA_STORE_DIR", store_d, 1);
+    setenv("ECHO64_OTA_BOOT_DEV", boot_dev_p, 1);
+
+    uint8_t aboot[8192];
+    make_android_boot(aboot, sizeof(aboot), 2048u, 2048u, 2048u, 0x44000000u, 0u,
+                      "bootopt=64S3,32N2,64N2 cpuidle.off=1");
+    aboot[2048] = 0x1f;
+    aboot[2049] = 0x8b;
+    write_bin(aboot_p, aboot, 6144u);
+    write_bin(boot_dev_p, aboot, 6144u);
+    write_bin(emmc_sq_p, sqfs_buf, 12288u);
+
+    /* Direct Android boot.img v0 parser checks */
+    e64_aboot_info_t abi;
+    ASSERT_TRUE(e64_aboot_parse_hdr(aboot, 6144u, E64_CROWN_BOOT_LIMIT, &abi));
+    ASSERT_TRUE(abi.page_size == 2048u && abi.total_size == 6144u);
+    /* Bad header version */
+    make_android_boot(aboot, sizeof(aboot), 2048u, 2048u, 0u, 0x44000000u, 1u, "ok");
+    ASSERT_TRUE(!e64_aboot_parse_hdr(aboot, 4096u, E64_CROWN_BOOT_LIMIT, &abi));
+    /* Bad page size (non-power-of-2) */
+    make_android_boot(aboot, sizeof(aboot), 3000u, 2048u, 0u, 0x44000000u, 0u, "ok");
+    ASSERT_TRUE(!e64_aboot_parse_hdr(aboot, 8192u, E64_CROWN_BOOT_LIMIT, &abi));
+    /* Ramdisk colliding with ramoops [0x44400000, 0x44500000) and BL31 [0x43000000, 0x43030000) */
+    make_android_boot(aboot, sizeof(aboot), 2048u, 2048u, 0x401000u, 0x44000000u, 0u, "ok");
+    ASSERT_TRUE(!e64_aboot_parse_hdr(aboot, 0x500000u, E64_CROWN_BOOT_LIMIT, &abi));
+    make_android_boot(aboot, sizeof(aboot), 2048u, 2048u, 0x20000u, 0x42ff0000u, 0u, "ok");
+    ASSERT_TRUE(!e64_aboot_parse_hdr(aboot, 0x100000u, E64_CROWN_BOOT_LIMIT, &abi));
+    /* Non-zero extra_cmdline and non-NUL cmdline end rejected */
+    make_android_boot(aboot, sizeof(aboot), 2048u, 2048u, 2048u, 0x44000000u, 0u, "ok");
+    aboot[0x260u] = 'x';
+    ASSERT_TRUE(!e64_aboot_parse_hdr(aboot, 6144u, E64_CROWN_BOOT_LIMIT, &abi));
+    aboot[0x260u] = 0u;
+    aboot[0x23fu] = 'y';
+    ASSERT_TRUE(!e64_aboot_parse_hdr(aboot, 6144u, E64_CROWN_BOOT_LIMIT, &abi));
+    /* Missing or mismatched appended DTB /compatible rejected by validate_android_boot_file */
+    make_android_boot_compat(aboot, sizeof(aboot), 2048u, 2048u, 2048u, 0x44000000u, 0u, "ok",
+                             "amazon,cannoli");
+    write_bin(aboot_bad_p, aboot, 6144u);
+    ASSERT_TRUE(!validate_android_boot_file(crown, aboot_bad_p, NULL));
+    make_android_boot_compat(aboot, sizeof(aboot), 2048u, 2048u, 2048u, 0x44000000u, 0u, "ok",
+                             NULL);
+    write_bin(aboot_bad_p, aboot, 6144u);
+    ASSERT_TRUE(!validate_android_boot_file(crown, aboot_bad_p, NULL));
+    /* Cmdline > 150 chars rejected on crown */
+    char long_cmd[160];
+    memset(long_cmd, 'x', 151);
+    long_cmd[151] = '\0';
+    make_android_boot(aboot, sizeof(aboot), 2048u, 2048u, 2048u, 0x44000000u, 0u, long_cmd);
+    write_bin(aboot_bad_p, aboot, 6144u);
+    ASSERT_TRUE(!validate_android_boot_file(crown, aboot_bad_p, NULL));
+    /* Installer cmdline rejected on flash */
+    make_android_boot(aboot, sizeof(aboot), 2048u, 2048u, 2048u, 0x44000000u, 0u,
+                      "cpuidle.off=1 echo64.install=1");
+    write_bin(aboot_bad_p, aboot, 6144u);
+    ASSERT_TRUE(!validate_android_boot_file(crown, aboot_bad_p, NULL));
+
+    /* emmc_boot_dev_path resolves PARTNAME=boot from sysfs block uevent and fails closed if absent */
+    {
+        char blk_d[384], resolved[PATH_MAX], boot_p_dev[448], uev_p[448];
+        ASSERT_TRUE(fmt_str(blk_d, sizeof(blk_d), "%s/sysblock", td));
+        ASSERT_TRUE(mkdir_p(blk_d, 0755) == 0);
+        unsetenv("ECHO64_OTA_BOOT_DEV");
+        setenv("ECHO64_OTA_SYS_BLOCK", blk_d, 1);
+        ASSERT_TRUE(!emmc_boot_dev_path(crown, resolved));
+        ASSERT_TRUE(fmt_str(uev_p, sizeof(uev_p), "%s/mmcblk0p9/uevent", blk_d));
+        ASSERT_TRUE(write_text_atomic(uev_p, "DEVNAME=mmcblk0p9\nPARTNAME=boot\n", 0644));
+        ASSERT_TRUE(fmt_str(boot_p_dev, sizeof(boot_p_dev), "%s/mmcblk0p9", dev_d));
+        write_bin(boot_p_dev, aboot, 6144u);
+        ASSERT_TRUE(emmc_boot_dev_path(crown, resolved) && strcmp(resolved, boot_p_dev) == 0);
+        setenv("ECHO64_OTA_BOOT_DEV", boot_dev_p, 1);
+    }
+
+    /* Seed initial slot A & guard: flash-slot b fails closed when slot.state is missing */
+    ASSERT_TRUE(emmc_stage_slot(crown, 'a', aboot_p, emmc_sq_p));
+    snprintf(cmd, sizeof(cmd), "'%s' flash-slot b '%s' '%s' >/dev/null 2>&1", ota_ln, aboot_p,
+             emmc_sq_p);
+    ASSERT_TRUE(system(cmd) != 0);
+
+    emmc_slot_state_t sst;
+    memset(&sst, 0, sizeof(sst));
+    sst.active = 'a';
+    sst.prev = 'a';
+    sst.trial = 0;
+    sst.tries = 0;
+    ASSERT_TRUE(emmc_write_slot_state(&sst));
+
+    /* Status succeeds on eMMC crown */
+    snprintf(cmd, sizeof(cmd), "'%s' status >/dev/null", ota_ln);
+    ASSERT_TRUE(system(cmd) == 0);
+
+    /* Guard: refuse overwriting active slot a */
+    snprintf(cmd, sizeof(cmd), "'%s' flash-slot a '%s' '%s' >/dev/null 2>&1", ota_ln, aboot_p,
+             emmc_sq_p);
+    ASSERT_TRUE(system(cmd) != 0);
+
+    /* Guard: refuse bad Android boot.img (cmdline > 150 or installer flag) */
+    snprintf(cmd, sizeof(cmd), "'%s' flash-slot b '%s' '%s' >/dev/null 2>&1", ota_ln, aboot_bad_p,
+             emmc_sq_p);
+    ASSERT_TRUE(system(cmd) != 0);
+
+    /* Stage new distinct boot.img + system.sqfs into slot b */
+    make_android_boot(aboot, sizeof(aboot), 2048u, 2048u, 2048u, 0x44000000u, 0u,
+                      "bootopt=64S3,32N2,64N2 cpuidle.off=1 panic=5");
+    aboot[2050] = 0xab;
+    write_bin(aboot_p, aboot, 6144u);
+    snprintf(cmd, sizeof(cmd), "'%s' flash-slot b '%s' '%s' >/dev/null", ota_ln, aboot_p,
+             emmc_sq_p);
+    ASSERT_TRUE(system(cmd) == 0);
+
+    /* emmc_stage_slot refuses to sign a corrupt untouched sibling system.sqfs */
+    snprintf(p, sizeof(p), "%s/slots/b/system.sqfs", store_d);
+    write_bin(p, bad_sq, sizeof(bad_sq));
+    ASSERT_TRUE(!emmc_stage_slot(crown, 'b', aboot_p, NULL));
+    ASSERT_TRUE(emmc_stage_slot(crown, 'b', aboot_p, emmc_sq_p));
+
+    /* Activate slot b: writes boot dev, verifies readback, writes slot.state with trial=1 tries=2 */
+    snprintf(cmd, sizeof(cmd), "'%s' set-default b >/dev/null", ota_ln);
+    ASSERT_TRUE(system(cmd) == 0);
+    ASSERT_TRUE(emmc_read_slot_state(&sst));
+    ASSERT_TRUE(sst.active == 'b' && sst.prev == 'a' && sst.trial == 1 && sst.tries == 2);
+    uint8_t rb_aboot[6144];
+    fd = open(boot_dev_p, O_RDONLY);
+    ASSERT_TRUE(fd >= 0 && read_full(fd, rb_aboot, sizeof(rb_aboot)) && rb_aboot[2050] == 0xab);
+    close(fd);
+
+    /* Guard: while trial=1 (active=b, prev=a), refuse overwriting rollback slot a even when running _b */
+    ASSERT_TRUE(write_text_atomic(slot_f, "_b\n", 0644));
+    snprintf(cmd, sizeof(cmd), "'%s' flash-slot a '%s' '%s' >/dev/null 2>&1", ota_ln, aboot_p,
+             emmc_sq_p);
+    ASSERT_TRUE(system(cmd) != 0);
+    ASSERT_TRUE(write_text_atomic(slot_f, "_a\n", 0644));
+
+    /* commit must refuse while running slot (_a) != slot.state active (b) */
+    snprintf(cmd, sizeof(cmd), "'%s' commit >/dev/null 2>&1", ota_ln);
+    ASSERT_TRUE(system(cmd) != 0);
+
+    /* Simulate reboot into slot _b -> commit clears trial=0, tries=0 */
+    ASSERT_TRUE(write_text_atomic(slot_f, "_b\n", 0644));
+    snprintf(cmd, sizeof(cmd), "'%s' commit >/dev/null", ota_ln);
+    ASSERT_TRUE(system(cmd) == 0);
+    ASSERT_TRUE(emmc_read_slot_state(&sst));
+    ASSERT_TRUE(sst.active == 'b' && sst.trial == 0 && sst.tries == 0);
+
+    /* Corrupt slot b rollback boot.img -> set-default a must fail closed before touching boot_dev */
+    snprintf(p, sizeof(p), "%s/slots/b/boot.img", store_d);
+    uint8_t corrupt_b[6144];
+    memcpy(corrupt_b, aboot, sizeof(corrupt_b));
+    corrupt_b[2051] ^= 0xff;
+    write_bin(p, corrupt_b, sizeof(corrupt_b));
+    snprintf(cmd, sizeof(cmd), "'%s' set-default a >/dev/null 2>&1", ota_ln);
+    ASSERT_TRUE(system(cmd) != 0);
+    /* Restore slot b, corrupt slot a manifest -> set-default a fails closed */
+    write_bin(p, aboot, sizeof(aboot));
+    snprintf(p, sizeof(p), "%s/slots/a/boot.img", store_d);
+    write_bin(p, corrupt_b, sizeof(corrupt_b));
+    ASSERT_TRUE(system(cmd) != 0);
+    /* Even under --force, missing ANDROID! magic on target boot.img must fail closed */
+    memset(corrupt_b, 0x00, 16u);
+    write_bin(p, corrupt_b, sizeof(corrupt_b));
+    snprintf(cmd, sizeof(cmd), "'%s' set-default a --force >/dev/null 2>&1", ota_ln);
+    ASSERT_TRUE(system(cmd) != 0);
 
     free(ub_orig);
     free(ub_cur);
