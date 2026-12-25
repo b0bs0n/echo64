@@ -140,7 +140,8 @@ static int cmd_status(const char *run_dir)
 
 	int alive = daemon_lock_alive(run_dir);
 	const char *board = (s.board_id == ECHO_MIC_BOARD_CANNOLI) ? "cannoli" :
-			    (s.board_id == ECHO_MIC_BOARD_CHURRO)  ? "churro"  : "unknown";
+			    (s.board_id == ECHO_MIC_BOARD_CHURRO)  ? "churro"  :
+			    (s.board_id == ECHO_MIC_BOARD_CROWN)   ? "crown"   : "unknown";
 	printf("alive=%d running=%d gen=%" PRIu64 " board=%s raw=%uHz/%uch clean=%uHz\n",
 	       alive, (s.flags & ECHO_MIC_ST_RUNNING) ? 1 : 0, s.daemon_gen,
 	       board, s.raw_rate, s.raw_channels, s.clean_rate);

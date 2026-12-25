@@ -177,11 +177,20 @@ static const alsa_shim_ctl_def_t ctls_tlv5120[] = {
 	INT_C("ADC1 Analog CH1 Mic Gain Volume", 0, 42, 1), INT_C("ADC1 Analog CH2 Mic Gain Volume", 0, 42, 1),
 };
 
+static const alsa_shim_ctl_def_t ctls_crown_fpga[] = {
+	INT_C("ADC_A MICPGA Volume Ctrl", 0, 119, 2),
+	INT_C("ADC_B MICPGA Volume Ctrl", 0, 119, 2),
+};
+
 typedef struct {
 	const char                *name;
 	uint32_t                   sku;
 	uint32_t                   board;
 	uint32_t                   rate;
+	const char                *pcm;
+	uint32_t                   n_mics;
+	uint32_t                   raw_channels;
+	int                        has_mt8519_xbar;
 	const alsa_shim_ctl_def_t *ctls;
 	size_t                     n_ctls;
 	int                        has_asi_en;
@@ -191,14 +200,16 @@ typedef struct {
 #define N_OF(a) (sizeof(a) / sizeof((a)[0]))
 
 static const sku_case_t sku_cases[] = {
-	{ "ak5704", ECHO_MIC_SKU_AK5704, ECHO_MIC_BOARD_CANNOLI, 96000u,
+	{ "ak5704", ECHO_MIC_SKU_AK5704, ECHO_MIC_BOARD_CANNOLI, 96000u, "hw:0,9", 3u, 5u, 1,
 	  ctls_ak5704, N_OF(ctls_ak5704), 0, { 45, 44, 43, 42 } },
-	{ "tlv320adc5140", ECHO_MIC_SKU_TLV320ADC5140, ECHO_MIC_BOARD_CANNOLI, 96000u,
+	{ "tlv320adc5140", ECHO_MIC_SKU_TLV320ADC5140, ECHO_MIC_BOARD_CANNOLI, 96000u, "hw:0,9", 3u, 5u, 1,
 	  ctls_tlv5140, N_OF(ctls_tlv5140), 1, { 42, 43, 44, 45 } },
-	{ "es7243l", ECHO_MIC_SKU_ES7243L, ECHO_MIC_BOARD_CHURRO, 48000u,
+	{ "es7243l", ECHO_MIC_SKU_ES7243L, ECHO_MIC_BOARD_CHURRO, 48000u, "hw:0,9", 3u, 5u, 1,
 	  ctls_es7243l, N_OF(ctls_es7243l), 0, { 42, 43, 45, 44 } },
-	{ "tlv320adc5120", ECHO_MIC_SKU_TLV320ADC5120, ECHO_MIC_BOARD_CHURRO, 48000u,
+	{ "tlv320adc5120", ECHO_MIC_SKU_TLV320ADC5120, ECHO_MIC_BOARD_CHURRO, 48000u, "hw:0,9", 3u, 5u, 1,
 	  ctls_tlv5120, N_OF(ctls_tlv5120), 1, { 42, 43, 45, 44 } },
+	{ "crown_fpga", ECHO_MIC_SKU_CROWN_FPGA, ECHO_MIC_BOARD_CROWN, 16000u, "plughw:0,1", 4u, 6u, 0,
+	  ctls_crown_fpga, N_OF(ctls_crown_fpga), 0, { 0, 0, 0, 0 } },
 };
 
 static const int gains[] = { 0, 1, 10, 20, 35, 59 };
@@ -226,42 +237,58 @@ static void check_plan(const sku_case_t *sc, int cut)
 		      sc->name, cut, alsa_shim.miss[i].name);
 	}
 
-	/* 1. The 16 O26..O29 x I42..I45 clears come first, before any route is enabled. */
-	CHECK(n >= 16, "%s: too few writes (%zu)", sc->name, n);
-	for (size_t i = 0; i < 16 && i < n; i++) {
-		int o = 0, in = 0;
-		int ok = parse_xbar(log[i].name, &o, &in);
-		CHECK(ok && o == 26 + (int)(i / 4) && in == 42 + (int)(i % 4) && log[i].value == 0,
-		      "%s: write %zu is '%s'=%ld, expected crossbar clear", sc->name, i, log[i].name, log[i].value);
-	}
-
-	/* 2. Mic routes: exactly four O26..O29 enables in SKU slot order, after the clears. */
-	int routes = 0;
-	size_t last_route = 0, lb0 = 0, lb1 = 0;
-	for (size_t i = 0; i < n; i++) {
-		int o = 0, in = 0;
-		if (!parse_xbar(log[i].name, &o, &in))
-			continue;
-		if (o >= 26 && o <= 29 && log[i].value == 1) {
-			CHECK(i >= 16, "%s: route '%s' enabled before crossbar clear", sc->name, log[i].name);
-			CHECK(routes < 4 && o == 26 + routes && in == sc->route_in[routes],
-			      "%s: route #%d is '%s', expected O%d I%d", sc->name, routes, log[i].name,
-			      26 + routes, routes < 4 ? sc->route_in[routes] : -1);
-			routes++;
-			last_route = i;
+	if (sc->has_mt8519_xbar) {
+		/* 1. The 16 O26..O29 x I42..I45 clears come first, before any route is enabled. */
+		CHECK(n >= 16, "%s: too few writes (%zu)", sc->name, n);
+		for (size_t i = 0; i < 16 && i < n; i++) {
+			int o = 0, in = 0;
+			int ok = parse_xbar(log[i].name, &o, &in);
+			CHECK(ok && o == 26 + (int)(i / 4) && in == 42 + (int)(i % 4) && log[i].value == 0,
+			      "%s: write %zu is '%s'=%ld, expected crossbar clear", sc->name, i, log[i].name, log[i].value);
 		}
-		if (o == 30 && in == 40 && log[i].value == 1)
-			lb0 = i;
-		if (o == 31 && in == 41 && log[i].value == 1)
-			lb1 = i;
-		CHECK(!(o == 30 && in == 41) && !(o == 31 && in == 40) && !(o == 26 && in == 40),
-		      "%s: decoy crossbar '%s' written", sc->name, log[i].name);
-	}
-	CHECK(routes == 4, "%s: %d mic routes enabled, expected 4", sc->name, routes);
 
-	/* 3. Hardware AEC loopback O30<-I40 then O31<-I41 after the mic routes. */
-	CHECK(lb0 > last_route && lb1 == lb0 + 1, "%s: loopback O30 I40/O31 I41 missing or misordered",
-	      sc->name);
+		/* 2. Mic routes: exactly four O26..O29 enables in SKU slot order, after the clears. */
+		int routes = 0;
+		size_t last_route = 0, lb0 = 0, lb1 = 0;
+		for (size_t i = 0; i < n; i++) {
+			int o = 0, in = 0;
+			if (!parse_xbar(log[i].name, &o, &in))
+				continue;
+			if (o >= 26 && o <= 29 && log[i].value == 1) {
+				CHECK(i >= 16, "%s: route '%s' enabled before crossbar clear", sc->name, log[i].name);
+				CHECK(routes < 4 && o == 26 + routes && in == sc->route_in[routes],
+				      "%s: route #%d is '%s', expected O%d I%d", sc->name, routes, log[i].name,
+				      26 + routes, routes < 4 ? sc->route_in[routes] : -1);
+				routes++;
+				last_route = i;
+			}
+			if (o == 30 && in == 40 && log[i].value == 1)
+				lb0 = i;
+			if (o == 31 && in == 41 && log[i].value == 1)
+				lb1 = i;
+			CHECK(!(o == 30 && in == 41) && !(o == 31 && in == 40) && !(o == 26 && in == 40),
+			      "%s: decoy crossbar '%s' written", sc->name, log[i].name);
+		}
+		CHECK(routes == 4, "%s: %d mic routes enabled, expected 4", sc->name, routes);
+
+		/* 3. Hardware AEC loopback O30<-I40 then O31<-I41 after the mic routes. */
+		CHECK(lb0 > last_route && lb1 == lb0 + 1, "%s: loopback O30 I40/O31 I41 missing or misordered",
+		      sc->name);
+	} else {
+		/* Non-MT8519 SKU (crown FPGA): zero MT8519 crossbar writes, exact 0.5 dB MICPGA writes. */
+		for (size_t i = 0; i < n; i++) {
+			int o = 0, in = 0;
+			CHECK(!parse_xbar(log[i].name, &o, &in), "%s: unexpected MT8519 crossbar write '%s'",
+			      sc->name, log[i].name);
+		}
+		/* init(20dB) + 6 sweep values = 7 gain steps * 2 stereo ADCs * 2 channels = 28 writes. */
+		CHECK(n == 28, "%s: expected 28 MICPGA writes, got %zu", sc->name, n);
+		if (n == 28) {
+			CHECK(log[0].value == 40 && log[27].value == 118,
+			      "%s: MICPGA 0.5 dB scaling mismatch (first=%ld last=%ld)",
+			      sc->name, log[0].value, log[27].value);
+		}
+	}
 
 	/* 4. ES7243L ADC mute belongs to the codec driver: no daemon writes at all. */
 	for (size_t i = 0; i < n; i++) {
@@ -297,7 +324,7 @@ static void run_case(const sku_case_t *sc, int cut)
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.board_id = sc->board;
 	cfg.alsa_card = "hw:0";
-	cfg.alsa_pcm = "hw:0,9";
+	cfg.alsa_pcm = NULL;
 	cfg.init_gain_db = 20;
 	cfg.start_cut = cut;
 
@@ -310,11 +337,14 @@ static void run_case(const sku_case_t *sc, int cut)
 	CHECK(hw->sku == sc->sku, "%s: detected SKU %u, expected %u", sc->name, hw->sku, sc->sku);
 	CHECK(echo_mic_hw_ref_valid(hw) == 1, "%s: hardware reference not marked valid", sc->name);
 	CHECK(echo_mic_hw_rate(hw) == sc->rate, "%s: rate %u", sc->name, echo_mic_hw_rate(hw));
+	CHECK(echo_mic_hw_mics(hw) == sc->n_mics, "%s: mics %u", sc->name, echo_mic_hw_mics(hw));
+	CHECK(echo_mic_hw_channels(hw) == sc->raw_channels, "%s: channels %u", sc->name,
+	      echo_mic_hw_channels(hw));
 
 	const snd_pcm_hw_params_t *pp = &alsa_shim.pcm.params;
 	CHECK(alsa_shim.pcm.open && alsa_shim.pcm.prepared, "%s: PCM not opened/prepared", sc->name);
-	CHECK(strcmp(alsa_shim.pcm.name, "hw:0,9") == 0 && alsa_shim.pcm.stream == SND_PCM_STREAM_CAPTURE,
-	      "%s: wrong PCM device/stream", sc->name);
+	CHECK(strcmp(alsa_shim.pcm.name, sc->pcm) == 0 && alsa_shim.pcm.stream == SND_PCM_STREAM_CAPTURE,
+	      "%s: wrong PCM device '%s' (expected '%s')", sc->name, alsa_shim.pcm.name, sc->pcm);
 	CHECK(pp->access == SND_PCM_ACCESS_RW_INTERLEAVED && pp->format == SND_PCM_FORMAT_S32_LE &&
 	      pp->channels == 6u && pp->rate == sc->rate,
 	      "%s: hw_params access/format/channels/rate mismatch", sc->name);

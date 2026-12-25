@@ -16,9 +16,9 @@
 #endif
 
 #ifndef MAX_MICS
-#define MAX_MICS 3
+#define MAX_MICS 4
 #endif
-_Static_assert(MAX_MICS == 3, "FlushLock is built for 3-mic arrays");
+_Static_assert(MAX_MICS >= 3 && MAX_MICS <= 4, "FlushLock supports 3- or 4-mic arrays");
 
 #if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(ECHO_USE_DOUBLE) &&                 \
     !defined(FL_FORCE_SCALAR)

@@ -4,52 +4,72 @@
  *                       (Kalman AEC ERLE, frozen AEC, ForceLock DOA on cannoli & churro,
  *                       and multi-slot invalid .lkww error reporting).
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "echo_mic_dsp.h"
 #include "echo_mic_flushlock.h"
+#include "echo_mic_hw.h"
 
 #include <assert.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-static double measure_decim_gain_db(uint32_t raw_rate, double freq_hz)
+static double measure_decim_gain_db_ch(uint32_t raw_rate, uint32_t n_mics, double freq_hz)
 {
 	echo_mic_decim_t dec;
-	echo_mic_decim_init(&dec, raw_rate);
+	echo_mic_decim_init_ch(&dec, raw_rate, n_mics);
 
+	const uint32_t raw_ch = n_mics + ECHO_MIC_RAW_REFS;
 	const uint32_t bf = raw_rate / 50u;
-	int32_t raw[1920 * 5];
-	double mics[ECHO_MIC_CLEAN_BLOCK * 3];
+	static int32_t raw[ECHO_MIC_RAW_MAX_BLOCK * ECHO_MIC_RAW_MAX_CHANNELS];
+	double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MAX_MICS];
 	double ref[ECHO_MIC_CLEAN_BLOCK];
 
-	double in_sq = 0.0, out_sq = 0.0;
+	double in_sq = 0.0, out_sq[ECHO_MIC_RAW_MAX_MICS] = { 0.0 }, ref_sq = 0.0;
 	uint64_t sample = 0;
 	for (int blk = 0; blk < 12; blk++) {
 		for (uint32_t i = 0; i < bf; i++) {
 			double s = 0.5 * sin(2.0 * M_PI * freq_hz * (double)(sample++) / (double)raw_rate);
 			int32_t q = (int32_t)llround(s * 2147483647.0);
-			raw[i * 5 + 0] = q;
-			raw[i * 5 + 1] = q;
-			raw[i * 5 + 2] = q;
-			raw[i * 5 + 3] = 0;
-			raw[i * 5 + 4] = 0;
+			int32_t *f = raw + (size_t)i * raw_ch;
+			for (uint32_t m = 0; m < n_mics; m++)
+				f[m] = q;
+			f[n_mics] = q;
+			f[n_mics + 1u] = q;
 			if (blk >= 4)
 				in_sq += s * s;
 		}
 		echo_mic_decim_process(&dec, raw, bf, mics, ref);
 		if (blk >= 4) {
-			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++)
-				out_sq += mics[i * 3] * mics[i * 3];
+			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+				for (uint32_t m = 0; m < n_mics; m++)
+					out_sq[m] += mics[i * n_mics + m] * mics[i * n_mics + m];
+				ref_sq += ref[i] * ref[i];
+			}
 		}
 	}
 	double in_rms = sqrt(in_sq / (8.0 * bf));
-	double out_rms = sqrt(out_sq / (8.0 * ECHO_MIC_CLEAN_BLOCK));
-	return 20.0 * log10((out_rms + 1e-12) / (in_rms + 1e-12));
+	double g0 = 20.0 * log10((sqrt(out_sq[0] / (8.0 * ECHO_MIC_CLEAN_BLOCK)) + 1e-12) / (in_rms + 1e-12));
+	for (uint32_t m = 1; m < n_mics; m++) {
+		double gm = 20.0 * log10((sqrt(out_sq[m] / (8.0 * ECHO_MIC_CLEAN_BLOCK)) + 1e-12) / (in_rms + 1e-12));
+		assert(fabs(gm - g0) < 1e-4);
+	}
+	double gr = 20.0 * log10((sqrt(ref_sq / (8.0 * ECHO_MIC_CLEAN_BLOCK)) + 1e-12) / (in_rms + 1e-12));
+	assert(fabs(gr - g0) < 1e-3);
+	return g0;
+}
+
+static double measure_decim_gain_db(uint32_t raw_rate, double freq_hz)
+{
+	return measure_decim_gain_db_ch(raw_rate, 3u, freq_hz);
 }
 
 static void test_decimator(void)
@@ -59,7 +79,7 @@ static void test_decimator(void)
 	double g96_66k = measure_decim_gain_db(96000, 6600.0);
 	double g96_9k  = measure_decim_gain_db(96000, 9000.0);
 	double g96_32k = measure_decim_gain_db(96000, 32000.0);
-	printf("decim 96k->16k: 1kHz=%.2fdB 4kHz=%.2fdB 6.6kHz=%.2fdB 9kHz=%.2fdB 32kHz=%.2fdB\n",
+	printf("decim 96k->16k (3-mic): 1kHz=%.2fdB 4kHz=%.2fdB 6.6kHz=%.2fdB 9kHz=%.2fdB 32kHz=%.2fdB\n",
 	       g96_1k, g96_4k, g96_66k, g96_9k, g96_32k);
 	assert(fabs(g96_1k) < 0.10);
 	assert(fabs(g96_4k) < 0.15);
@@ -71,17 +91,37 @@ static void test_decimator(void)
 	double g48_66k = measure_decim_gain_db(48000, 6600.0);
 	double g48_9k  = measure_decim_gain_db(48000, 9000.0);
 	double g48_18k = measure_decim_gain_db(48000, 18000.0);
-	printf("decim 48k->16k: 1kHz=%.2fdB 6.6kHz=%.2fdB 9kHz=%.2fdB 18kHz=%.2fdB\n",
+	printf("decim 48k->16k (3-mic): 1kHz=%.2fdB 6.6kHz=%.2fdB 9kHz=%.2fdB 18kHz=%.2fdB\n",
 	       g48_1k, g48_66k, g48_9k, g48_18k);
 	assert(fabs(g48_1k) < 0.10);
 	assert(g48_66k > -0.50);
 	assert(g48_9k < -90.0);
 	assert(g48_18k < -120.0);
+
+	/* 4-mic 16 kHz zero-FIR passthrough (crown native SPI FPGA rate). */
+	double g16_1k = measure_decim_gain_db_ch(16000, 4u, 1000.0);
+	double g16_6k = measure_decim_gain_db_ch(16000, 4u, 6000.0);
+	printf("decim 16k->16k (4-mic passthrough): 1kHz=%.4fdB 6kHz=%.4fdB\n", g16_1k, g16_6k);
+	assert(fabs(g16_1k) < 1e-4);
+	assert(fabs(g16_6k) < 1e-4);
+
+	/* 4-mic 48 kHz -> 16 kHz decimation (exercises 5-accumulator NEON / scalar path). */
+	double g48_4m_1k  = measure_decim_gain_db_ch(48000, 4u, 1000.0);
+	double g48_4m_66k = measure_decim_gain_db_ch(48000, 4u, 6600.0);
+	double g48_4m_9k  = measure_decim_gain_db_ch(48000, 4u, 9000.0);
+	double g48_4m_18k = measure_decim_gain_db_ch(48000, 4u, 18000.0);
+	printf("decim 48k->16k (4-mic): 1kHz=%.2fdB 6.6kHz=%.2fdB 9kHz=%.2fdB 18kHz=%.2fdB\n",
+	       g48_4m_1k, g48_4m_66k, g48_4m_9k, g48_4m_18k);
+	assert(fabs(g48_4m_1k) < 0.10);
+	assert(g48_4m_66k > -0.50);
+	assert(g48_4m_9k < -90.0);
+	assert(g48_4m_18k < -120.0);
 }
 
 static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name, int reflections)
 {
 	assert(echo_mic_fl_init(board_id) == 0);
+	const uint32_t n_mics = echo_mic_board_mics(board_id);
 
 	static const double rir[12] = {
 		0.0, 0.0, 0.0, 0.0, 0.0,
@@ -92,7 +132,7 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 	unsigned pos = 0;
 	uint32_t rng = 0x12345678u;
 
-	double mics[ECHO_MIC_CLEAN_BLOCK * 3];
+	double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MAX_MICS];
 	double ref[ECHO_MIC_CLEAN_BLOCK];
 	int16_t out_s16[ECHO_MIC_CLEAN_BLOCK];
 	echo_mic_fl_out_t meta;
@@ -115,9 +155,8 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 				      - 0.025 * ref_hist[(pos + 1963) & (HISTORY - 1)]
 				      + 0.0075 * ref_hist[(pos + 3317) & (HISTORY - 1)];
 			}
-			mics[i * 3 + 0] = echo;
-			mics[i * 3 + 1] = echo;
-			mics[i * 3 + 2] = echo;
+			for (uint32_t m = 0; m < n_mics; m++)
+				mics[i * n_mics + m] = echo;
 			ref[i] = x;
 		}
 		echo_mic_fl_ctrl_t ctrl;
@@ -130,14 +169,14 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 
 		if (blk >= 65 && blk < 100) {
 			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
-				double m = mics[i * 3];
+				double m = mics[i * n_mics];
 				double r = (double)out_s16[i] / 32767.0;
 				mic_sq += m * m;
 				res_sq += r * r;
 			}
 		} else if (blk >= 105) {
 			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
-				double m = mics[i * 3];
+				double m = mics[i * n_mics];
 				double r = (double)out_s16[i] / 32767.0;
 				mic_frz += m * m;
 				res_frz += r * r;
@@ -200,13 +239,81 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 	echo_mic_fl_deinit();
 }
 
+static void write_str_file(const char *path, const char *s)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	assert(fd >= 0);
+	size_t n = strlen(s);
+	if (n > 0)
+		assert(write(fd, s, n) == (ssize_t)n);
+	close(fd);
+}
+
+static void test_mute_sysfs(void)
+{
+	int m = 1;
+	assert(echo_mic_mute_sysfs_open("/nonexistent/echo_mic_mute_state", &m) < 0);
+	assert(m == 0);
+	assert(echo_mic_mute_sysfs_read(-1, &m) < 0);
+
+	char tmpl[] = "/tmp/echo_mic_mute_XXXXXX";
+	int tfd = mkstemp(tmpl);
+	assert(tfd >= 0);
+	close(tfd);
+
+	write_str_file(tmpl, "0\n");
+	int fd = echo_mic_mute_sysfs_open(tmpl, &m);
+	assert(fd >= 0 && m == 0);
+
+	write_str_file(tmpl, "1\n");
+	assert(echo_mic_mute_sysfs_read(fd, &m) == 0 && m == 1);
+
+	write_str_file(tmpl, "2\n");
+	assert(echo_mic_mute_sysfs_read(fd, &m) == 0 && m == 1);
+
+	write_str_file(tmpl, "0\n");
+	assert(echo_mic_mute_sysfs_read(fd, &m) == 0 && m == 0);
+
+	write_str_file(tmpl, "bad\n");
+	assert(echo_mic_mute_sysfs_read(fd, &m) < 0);
+	close(fd);
+
+	/* End-to-end echo_mic_hw_open + echo_mic_hw_read_mute via sysfs fallback path. */
+	write_str_file(tmpl, "1\n");
+	echo_mic_hw_cfg_t cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.board_id = ECHO_MIC_BOARD_CROWN;
+	cfg.mock_mode = 1;
+	cfg.mock_rate = 16000u;
+	cfg.mock_fast = 1;
+	cfg.mute_sysfs_path = tmpl;
+	char err[128] = "";
+	echo_mic_hw_t *hw = echo_mic_hw_open(&cfg, err, sizeof(err));
+	assert(hw != NULL);
+	assert(echo_mic_hw_mute_sysfs_fd(hw) >= 0);
+	assert(echo_mic_hw_read_mute(hw, &m) == 0 && m == 1);
+
+	write_str_file(tmpl, "0\n");
+	assert(echo_mic_hw_read_mute(hw, &m) == 0 && m == 0);
+
+	write_str_file(tmpl, "2\n");
+	assert(echo_mic_hw_read_mute(hw, &m) == 0 && m == 1);
+
+	echo_mic_hw_close(hw);
+	unlink(tmpl);
+	printf("sysfs mute fallback: OK\n");
+}
+
 int main(void)
 {
+	test_mute_sysfs();
 	test_decimator();
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CANNOLI, "cannoli", 0);
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CHURRO, "churro", 0);
+	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CROWN, "crown", 0);
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CANNOLI, "cannoli with reflections", 1);
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CHURRO, "churro with reflections", 1);
+	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CROWN, "crown with reflections", 1);
 	printf("test_echo_mic_dsp: ALL PASSED\n");
 	return 0;
 }

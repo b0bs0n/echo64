@@ -44,18 +44,19 @@ static double rng_unit(void) {
 /* ==================== Test 1: counter wrap ==================== */
 
 static void fill_block(double *mics, double *ref, uint64_t *t) {
+    const uint32_t M = (uint32_t)g_fl.n_mics;
     for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++, (*t)++) {
         double ph = (double)*t / 16000.0;
         double r = 0.05 * sin(2.0 * M_PI * 440.0 * ph);
         ref[i] = r;
-        for (int m = 0; m < MAX_MICS; m++)
-            mics[i * MAX_MICS + (uint32_t)m] =
+        for (uint32_t m = 0; m < M; m++)
+            mics[i * M + m] =
                 0.3 * r + 0.002 * rng_unit() + 0.01 * sin(2.0 * M_PI * 1000.0 * ph + 0.4 * m);
     }
 }
 
-static void test_counter_wrap(void) {
-    CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "echo_mic_fl_init");
+static void test_counter_wrap_board(uint32_t board_id, const char *label) {
+    CHECK(echo_mic_fl_init(board_id) == 0, "echo_mic_fl_init(%s)", label);
     static double mics[ECHO_MIC_CLEAN_BLOCK * MAX_MICS];
     static double ref[ECHO_MIC_CLEAN_BLOCK];
     int16_t out[ECHO_MIC_CLEAN_BLOCK];
@@ -70,8 +71,10 @@ static void test_counter_wrap(void) {
     /* Warm up so background covariances and echo statistics are initialized. */
     for (int b = 0; b < 150; b++) {
         fill_block(mics, ref, &t);
+        ctrl.force_lock = (b == 140);
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
     }
+    ctrl.force_lock = 0;
 
     const int64_t start = (int64_t)INT32_MAX - 10;
     int64_t echo0 = g_fl.echo_updates;
@@ -87,29 +90,35 @@ static void test_counter_wrap(void) {
         fill_block(mics, ref, &t);
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
         CHECK(isfinite(meta.gain_db) && isfinite(meta.doa_deg) && isfinite(meta.score),
-              "non-finite meta at block %d", b);
+              "%s: non-finite meta at block %d", label, b);
         for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
             int a = out[i] < 0 ? -out[i] : out[i];
             if (a > peak)
                 peak = a;
         }
     }
-    CHECK(isfinite(g_fl.out_agc.gain), "non-finite AGC gain");
-    CHECK(isfinite(g_fl.R_bg1[80][0].r) && isfinite(g_fl.R_bg1[80][0].i), "non-finite R_bg");
-    CHECK(peak > 0, "silent output after counter bump");
-    CHECK(g_fl.hop_count > INT32_MAX, "hop_count did not pass INT32_MAX (%lld)",
+    CHECK(isfinite(g_fl.out_agc.gain), "%s: non-finite AGC gain", label);
+    CHECK(isfinite(g_fl.R_bg1[80][0].r) && isfinite(g_fl.R_bg1[80][0].i), "%s: non-finite R_bg",
+          label);
+    CHECK(peak > 0, "%s: silent output after counter bump", label);
+    CHECK(g_fl.hop_count > INT32_MAX, "%s: hop_count did not pass INT32_MAX (%lld)", label,
           (long long)g_fl.hop_count);
-    CHECK(g_fl.bg_updates > INT32_MAX, "bg_updates did not pass INT32_MAX (%lld)",
+    CHECK(g_fl.bg_updates > INT32_MAX, "%s: bg_updates did not pass INT32_MAX (%lld)", label,
           (long long)g_fl.bg_updates);
-    CHECK(g_fl.aec.blk_cnt > INT32_MAX, "aec.blk_cnt did not pass INT32_MAX (%lld)",
+    CHECK(g_fl.aec.blk_cnt > INT32_MAX, "%s: aec.blk_cnt did not pass INT32_MAX (%lld)", label,
           (long long)g_fl.aec.blk_cnt);
     CHECK(echo0 > 0 && g_fl.echo_updates > INT32_MAX,
-          "echo_updates did not pass INT32_MAX (warmup %lld, now %lld)", (long long)echo0,
-          (long long)g_fl.echo_updates);
-    printf("counter wrap: hop=%lld bg=%lld echo=%lld aec=%lld peak=%d\n",
-           (long long)g_fl.hop_count, (long long)g_fl.bg_updates, (long long)g_fl.echo_updates,
-           (long long)g_fl.aec.blk_cnt, peak);
+          "%s: echo_updates did not pass INT32_MAX (warmup %lld, now %lld)", label,
+          (long long)echo0, (long long)g_fl.echo_updates);
+    printf("counter wrap (%s, %d-mic): hop=%lld bg=%lld echo=%lld aec=%lld peak=%d\n", label,
+           g_fl.n_mics, (long long)g_fl.hop_count, (long long)g_fl.bg_updates,
+           (long long)g_fl.echo_updates, (long long)g_fl.aec.blk_cnt, peak);
     echo_mic_fl_deinit();
+}
+
+static void test_counter_wrap(void) {
+    test_counter_wrap_board(ECHO_MIC_BOARD_CANNOLI, "cannoli");
+    test_counter_wrap_board(ECHO_MIC_BOARD_CROWN, "crown");
 }
 
 /* ==================== Test 2 & 3: .lkww bounds & multi-slot pipeline ==================== */
@@ -411,14 +420,15 @@ static void test_playback_and_focus_decay(void) {
 
     /* 1. Low-volume playback (-50 dBFS ref): canceling stays off (no premature playingSlack)
      *    while idle output AGC stays capped (<= +16.5 dB net at 20 dB HW PGA). */
+    const uint32_t M = (uint32_t)g_fl.n_mics;
     uint64_t t = 0;
     for (int b = 0; b < 60; b++) {
         for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++, t++) {
             double ph = (double)t / 16000.0;
             double r = 0.0045 * sin(2.0 * M_PI * 440.0 * ph); /* ~-50 dBFS rms */
             ref[i] = r;
-            for (int m = 0; m < MAX_MICS; m++)
-                mics[i * MAX_MICS + (uint32_t)m] = 0.25 * r + 0.0004 * rng_unit();
+            for (uint32_t m = 0; m < M; m++)
+                mics[i * M + m] = 0.25 * r + 0.0004 * rng_unit();
         }
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
     }
@@ -433,8 +443,8 @@ static void test_playback_and_focus_decay(void) {
             double ph = (double)t / 16000.0;
             double r = 0.07 * sin(2.0 * M_PI * 440.0 * ph); /* ~-26 dBFS rms */
             ref[i] = r;
-            for (int m = 0; m < MAX_MICS; m++)
-                mics[i * MAX_MICS + (uint32_t)m] = 0.25 * r + 0.0004 * rng_unit();
+            for (uint32_t m = 0; m < M; m++)
+                mics[i * M + m] = 0.25 * r + 0.0004 * rng_unit();
         }
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
     }
@@ -451,8 +461,8 @@ static void test_playback_and_focus_decay(void) {
     for (int b = 0; b < 2500; b++) { /* 50 s @ 20 ms/block */
         for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
             ref[i] = 0.0;
-            for (int m = 0; m < MAX_MICS; m++)
-                mics[i * MAX_MICS + (uint32_t)m] = 0.015 * rng_unit();
+            for (uint32_t m = 0; m < M; m++)
+                mics[i * M + m] = 0.015 * rng_unit();
         }
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
     }
@@ -465,16 +475,19 @@ static void test_playback_and_focus_decay(void) {
 }
 
 static double mean_rbg1_trace(const FLEngine *e) {
+    const int M = e->n_mics;
     double tr = 0.0;
     for (int f = e->doa_f0; f < e->doa_f1; f++) {
         int df = f - FL_DOA_LO;
-        tr += e->R_bg1[df][0].r + e->R_bg1[df][4].r + e->R_bg1[df][8].r;
+        for (int m = 0; m < M; m++)
+            tr += e->R_bg1[df][m * M + m].r;
     }
-    return tr / (double)((e->doa_f1 - e->doa_f0) * MAX_MICS);
+    return tr / (double)((e->doa_f1 - e->doa_f0) * M);
 }
 
 static void test_echo_bg_huber_clamp(void) {
     CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "fl_init for echo bg clamp test failed");
+    const uint32_t M = (uint32_t)g_fl.n_mics;
     static double mics[ECHO_MIC_CLEAN_BLOCK * MAX_MICS];
     static double ref[ECHO_MIC_CLEAN_BLOCK];
     int16_t out[ECHO_MIC_CLEAN_BLOCK];
@@ -489,8 +502,8 @@ static void test_echo_bg_huber_clamp(void) {
     for (int b = 0; b < 100; b++) {
         for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
             ref[i] = 0.0;
-            for (int m = 0; m < MAX_MICS; m++)
-                mics[i * MAX_MICS + (uint32_t)m] = 0.0003 * rng_unit();
+            for (uint32_t m = 0; m < M; m++)
+                mics[i * M + m] = 0.0003 * rng_unit();
         }
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
     }
@@ -505,8 +518,8 @@ static void test_echo_bg_huber_clamp(void) {
             double r = 0.35 * sin(2.0 * M_PI * 880.0 * ph) + 0.15 * sin(2.0 * M_PI * 1320.0 * ph);
             ref[i] = r;
             double nl = 0.05 * r * r * r;
-            for (int m = 0; m < MAX_MICS; m++)
-                mics[i * MAX_MICS + (uint32_t)m] = 0.40 * r + nl + 0.0003 * rng_unit();
+            for (uint32_t m = 0; m < M; m++)
+                mics[i * M + m] = 0.40 * r + nl + 0.0003 * rng_unit();
         }
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
     }
@@ -521,15 +534,15 @@ static void test_echo_bg_huber_clamp(void) {
     g_fl.freeze_hops = 520;
     for (int f = g_fl.doa_f0; f < g_fl.doa_f1; f++) {
         int df = f - FL_DOA_LO;
-        for (int i = 0; i < 9; i++)
+        for (int i = 0; i < g_fl.n_mics * g_fl.n_mics; i++)
             g_fl.R_bg1[df][i] = c64_scale(g_fl.R_bg1[df][i], 100.0);
     }
     double before_decay = mean_rbg1_trace(&g_fl);
     for (int b = 0; b < 75; b++) { /* 1.5 s (inside freeze_hops > 360 window after 0.8 s delay) */
         for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
             ref[i] = 0.0;
-            for (int m = 0; m < MAX_MICS; m++)
-                mics[i * MAX_MICS + (uint32_t)m] = 0.0003 * rng_unit();
+            for (uint32_t m = 0; m < M; m++)
+                mics[i * M + m] = 0.0003 * rng_unit();
         }
         echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
     }
@@ -544,14 +557,33 @@ static void test_echo_bg_huber_clamp(void) {
 }
 
 static void test_lk_beam_selector(void) {
+    CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CROWN) == 0, "init crown for per-board check");
+    CHECK(g_fl.n_mics == 4 && g_fl.wpd_taps == 2 && g_fl.wpd_dim == 8 && !g_fl.aec.nl_tanh,
+          "crown expected 4-mic 2-tap WPD (dim=8) + cubic NL-AEC");
+    CHECK(g_fl.geom.is_linear, "crown expected 1D linear geometry");
+    CHECK(g_fl.freqs[g_fl.doa_f1 - 1] >= 4400.0,
+          "crown doa_fmax expected ~4500 Hz, got %.1f Hz", g_fl.freqs[g_fl.doa_f1 - 1]);
+    for (int a = 0; a < FL_WAKE_BEAMS; a++) {
+        for (int b = a + 1; b < FL_WAKE_BEAMS; b++) {
+            double diff = 0.0;
+            for (int m = 0; m < g_fl.n_mics; m++) {
+                c64 da = g_fl.D_scan[128][g_fl.wake_beams[a]][m];
+                c64 db = g_fl.D_scan[128][g_fl.wake_beams[b]][m];
+                diff += hypot((double)(da.r - db.r), (double)(da.i - db.i));
+            }
+            CHECK(diff > 1e-2, "crown duplicate wake beams %d and %d (diff=%.3e)", a, b, diff);
+        }
+    }
+    echo_mic_fl_deinit();
+
     CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CHURRO) == 0, "init churro for per-board check");
-    CHECK(g_fl.wpd_taps == 3 && g_fl.wpd_dim == 9 && g_fl.aec.nl_tanh,
-          "churro expected 3-tap WPD + tanh NL-AEC");
+    CHECK(g_fl.n_mics == 3 && g_fl.wpd_taps == 3 && g_fl.wpd_dim == 9 && g_fl.aec.nl_tanh,
+          "churro expected 3-mic 3-tap WPD + tanh NL-AEC");
     echo_mic_fl_deinit();
 
     CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "init cannoli for lk_sel");
-    CHECK(g_fl.wpd_taps == 2 && g_fl.wpd_dim == 6 && !g_fl.aec.nl_tanh,
-          "cannoli expected 2-tap WPD + cubic NL-AEC");
+    CHECK(g_fl.n_mics == 3 && g_fl.wpd_taps == 2 && g_fl.wpd_dim == 6 && !g_fl.aec.nl_tanh,
+          "cannoli expected 3-mic 2-tap WPD + cubic NL-AEC");
 
     c64 Z[FL_BEAMS][FL_BINS];
     memset(Z, 0, sizeof(Z));
@@ -654,7 +686,7 @@ static void test_lk_beam_selector(void) {
         g_fl.echo_ema[f] = 1e-4 + 1e-5 * (double)(f & 7);
         for (int b = 0; b < FL_BEAMS; b++)
             g_fl.scan_res[f][b] = 0.05 + 0.02 * (double)b;
-        for (int m = 0; m < MAX_MICS; m++) {
+        for (int m = 0; m < g_fl.n_mics; m++) {
             g_fl.Y_ring[0][f][m] = c64_make(0.02 * rng_unit(), 0.02 * rng_unit());
             g_fl.Y_ring[4][f][m] = c64_make(0.02 * rng_unit(), 0.02 * rng_unit());
         }

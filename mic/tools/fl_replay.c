@@ -3,7 +3,7 @@
  * fl_replay.c — Deterministic golden oracle for the 96/48 kHz decimator and the
  *               in-process FlushLock engine.
  *
- * Build with -DMAX_MICS=3 against echo_mic_dsp.c and the shipped single-threaded
+ * Build with -DMAX_MICS=4 against echo_mic_dsp.c and the shipped single-threaded
  * echo_mic_flushlock.c unity TU. Each case's SHA-256 is identical across runs.
  *
  * Usage:
@@ -175,15 +175,16 @@ static int32_t q_s32(double x) {
 #define MAX_RAW_FRAMES 1920u /* 20 ms @ 96 kHz */
 #define BLOCKS_PER_S   50
 
-static void decim_case(const char *name, uint32_t rate) {
+static void decim_case_ch(const char *name, uint32_t rate, uint32_t n_mics) {
     echo_mic_decim_t dec;
-    echo_mic_decim_init(&dec, rate);
+    echo_mic_decim_init_ch(&dec, rate, n_mics);
 
     static const double tones[] = {500.0,  1500.0,  3100.0,  6400.0,
                                    8800.0, 12000.0, 21000.0, 30000.0};
+    const uint32_t raw_ch = n_mics + ECHO_MIC_RAW_REFS;
     const uint32_t bf = rate / BLOCKS_PER_S;
-    static int32_t raw[MAX_RAW_FRAMES * ECHO_MIC_RAW_CHANNELS];
-    double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MICS];
+    static int32_t raw[MAX_RAW_FRAMES * ECHO_MIC_RAW_MAX_CHANNELS];
+    double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MAX_MICS];
     double ref[ECHO_MIC_CLEAN_BLOCK];
     uint64_t rng = 0x9E3779B97F4A7C15ULL ^ rate;
     uint64_t n = 0;
@@ -193,7 +194,7 @@ static void decim_case(const char *name, uint32_t rate) {
     for (int blk = 0; blk < 100; blk++) {
         for (uint32_t i = 0; i < bf; i++, n++) {
             double t = (double)n / (double)rate;
-            for (uint32_t c = 0; c < ECHO_MIC_RAW_CHANNELS; c++) {
+            for (uint32_t c = 0; c < raw_ch; c++) {
                 double v = 0.0;
                 for (size_t k = 0; k < sizeof(tones) / sizeof(tones[0]); k++) {
                     if (tones[k] >= 0.5 * (double)rate)
@@ -201,14 +202,14 @@ static void decim_case(const char *name, uint32_t rate) {
                     v += 0.08 * sin(2.0 * M_PI * tones[k] * t + 0.7 * (double)(c * (k + 1)));
                 }
                 v += 0.02 * rng_uni(&rng);
-                raw[i * ECHO_MIC_RAW_CHANNELS + c] = q_s32(v);
+                raw[i * raw_ch + c] = q_s32(v);
             }
         }
         /* Exercise the mid-stream reset path the daemon uses on discontinuities. */
         if (blk == 60)
             echo_mic_decim_reset(&dec);
         echo_mic_decim_process(&dec, raw, bf, mics, ref);
-        for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MICS; i++)
+        for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK * n_mics; i++)
             put_f64(&sh, mics[i]);
         for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++)
             put_f64(&sh, ref[i]);
@@ -218,9 +219,13 @@ static void decim_case(const char *name, uint32_t rate) {
     printf("GOLDEN %s %s\n", name, hex);
 }
 
+static void decim_case(const char *name, uint32_t rate) {
+    decim_case_ch(name, rate, ECHO_MIC_RAW_MICS);
+}
+
 /*
  * Synthetic room scene at the native raw rate: a harmonic talker in syllable bursts
- * reaching the three mics with small inter-mic delays, a music-like playback signal on
+ * reaching the mics with small inter-mic delays, a music-like playback signal on
  * both reference channels, its echo through a short per-mic multipath response with a
  * mild speaker nonlinearity, and an independent per-mic noise floor. echo_db sets the
  * nominal echo level relative to the talker.
@@ -231,6 +236,7 @@ static void decim_case(const char *name, uint32_t rate) {
 
 typedef struct {
     uint32_t rate;
+    uint32_t n_mics;
     uint64_t n;
     uint64_t rng;
     double talk_ph;
@@ -238,20 +244,21 @@ typedef struct {
     double echo_gain;
     double talk_hist[TALK_HIST];
     double ref_hist[REF_HIST];
-    uint32_t mic_delay[ECHO_MIC_RAW_MICS];
-    uint32_t echo_delay[ECHO_MIC_RAW_MICS][ECHO_TAPS];
+    uint32_t mic_delay[ECHO_MIC_RAW_MAX_MICS];
+    uint32_t echo_delay[ECHO_MIC_RAW_MAX_MICS][ECHO_TAPS];
 } scene_t;
 
-static void scene_init(scene_t *sc, uint32_t rate, double echo_db, uint64_t seed) {
+static void scene_init(scene_t *sc, uint32_t rate, uint32_t n_mics, double echo_db, uint64_t seed) {
     memset(sc, 0, sizeof(*sc));
     sc->rate = rate;
+    sc->n_mics = n_mics;
     sc->rng = seed;
     sc->talk_amp = 0.02;
     /* Music peak ~0.6; scale so echo at the mics sits echo_db above the talker. */
     sc->echo_gain = (sc->talk_amp / 0.6) * pow(10.0, echo_db / 20.0) * 2.0;
-    static const double mic_us[ECHO_MIC_RAW_MICS] = {0.0, 42.0, 83.0};
+    static const double mic_us[ECHO_MIC_RAW_MAX_MICS] = {0.0, 42.0, 83.0, 125.0};
     static const double tap_ms[ECHO_TAPS] = {0.8, 1.9, 3.7, 6.1, 9.4};
-    for (uint32_t m = 0; m < ECHO_MIC_RAW_MICS; m++) {
+    for (uint32_t m = 0; m < n_mics; m++) {
         sc->mic_delay[m] = (uint32_t)llround(mic_us[m] * 1e-6 * (double)rate);
         for (int j = 0; j < ECHO_TAPS; j++)
             sc->echo_delay[m][j] = (uint32_t)llround(
@@ -305,8 +312,9 @@ static void scene_block(scene_t *sc, int32_t *raw, uint32_t frames, int talk_on,
         memmove(sc->ref_hist + 1, sc->ref_hist, (REF_HIST - 1u) * sizeof(double));
         sc->ref_hist[0] = music;
 
-        int32_t *f = raw + (size_t)i * ECHO_MIC_RAW_CHANNELS;
-        for (uint32_t m = 0; m < ECHO_MIC_RAW_MICS; m++) {
+        const uint32_t raw_ch = sc->n_mics + ECHO_MIC_RAW_REFS;
+        int32_t *f = raw + (size_t)i * raw_ch;
+        for (uint32_t m = 0; m < sc->n_mics; m++) {
             double echo = 0.0;
             for (int j = 0; j < ECHO_TAPS; j++) {
                 double x = sc->ref_hist[sc->echo_delay[m][j] + sc->mic_delay[m]];
@@ -316,8 +324,8 @@ static void scene_block(scene_t *sc, int32_t *raw, uint32_t frames, int talk_on,
                 sc->talk_hist[sc->mic_delay[m]] + sc->echo_gain * echo + 3e-4 * rng_uni(&sc->rng);
             f[m] = cut ? 0 : q_s32(s);
         }
-        f[3] = cut ? 0 : q_s32(music);
-        f[4] = cut ? 0 : q_s32(0.98 * music);
+        f[sc->n_mics] = cut ? 0 : q_s32(music);
+        f[sc->n_mics + 1u] = cut ? 0 : q_s32(0.98 * music);
     }
 }
 
@@ -385,8 +393,17 @@ static uint8_t *model_dup(const model_src_t *ms) {
  */
 #define SCENE_BLOCKS 640
 
+static uint32_t board_default_rate(uint32_t board) {
+    if (board == ECHO_MIC_BOARD_CROWN)
+        return 16000u;
+    if (board == ECHO_MIC_BOARD_CHURRO)
+        return 48000u;
+    return 96000u;
+}
+
 static void fl_case(const char *name, uint32_t board, double echo_db, const model_src_t *ms) {
-    const uint32_t rate = (board == ECHO_MIC_BOARD_CHURRO) ? 48000u : 96000u;
+    const uint32_t rate = board_default_rate(board);
+    const uint32_t n_mics = echo_mic_board_mics(board);
     const uint32_t bf = rate / BLOCKS_PER_S;
 
     if (echo_mic_fl_init(board) != 0) {
@@ -394,16 +411,16 @@ static void fl_case(const char *name, uint32_t board, double echo_db, const mode
         exit(1);
     }
     echo_mic_decim_t dec;
-    echo_mic_decim_init(&dec, rate);
+    echo_mic_decim_init_ch(&dec, rate, n_mics);
     static scene_t sc;
-    scene_init(&sc, rate, echo_db,
+    scene_init(&sc, rate, n_mics, echo_db,
                0xC0FFEE1234567ULL + (uint64_t)board * 7919u + (uint64_t)(echo_db * 10.0));
 
     if (ms)
         echo_mic_fl_load_model(0u, 1u, model_dup(ms), (uint32_t)ms->model_len);
 
-    static int32_t raw[MAX_RAW_FRAMES * ECHO_MIC_RAW_CHANNELS];
-    double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MICS];
+    static int32_t raw[MAX_RAW_FRAMES * ECHO_MIC_RAW_MAX_CHANNELS];
+    double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MAX_MICS];
     double ref[ECHO_MIC_CLEAN_BLOCK];
     int16_t out[ECHO_MIC_CLEAN_BLOCK];
     echo_mic_fl_out_t meta;
@@ -461,11 +478,12 @@ static void fl_case(const char *name, uint32_t board, double echo_db, const mode
            (double)st.max_score);
 }
 
-/* channels: 5 = canonical (m0, m1, m2, refL, refR); 6 = UL9 slots (m0, m1, m2, unwired, refL,
- * refR). */
+/* channels: 5 = canonical 3-mic (m0..2, refL, refR); 6 = UL9 slots (3-mic boards) or
+ * canonical 4-mic (m0..3, refL, refR) on crown. */
 static int raw_replay(const char *path, uint32_t board, uint32_t channels, const model_src_t *ms,
                       int gain_db, int leveling) {
-    const uint32_t rate = (board == ECHO_MIC_BOARD_CHURRO) ? 48000u : 96000u;
+    const uint32_t rate = board_default_rate(board);
+    const uint32_t n_mics = echo_mic_board_mics(board);
     const uint32_t bf = rate / BLOCKS_PER_S;
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -478,12 +496,12 @@ static int raw_replay(const char *path, uint32_t board, uint32_t channels, const
         return 1;
     }
     echo_mic_decim_t dec;
-    echo_mic_decim_init(&dec, rate);
+    echo_mic_decim_init_ch(&dec, rate, n_mics);
     if (ms)
         echo_mic_fl_load_model(0u, 1u, model_dup(ms), (uint32_t)ms->model_len);
 
-    static int32_t raw[MAX_RAW_FRAMES * ECHO_MIC_RAW_CHANNELS];
-    double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MICS];
+    static int32_t raw[MAX_RAW_FRAMES * ECHO_MIC_RAW_MAX_CHANNELS];
+    double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MAX_MICS];
     double ref[ECHO_MIC_CLEAN_BLOCK];
     int16_t out[ECHO_MIC_CLEAN_BLOCK];
     echo_mic_fl_out_t meta;
@@ -494,11 +512,12 @@ static int raw_replay(const char *path, uint32_t board, uint32_t channels, const
     sha256_t sh;
     sha256_init(&sh);
     static int32_t in6[MAX_RAW_FRAMES * 6u];
+    const int remap_ul9 = (board != ECHO_MIC_BOARD_CROWN && channels == 6u);
     for (;;) {
-        size_t got = fread(channels == 6u ? in6 : raw, sizeof(int32_t) * channels, bf, fp);
+        size_t got = fread(remap_ul9 ? in6 : raw, sizeof(int32_t) * channels, bf, fp);
         if (got < bf)
             break;
-        if (channels == 6u) {
+        if (remap_ul9) {
             for (uint32_t i = 0; i < bf; i++) {
                 const int32_t *s = in6 + (size_t)i * 6u;
                 int32_t *d = raw + (size_t)i * ECHO_MIC_RAW_CHANNELS;
@@ -528,7 +547,7 @@ static int raw_replay(const char *path, uint32_t board, uint32_t channels, const
         }
         if (meta.clean_flags & ECHO_MIC_CLN_CANCELING) {
             for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
-                double m = mics[i * ECHO_MIC_RAW_MICS];
+                double m = mics[i * n_mics];
                 double o = (double)out[i] / 32767.0;
                 st.mic_sq += m * m;
                 st.out_sq += o * o;
@@ -585,7 +604,7 @@ static uint8_t *read_file(const char *path, size_t *len_out) {
 
 static void usage(void) {
     fprintf(stderr, "usage: fl_replay [--model PATH.lkww]\n"
-                    "       fl_replay --raw-s32 PATH --board cannoli|churro [--channels 5|6]\n"
+                    "       fl_replay --raw-s32 PATH --board cannoli|churro|crown [--channels 5|6]\n"
                     "                 [--model PATH.lkww] [--gain DB] [--leveling 0|1]\n");
 }
 
@@ -648,6 +667,9 @@ int main(int argc, char **argv) {
             board = ECHO_MIC_BOARD_CANNOLI;
         } else if (board_name && !strcmp(board_name, "churro")) {
             board = ECHO_MIC_BOARD_CHURRO;
+        } else if (board_name && !strcmp(board_name, "crown")) {
+            board = ECHO_MIC_BOARD_CROWN;
+            channels = 6;
         } else {
             usage();
             free(model_buf);
@@ -657,13 +679,17 @@ int main(int argc, char **argv) {
     } else {
         decim_case("decim_96k", 96000u);
         decim_case("decim_48k", 48000u);
+        decim_case_ch("decim_16k_4m", 16000u, 4u);
         fl_case("fl_cannoli_0db", ECHO_MIC_BOARD_CANNOLI, 0.0, NULL);
         fl_case("fl_cannoli_20db", ECHO_MIC_BOARD_CANNOLI, 20.0, NULL);
         fl_case("fl_churro_0db", ECHO_MIC_BOARD_CHURRO, 0.0, NULL);
         fl_case("fl_churro_20db", ECHO_MIC_BOARD_CHURRO, 20.0, NULL);
+        fl_case("fl_crown_0db", ECHO_MIC_BOARD_CROWN, 0.0, NULL);
+        fl_case("fl_crown_20db", ECHO_MIC_BOARD_CROWN, 20.0, NULL);
         if (ms) {
             fl_case("fl_model_cannoli", ECHO_MIC_BOARD_CANNOLI, 0.0, ms);
             fl_case("fl_model_churro", ECHO_MIC_BOARD_CHURRO, 0.0, ms);
+            fl_case("fl_model_crown", ECHO_MIC_BOARD_CROWN, 0.0, ms);
         }
     }
     free(model_buf);

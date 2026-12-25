@@ -37,6 +37,7 @@
 #define ECHO_MIC_BOARD_UNKNOWN 0u
 #define ECHO_MIC_BOARD_CANNOLI 1u
 #define ECHO_MIC_BOARD_CHURRO  2u
+#define ECHO_MIC_BOARD_CROWN   3u
 
 /* Ring kinds */
 #define ECHO_MIC_RING_RAW   1u
@@ -46,18 +47,31 @@
 #define ECHO_MIC_FMT_S16_LE 1u
 #define ECHO_MIC_FMT_S32_LE 3u
 
-/* Fixed geometry constants */
-#define ECHO_MIC_RAW_CHANNELS   5u    /* ch0..2 canonical mics + ch3..4 hw AEC ref */
-#define ECHO_MIC_RAW_MICS       3u
-#define ECHO_MIC_CLEAN_CHANNELS 1u
-#define ECHO_MIC_CLEAN_RATE     16000u
-#define ECHO_MIC_CLEAN_BLOCK    320u  /* 20 ms @ 16 kHz */
-#define ECHO_MIC_RAW_MAX_BLOCK  1920u /* raw frames per 20 ms block @ 96 kHz (largest rate) */
-#define ECHO_MIC_RAW_SLOTS      32u   /* 640 ms @ 20 ms/slot (power of 2) */
-#define ECHO_MIC_CLEAN_SLOTS    128u  /* 2.56 s @ 20 ms/slot (power of 2) */
-#define ECHO_MIC_WAKE_SLOTS     4u    /* concurrent .lkww wake-word slots (0 = primary) */
-#define ECHO_MIC_SLOT_ALL       0xFFFFFFFFu
-#define ECHO_MIC_MAX_MODEL_SIZE (8u * 1024u * 1024u)
+/* Geometry constants (legacy 3-mic macros kept for compatibility) */
+#define ECHO_MIC_RAW_CHANNELS     5u    /* ch0..2 canonical mics + ch3..4 hw AEC ref */
+#define ECHO_MIC_RAW_MICS         3u
+#define ECHO_MIC_RAW_REFS         2u    /* stereo hw AEC ref channels following mics */
+#define ECHO_MIC_RAW_MAX_MICS     4u    /* max mic channels across supported boards */
+#define ECHO_MIC_RAW_MAX_CHANNELS (ECHO_MIC_RAW_MAX_MICS + ECHO_MIC_RAW_REFS) /* 6 */
+#define ECHO_MIC_CLEAN_CHANNELS   1u
+#define ECHO_MIC_CLEAN_RATE       16000u
+#define ECHO_MIC_CLEAN_BLOCK      320u  /* 20 ms @ 16 kHz */
+#define ECHO_MIC_RAW_MAX_BLOCK    1920u /* raw frames per 20 ms block @ 96 kHz (largest rate) */
+#define ECHO_MIC_RAW_SLOTS        32u   /* 640 ms @ 20 ms/slot (power of 2) */
+#define ECHO_MIC_CLEAN_SLOTS      128u  /* 2.56 s @ 20 ms/slot (power of 2) */
+#define ECHO_MIC_WAKE_SLOTS       4u    /* concurrent .lkww wake-word slots (0 = primary) */
+#define ECHO_MIC_SLOT_ALL         0xFFFFFFFFu
+#define ECHO_MIC_MAX_MODEL_SIZE   (8u * 1024u * 1024u)
+
+static inline uint32_t echo_mic_board_mics(uint32_t board_id)
+{
+	return (board_id == ECHO_MIC_BOARD_CROWN) ? 4u : 3u;
+}
+
+static inline uint32_t echo_mic_board_raw_channels(uint32_t board_id)
+{
+	return echo_mic_board_mics(board_id) + ECHO_MIC_RAW_REFS;
+}
 
 /* Bit helpers for echo_mic_state_t.slot_mask */
 #define ECHO_MIC_SLOT_LOADED_BIT(s)  (1u << (s))

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 CC ?= cc
 CFLAGS ?= -O2 -g
-RELEASE_CFLAGS ?= -mcpu=cortex-a55 -O3 -ffunction-sections -fdata-sections
+RELEASE_CFLAGS ?= -march=armv8-a -mtune=cortex-a55 -O3 -ffunction-sections -fdata-sections
 MIC_FAST_MATH ?= -fno-math-errno -fno-trapping-math -fno-signed-zeros -ffp-contract=fast -fassociative-math -freciprocal-math -Wno-stringop-overflow -Wno-stringop-overread
 SAN ?= -fsanitize=address,undefined
 override BASE_CFLAGS := -std=c11 -Wall -Wextra -Werror
@@ -37,7 +37,7 @@ all: echo-micd echo-mic-ctl
 release:
 	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) -static -Wl,--gc-sections -Wl,-s \
 		echo_mic_ctl.c -lm -o echo-mic-ctl
-	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(MIC_FAST_MATH) -DECHO_MIC_USE_ALSA -DMAX_MICS=3 \
+	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(MIC_FAST_MATH) -DECHO_MIC_USE_ALSA -DMAX_MICS=4 \
 		-Wl,--gc-sections -Wl,-s \
 		echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c \
 		-lasound -lm -lpthread -o echo-micd
@@ -47,7 +47,7 @@ release:
 
 echo-micd: echo_micd.c echo_mic_hw.c echo_mic_dsp.c $(FL_DEPS) \
            echo_mic_abi.h echo_mic_ring.h echo_mic_hw.h echo_mic_dsp.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=3 echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=4 echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
 
 CTL_DEPS = echo_mic_ctl.c echo_mic_abi.h echo_mic_client.h echo_mic_ring.h
 
@@ -57,15 +57,16 @@ echo-mic-ctl: $(CTL_DEPS)
 test_echo_mic_ring: test_echo_mic_ring.c echo_mic_abi.h echo_mic_ring.h
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) test_echo_mic_ring.c -lpthread -o $@
 
-test_echo_mic_dsp: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h $(FL_DEPS) echo_mic_abi.h
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=3 \
-		test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
+test_echo_mic_dsp: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h echo_mic_hw.c echo_mic_hw.h $(FL_DEPS) echo_mic_abi.h
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=4 \
+		test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_hw.c echo_mic_flushlock.c -lm -lpthread -o $@
 
-test-unit: test_echo_mic_ring test_echo_mic_dsp $(TB)/test_w1_safety $(TB)/test_lk_conformer
+test-unit: test_echo_mic_ring test_echo_mic_dsp $(TB)/test_w1_safety $(TB)/test_lk_conformer $(TB)/test_mixer_plan
 	./test_echo_mic_ring
 	./test_echo_mic_dsp
 	./$(TB)/test_w1_safety
 	./$(TB)/test_lk_conformer
+	./$(TB)/test_mixer_plan
 
 test: all test-unit
 	python3 test_echo_mic_e2e.py
@@ -79,19 +80,19 @@ $(TB)/host_shim/linux/input.h:
 
 # Deterministic golden oracle over the shipped single-threaded FlushLock TU.
 $(TB)/fl_replay: $(FL_REPLAY_SRC) echo_mic_dsp.h $(FL_DEPS) echo_mic_abi.h | $(TB)
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=3 $(FL_REPLAY_SRC) -lm -lpthread -o $@
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -DMAX_MICS=4 $(FL_REPLAY_SRC) -lm -lpthread -o $@
 
 $(TB)/fl_replay_fast: $(FL_REPLAY_SRC) echo_mic_dsp.h $(FL_DEPS) echo_mic_abi.h | $(TB)
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=3 \
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=4 \
 		$(FL_REPLAY_SRC) -lm -lpthread -o $@
 
-$(TB)/test_echo_mic_dsp_fast: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h $(FL_DEPS) echo_mic_abi.h | $(TB)
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=3 \
-		test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
+$(TB)/test_echo_mic_dsp_fast: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h echo_mic_hw.c echo_mic_hw.h $(FL_DEPS) echo_mic_abi.h | $(TB)
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=4 \
+		test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_hw.c echo_mic_flushlock.c -lm -lpthread -o $@
 
 # Counter-wrap + .lkww fuzz/multi-slot safety test; any sanitizer report aborts.
 $(TB)/test_w1_safety: tests/test_w1_safety.c $(FL_DEPS) echo_mic_abi.h | $(TB)
-	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -fno-sanitize-recover=all -DMAX_MICS=3 \
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -fno-sanitize-recover=all -DMAX_MICS=4 \
 		tests/test_w1_safety.c -lm -lpthread -o $@
 
 $(TB)/test_lk_conformer: tests/test_lk_conformer.c flushlock/lk_conformer.c flushlock/fft.c flushlock/common.h | $(TB)
@@ -104,7 +105,7 @@ $(TB)/test_mixer_plan: tests/test_mixer_plan.c echo_mic_hw.c echo_mic_hw.h echo_
 # Release-math host binaries for the e2e test (no ALSA; never clobbers release binaries).
 $(TB)/echo-micd-host-release: echo_micd.c echo_mic_hw.c echo_mic_dsp.c $(FL_DEPS) \
                               echo_mic_abi.h echo_mic_ring.h echo_mic_hw.h echo_mic_dsp.h | $(TB)
-	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=3 \
+	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(MIC_FAST_MATH) $(FAST_MATH_HOST) -DMAX_MICS=4 \
 		echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c -lm -lpthread -o $@
 
 $(TB)/echo-mic-ctl-host-release: $(CTL_DEPS) | $(TB)
@@ -127,7 +128,7 @@ test-release-math: $(TB)/test_echo_mic_dsp_fast $(TB)/fl_replay_fast
 	cmp $(TB)/fl_replay_fast.run1 $(TB)/fl_replay_fast.run2
 	grep '^GOLDEN ' $(TB)/fl_replay_fast.run1
 
-# Replay a native recording: make replay-raw RAW=<file.s32> BOARD=cannoli|churro [RAW_CH=6]
+# Replay a native recording: make replay-raw RAW=<file.s32> BOARD=cannoli|churro|crown [RAW_CH=6]
 replay-raw: $(TB)/fl_replay
 	./$(TB)/fl_replay --raw-s32 "$(RAW)" --board $(or $(BOARD),cannoli) --channels $(or $(RAW_CH),5) \
 		$(FL_REPLAY_ARGS) $(REPLAY_ARGS)

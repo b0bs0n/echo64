@@ -444,7 +444,7 @@ static void state_init(daemon_t *d)
 	st.s.daemon_gen   = d->daemon_gen;
 	st.s.board_id     = echo_mic_hw_board(d->hw);
 	st.s.raw_rate     = echo_mic_hw_rate(d->hw);
-	st.s.raw_channels = ECHO_MIC_RAW_CHANNELS;
+	st.s.raw_channels = echo_mic_hw_channels(d->hw);
 	st.s.clean_rate   = ECHO_MIC_CLEAN_RATE;
 
 	uint32_t seq = echo_mic_seqlock_begin(d->state_shm);
@@ -487,9 +487,10 @@ static void state_publish(daemon_t *d, echo_mic_state_words_t *st, uint32_t ctl)
 static void *capture_thread_main(void *arg)
 {
 	daemon_t *d = (daemon_t *)arg;
-	static int32_t raw_buf[ECHO_MIC_RAW_MAX_BLOCK * ECHO_MIC_RAW_CHANNELS];
+	static int32_t raw_buf[ECHO_MIC_RAW_MAX_BLOCK * ECHO_MIC_RAW_MAX_CHANNELS];
 	const uint32_t block_frames = echo_mic_hw_block_frames(d->hw);
-	const size_t block_bytes = (size_t)block_frames * ECHO_MIC_RAW_CHANNELS * sizeof(int32_t);
+	const uint32_t raw_ch = echo_mic_hw_channels(d->hw);
+	const size_t block_bytes = (size_t)block_frames * raw_ch * sizeof(int32_t);
 	int fail_streak = 0;
 
 	while (!stop_requested(d)) {
@@ -551,8 +552,8 @@ static void *proc_thread_main(void *arg)
 		return NULL;
 	}
 
-	static int32_t raw_5ch[ECHO_MIC_RAW_MAX_BLOCK * ECHO_MIC_RAW_CHANNELS];
-	static double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MICS];
+	static int32_t raw_in[ECHO_MIC_RAW_MAX_BLOCK * ECHO_MIC_RAW_MAX_CHANNELS];
+	static double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MAX_MICS];
 	static double ref_320[ECHO_MIC_CLEAN_BLOCK];
 	static int16_t clean_s16[ECHO_MIC_CLEAN_BLOCK];
 
@@ -577,7 +578,7 @@ static void *proc_thread_main(void *arg)
 		}
 
 		echo_mic_slot_hdr_t rsh;
-		int rr = echo_mic_ring_read_block(&raw_rd, next_block, raw_5ch, &rsh);
+		int rr = echo_mic_ring_read_block(&raw_rd, next_block, raw_in, &rsh);
 		if (rr == 0)
 			continue;
 		if (rr < 0) {
@@ -606,8 +607,8 @@ static void *proc_thread_main(void *arg)
 			echo_mic_fl_reset_queues();
 		}
 
-		/* High-stopband 240/120-tap direct-form Kaiser decimation (96/48 kHz -> 16 kHz). */
-		echo_mic_decim_process(&d->decim, raw_5ch, rsh.frames, mics_320, ref_320);
+		/* High-stopband 240/120-tap direct-form Kaiser decimation (or 16 kHz passthrough). */
+		echo_mic_decim_process(&d->decim, raw_in, rsh.frames, mics_320, ref_320);
 
 		/* Apply any pre-parsed wake model hot-swaps or unloads (constant-time pointer swaps). */
 		echo_mic_fl_prepared_t *new_preps[ECHO_MIC_WAKE_SLOTS] = { NULL };
@@ -1103,6 +1104,8 @@ static void run_ctl_loop(daemon_t *d)
 	}
 
 	int evdev_fd = echo_mic_hw_evdev_fd(d->hw);
+	int has_sysfs_mute = (evdev_fd < 0 && echo_mic_hw_mute_sysfs_fd(d->hw) >= 0);
+	uint64_t last_mute_poll_ns = now_mono_ns();
 
 	while (!stop_requested(d)) {
 		struct pollfd pfds[3 + MAX_CLIENTS];
@@ -1140,6 +1143,15 @@ static void run_ctl_loop(daemon_t *d)
 			if (errno == EINTR)
 				continue;
 			break;
+		}
+		if (has_sysfs_mute) {
+			uint64_t now_ns = now_mono_ns();
+			if (now_ns - last_mute_poll_ns >= 50000000ULL) {
+				last_mute_poll_ns = now_ns;
+				int muted = 0;
+				if (echo_mic_hw_read_mute(d->hw, &muted) == 0)
+					set_ctl_bits(d, CTL_HW_MUTED, muted ? CTL_HW_MUTED : 0u);
+			}
 		}
 		if (pr == 0)
 			continue;
@@ -1199,15 +1211,15 @@ static void usage(void)
 	fprintf(stderr,
 		"usage: echo-micd [options]\n"
 		"  --run-dir <dir>              runtime dir (default %s)\n"
-		"  --board cannoli|churro       override board auto-detection\n"
+		"  --board cannoli|churro|crown override board auto-detection\n"
 		"  --card <alsa_ctl>            ALSA ctl device (default hw:0)\n"
-		"  --pcm <alsa_pcm>             ALSA capture PCM (default hw:0,9)\n"
+		"  --pcm <alsa_pcm>             ALSA capture PCM (default from board SKU)\n"
 		"  --gain <0..59>               initial mic gain dB (default 20)\n"
 		"  --start-muted                start soft-muted until cleared via ctl.sock\n"
 		"  --model <path.lkww>          preload primary wake word model into slot 0\n"
 		"  --threshold <0.01..0.99>     initial wake threshold (0 = model default)\n"
 		"  --mock-rate <Hz>             host mock mode (96000, 48000, or 16000)\n"
-		"  --mock-file <raw_5ch_s32>    raw 5-ch S32_LE file for mock mode\n"
+		"  --mock-file <raw_s32>        raw N-ch S32_LE file for mock mode\n"
 		"  --mock-fast                  accelerated pacing for tests\n"
 		"  --allow-unprivileged-ctl     allow non-root ctl clients (testing only)\n",
 		ECHO_MIC_RUN_DIR_DEFAULT);
@@ -1277,6 +1289,7 @@ int main(int argc, char **argv)
 			const char *b = argv[++i];
 			if (strcmp(b, "cannoli") == 0) hw_cfg.board_id = ECHO_MIC_BOARD_CANNOLI;
 			else if (strcmp(b, "churro") == 0) hw_cfg.board_id = ECHO_MIC_BOARD_CHURRO;
+			else if (strcmp(b, "crown") == 0) hw_cfg.board_id = ECHO_MIC_BOARD_CROWN;
 			else { usage(); return 2; }
 		} else if (strcmp(argv[i], "--card") == 0 && i + 1 < argc) {
 			hw_cfg.alsa_card = argv[++i];
@@ -1384,18 +1397,19 @@ int main(int argc, char **argv)
 		ctl |= CTL_HW_MUTED;
 	__atomic_store_n(&d->ctl_bits, ctl, __ATOMIC_RELEASE);
 
-	echo_mic_decim_init(&d->decim, echo_mic_hw_rate(d->hw));
+	echo_mic_decim_init_ch(&d->decim, echo_mic_hw_rate(d->hw), echo_mic_hw_mics(d->hw));
 	if (echo_mic_fl_init(echo_mic_hw_board(d->hw)) < 0) {
 		fprintf(stderr, "echo-micd: FlushLock init failed\n");
 		return 1;
 	}
 
 	/* Create fresh-inode raw & clean rings (0600 root-only; authorized clients get ro FDs via ctl.sock). */
+	const uint32_t raw_ch = echo_mic_hw_channels(d->hw);
 	snprintf(path, sizeof(path), "%s/%s", d->run_dir, ECHO_MIC_RAW_RING_NAME);
 	if (echo_mic_ring_writer_create(&d->raw_ring, path, 0600, ECHO_MIC_RING_RAW,
 					ECHO_MIC_FMT_S32_LE, echo_mic_hw_rate(d->hw),
-					ECHO_MIC_RAW_CHANNELS,
-					ECHO_MIC_RAW_CHANNELS * (uint32_t)sizeof(int32_t),
+					raw_ch,
+					raw_ch * (uint32_t)sizeof(int32_t),
 					echo_mic_hw_block_frames(d->hw), ECHO_MIC_RAW_SLOTS,
 					d->daemon_gen) < 0) {
 		perror("create raw.ring");

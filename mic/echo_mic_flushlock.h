@@ -41,7 +41,7 @@ typedef struct {
     uint32_t slot_err_gen[ECHO_MIC_WAKE_SLOTS]; /* rejected model_gen per slot 0..3 */
 } echo_mic_fl_out_t;
 
-/* Initialize global in-process FlushLock engine (MAX_MICS=3) for board_id (CANNOLI/CHURRO). */
+/* Initialize global in-process FlushLock engine for board_id (CANNOLI/CHURRO/CROWN). */
 int echo_mic_fl_init(uint32_t board_id);
 void echo_mic_fl_deinit(void);
 
@@ -67,8 +67,8 @@ void echo_mic_fl_install_prepared(uint32_t slot, uint32_t model_gen,
 void echo_mic_fl_load_model(uint32_t slot, uint32_t model_gen, uint8_t *owned_buf, uint32_t len);
 void echo_mic_fl_unload_model(uint32_t slot); /* 0..ECHO_MIC_WAKE_SLOTS-1, or ECHO_MIC_SLOT_ALL */
 
-/* Process one 20 ms (320-sample @ 16 kHz) 3-mic + mono-ref block into clean mono S16_LE. */
-void echo_mic_fl_process(const double mics_320[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MICS],
+/* Process one 20 ms (320-sample @ 16 kHz) N-mic + mono-ref block into clean mono S16_LE. */
+void echo_mic_fl_process(const double *mics_320,
                          const double ref_320[ECHO_MIC_CLEAN_BLOCK], int ref_valid,
                          const echo_mic_fl_ctrl_t *ctrl, int16_t out_s16[ECHO_MIC_CLEAN_BLOCK],
                          echo_mic_fl_out_t *out_meta);

@@ -454,6 +454,87 @@ def test_watch_wake_and_doa(tmp: Path) -> None:
         raise AssertionError("watch kept running after ctl.sock hangup")
 
 
+def test_crown_board(tmp: Path) -> None:
+    """crown (4-mic 16 kHz / 6-ch raw.ring) runs end-to-end with 6-ch raw + clean FlushLock output."""
+    run_dir = tmp / "run_crown"
+    daemon = subprocess.Popen(
+        [
+            str(MICD),
+            "--run-dir", str(run_dir),
+            "--board", "crown",
+            "--mock-rate", "16000",
+            "--mock-fast",
+            "--start-muted",
+            "--allow-unprivileged-ctl",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        for _ in range(150):
+            if (run_dir / "ctl.sock").exists():
+                break
+            time.sleep(0.02)
+        assert (run_dir / "ctl.sock").exists(), "crown ctl.sock did not appear"
+
+        st = ctl(run_dir, "status")
+        assert "board=crown" in st and "raw=16000Hz/6ch clean=16000Hz" in st, st
+
+        rsock, rnot, rfd, _ = sub_ring(run_dir, RING_RAW)
+        csock, cnot, cfd, _ = sub_ring(run_dir, RING_CLEAN)
+        rmm = mmap.mmap(rfd, 0, access=mmap.ACCESS_READ)
+        cmm = mmap.mmap(cfd, 0, access=mmap.ACCESS_READ)
+        try:
+            time.sleep(0.06)
+            rh = read_ring_header(rmm)
+            ch = read_ring_header(cmm)
+            assert rh["rate"] == 16000 and rh["channels"] == 6 and rh["frame_bytes"] == 24, rh
+            assert rh["block_frames"] == 320 and rh["latest_block"] >= 2, rh
+            assert ch["latest_block"] >= 2, ch
+            rslot = read_slot(rmm, rh, rh["latest_block"] - 1)
+            assert (rslot["flags"] & 1) != 0 and rslot["pcm"] == b"\x00" * (320 * 24)
+
+            # Unmute and verify 6-ch raw (4 active mics + 2 zero refs) and clean FlushLock output.
+            unmute_blk = ch["latest_block"]
+            ctl(run_dir, "mute", "0")
+            time.sleep(0.10)
+            rh = read_ring_header(rmm)
+            ch = read_ring_header(cmm)
+
+            rslot = read_slot(rmm, rh, rh["latest_block"] - 1)
+            raw_samples = struct.unpack(f"<{320 * 6}i", rslot["pcm"])
+            mic_peaks = [max(abs(raw_samples[i * 6 + m]) for i in range(320)) for m in range(4)]
+            ref_peaks = [max(abs(raw_samples[i * 6 + r]) for i in range(320)) for r in (4, 5)]
+            assert all(p > 100000 for p in mic_peaks), mic_peaks
+            assert ref_peaks == [0, 0], ref_peaks
+
+            peak = 0
+            start_b = max(unmute_blk, ch["latest_block"] - (ch["slot_count"] - 4))
+            for b in range(start_b, ch["latest_block"]):
+                sl = read_slot(cmm, ch, b)
+                if (sl["flags"] & 1) == 0:
+                    s = struct.unpack("<320h", sl["pcm"])
+                    peak = max(peak, max(abs(x) for x in s))
+            assert peak > 100, f"expected non-zero crown FlushLock output, got peak={peak}"
+
+            # Re-mute scrubs 6-ch raw.ring and silences clean.ring.
+            ctl(run_dir, "mute", "1")
+            time.sleep(0.06)
+            rh = read_ring_header(rmm)
+            rslot = read_slot(rmm, rh, rh["latest_block"] - 1)
+            assert (rslot["flags"] & 1) != 0 and rslot["pcm"] == b"\x00" * (320 * 24)
+        finally:
+            rmm.close()
+            cmm.close()
+            for fd in (rnot, rfd, cnot, cfd):
+                os.close(fd)
+            rsock.close()
+            csock.close()
+    finally:
+        stop_daemon(daemon)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="echo_mic_e2e_") as td:
         test_hush_then_mute_scrubs_raw(Path(td))
@@ -461,6 +542,7 @@ def main() -> int:
         test_set_ctl_cannot_forge_hw_mute(Path(td))
         test_watch_daemon_state(Path(td))
         test_watch_wake_and_doa(Path(td))
+        test_crown_board(Path(td))
     with tempfile.TemporaryDirectory(prefix="echo_mic_e2e_") as td:
         tmp = Path(td)
         run_dir = tmp / "run"
