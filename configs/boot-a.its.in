@@ -23,12 +23,12 @@
 /dts-v1/;
 
 / {
-	description = "@BOARD@ Linux 6.12.120 arm64 + Alpine 3.25 flash boot_a FIT";
+	description = "@BOARD@ Linux 6.18.56 arm64 + Alpine 3.25 flash boot_a FIT";
 	#address-cells = <1>;
 
 	images {
 		kernel-1 {
-			description = "Linux 6.12.120 arm64 Image";
+			description = "Linux 6.18.56 arm64 Image";
 			data = /incbin/("../out/Image-alpine");
 			type = "kernel";
 			arch = "arm64";

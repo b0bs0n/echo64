@@ -1,0 +1,33 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH] pwm: mediatek: add MT8519 support
+
+Add the mediatek,mt8519-pwm compatible (7 PWM channels, v2 register
+offsets starting at 0x80 with 0x40 stride, no PWM_CK_26M_SEL register)
+to pwm-mediatek for the Echo Pop (churro) mute LED on PWM channel 6.
+
+Signed-off-by: Louis <louis@dnge.de>
+---
+--- a/drivers/pwm/pwm-mediatek.c
++++ b/drivers/pwm/pwm-mediatek.c
+@@ -524,6 +524,13 @@
+ 	.chanreg_width = 0x100,
+ };
+ 
++static const struct pwm_mediatek_of_data mt8519_pwm_data = {
++	.num_pwms = 7,
++	.pwm45_fixup = false,
++	.chanreg_base = 0x80,
++	.chanreg_width = 0x40,
++};
++
+ static const struct of_device_id pwm_mediatek_of_match[] = {
+ 	{ .compatible = "mediatek,mt2712-pwm", .data = &mt2712_pwm_data },
+ 	{ .compatible = "mediatek,mt6795-pwm", .data = &mt6795_pwm_data },
+@@ -539,6 +546,7 @@
+ 	{ .compatible = "mediatek,mt8183-pwm", .data = &mt8183_pwm_data },
+ 	{ .compatible = "mediatek,mt8365-pwm", .data = &mt8365_pwm_data },
+ 	{ .compatible = "mediatek,mt8516-pwm", .data = &mt8516_pwm_data },
++	{ .compatible = "mediatek,mt8519-pwm", .data = &mt8519_pwm_data },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, pwm_mediatek_of_match);

@@ -1,0 +1,48 @@
+mmc: mtk-sd: add MT8519 support
+
+MT8519 msdc1 is an SDIO 3.0 host with a separate top register block,
+handled the same way as mt8183. Flags follow mt8183: 12-bit clock divider,
+needs_top_base, PAD_TUNE0, async FIFO, data tune, busy check, stop-clock
+fix (stop_dly_sel = 3), enhanced RX through the top block, and 64 GB
+addressing.
+
+DT: compatible = "mediatek,mt8519-mmc", "mediatek,mt8183-mmc"; pinctrl
+states "default" and "state_uhs" are mandatory; replace the vendor
+eint-gpios with interrupt-names = "msdc", "sdio_wakeup" plus "state_eint".
+
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -673,6 +673,25 @@
+ 	.stop_dly_sel = 3,
+ };
+ 
++/*
++ * MSDC v2 with a separate top register block (reg index 1), like mt8183.
++ * 64-step tuning is selected with "mediatek,tuning-step = <64>".
++ */
++static const struct mtk_mmc_compatible mt8519_compat = {
++	.clk_div_bits = 12,
++	.recheck_sdio_irq = false,
++	.hs400_tune = false,
++	.needs_top_base = true,
++	.pad_tune_reg = MSDC_PAD_TUNE0,
++	.async_fifo = true,
++	.data_tune = true,
++	.busy_check = true,
++	.stop_clk_fix = true,
++	.stop_dly_sel = 3,
++	.enhance_rx = true,
++	.support_64g = true,
++};
++
+ static const struct mtk_mmc_compatible mt8196_compat = {
+ 	.clk_div_bits = 12,
+ 	.recheck_sdio_irq = false,
+@@ -705,6 +724,7 @@
+ 	{ .compatible = "mediatek,mt8183-mmc", .data = &mt8183_compat},
+ 	{ .compatible = "mediatek,mt8196-mmc", .data = &mt8196_compat},
+ 	{ .compatible = "mediatek,mt8516-mmc", .data = &mt8516_compat},
++	{ .compatible = "mediatek,mt8519-mmc", .data = &mt8519_compat},
+ 
+ 	{}
+ };
