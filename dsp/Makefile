@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -O2 -g
-RELEASE_CFLAGS ?= -mcpu=cortex-a55 -O3 -ffunction-sections -fdata-sections
+RELEASE_CFLAGS ?= -march=armv8-a -mtune=cortex-a55 -O3 -ffunction-sections -fdata-sections
 SAN ?= -fsanitize=address,undefined
 
 # Always enforce C11 strict warnings even if the environment exports CFLAGS.
@@ -9,11 +9,12 @@ override BASE_CFLAGS := -std=c11 -Wall -Wextra -Werror
 # does explicitly, so both stay bit-identical. Not overridable from the command line.
 override FP_POLICY := -ffp-contract=off
 
-BOARDS      := cannoli churro
+BOARDS      := cannoli churro crown
 CORE        := edsp_core.c
 CORE_H      := edsp_core.h echo_dsp_ctl.h
 BOARD_DEF_cannoli := -DEDSP_BOARD_CANNOLI
 BOARD_DEF_churro  := -DEDSP_BOARD_CHURRO
+BOARD_DEF_crown   := -DEDSP_BOARD_CROWN
 
 PLUGINS     := $(BOARDS:%=libasound_module_pcm_%_dsp.so)
 TESTS       := $(foreach b,$(BOARDS),test_$(b)_dsp test_$(b)_dsp_scalar)
@@ -31,7 +32,7 @@ release: echo-dsp-ctl echo-dsp-play $(PLUGINS)
 echo-dsp-ctl: echo_dsp_ctl.c echo_dsp_ctl.h
 	$(RELEASE_CC) -static -Wl,--gc-sections -Wl,-s echo_dsp_ctl.c -o $@
 
-echo-dsp-play: echo_dsp_play.c cannoli_dsp.h churro_dsp.h $(CORE_H)
+echo-dsp-play: echo_dsp_play.c cannoli_dsp.h churro_dsp.h crown_dsp.h $(CORE_H)
 	$(RELEASE_CC) -Wl,--gc-sections -Wl,-s echo_dsp_play.c -lasound -o $@
 
 # One shared extplug source, compiled once per board (see board.h).

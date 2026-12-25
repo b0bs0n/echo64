@@ -276,6 +276,14 @@ void edsp_downmix(float *out, const edsp_lr_t *lr, size_t n)
 	}
 }
 
+void edsp_clamp_lr(float (*out)[EDSP_CH], const edsp_lr_t *lr, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		out[i][0] = (float)edsp_clamp(lr[i][0], -1.0, 1.0);
+		out[i][1] = (float)edsp_clamp(lr[i][1], -1.0, 1.0);
+	}
+}
+
 /* ---------- Limiter ---------- */
 
 void edsp_limiter_init(edsp_limiter_t *l, edsp_release_t release, double thresh_db,
@@ -564,6 +572,20 @@ bool edsp_bypass_fade_out(edsp_ctl_t *c, float *out)
 	return true;
 }
 
+bool edsp_bypass_fade_out_lr(edsp_ctl_t *c, float (*out)[EDSP_CH])
+{
+	if (c->bypass_want == c->bypass_active)
+		return false;
+	for (size_t i = 0; i < c->n; i++) {
+		double w = 0.5 * (1.0 + c->fade_cos[i]);
+		out[i][0] = (float)((double)out[i][0] * w);
+		out[i][1] = (float)((double)out[i][1] * w);
+	}
+	c->bypass_active  = c->bypass_want;
+	c->bypass_fade_in = true;
+	return true;
+}
+
 /* ---------- Framing FIFO ---------- */
 
 void edsp_io_init(edsp_io_t *io, size_t n)
@@ -590,6 +612,19 @@ static inline int16_t f32_to_s16(float v)
 	if (s > INT16_MAX) return INT16_MAX;
 	if (s < INT16_MIN) return INT16_MIN;
 	return (int16_t)s;
+}
+
+#define EDSP_S24_MAX ( 8388607)
+#define EDSP_S24_MIN (-8388608)
+
+static inline int32_t f32_to_s24(float v)
+{
+	if (!isfinite(v)) return 0;
+	double c = edsp_clamp((double)v, -1.0, 1.0);
+	long s = lrint(c * 8388607.0);
+	if (s > EDSP_S24_MAX) return EDSP_S24_MAX;
+	if (s < EDSP_S24_MIN) return EDSP_S24_MIN;
+	return (int32_t)s;
 }
 
 static inline int32_t f32_to_s32(float v)
@@ -625,6 +660,10 @@ void edsp_io_run(edsp_io_t *io, edsp_frame_fn fn, void *ctx,
 			const int16_t *s = (const int16_t *)in + 2 * i;
 			l = (float)s[0] * (1.0f / 32768.0f);
 			r = (float)s[1] * (1.0f / 32768.0f);
+		} else if (in_fmt == EDSP_S24) {
+			const int32_t *s = (const int32_t *)in + 2 * i;
+			l = (float)((double)s[0] * (1.0 / 8388608.0));
+			r = (float)((double)s[1] * (1.0 / 8388608.0));
 		} else if (in_fmt == EDSP_S32) {
 			const int32_t *s = (const int32_t *)in + 2 * i;
 			l = (float)((double)s[0] * (1.0 / 2147483648.0));
@@ -640,11 +679,97 @@ void edsp_io_run(edsp_io_t *io, edsp_frame_fn fn, void *ctx,
 		if (out_fmt == EDSP_S16) {
 			int16_t *d = (int16_t *)out + 2 * i;
 			d[0] = d[1] = f32_to_s16(y);
+		} else if (out_fmt == EDSP_S24) {
+			int32_t *d = (int32_t *)out + 2 * i;
+			d[0] = d[1] = f32_to_s24(y);
 		} else if (out_fmt == EDSP_S32) {
 			int32_t *d = (int32_t *)out + 2 * i;
 			d[0] = d[1] = f32_to_s32(y);
 		} else {
 			((float *)out)[i] = y;
+		}
+	}
+}
+
+void edsp_io_lr_init(edsp_io_lr_t *io, size_t n)
+{
+	io->n = n;
+	edsp_io_lr_reset(io);
+}
+
+void edsp_io_lr_reset(edsp_io_lr_t *io)
+{
+	io->fill  = 0;
+	io->read  = 0;
+	io->avail = 0;
+	memset(io->in, 0, sizeof(io->in));
+	memset(io->out, 0, sizeof(io->out));
+}
+
+static inline void push_pull_lr(edsp_io_lr_t *io, edsp_frame_lr_fn fn, void *ctx,
+                                float l, float r, float *yl, float *yr)
+{
+	io->in[io->fill][0] = l;
+	io->in[io->fill][1] = r;
+	if (++io->fill == io->n) {
+		io->fill = 0;
+		fn(ctx, (const float (*)[EDSP_CH])io->in, io->out);
+		io->read  = 0;
+		io->avail = io->n;
+	}
+	if (io->avail == 0) {
+		*yl = 0.0f;
+		*yr = 0.0f;
+		return;
+	}
+	io->avail--;
+	*yl = io->out[io->read][0];
+	*yr = io->out[io->read][1];
+	io->read++;
+}
+
+void edsp_io_lr_run(edsp_io_lr_t *io, edsp_frame_lr_fn fn, void *ctx,
+                    const void *in, edsp_fmt_t in_fmt, void *out, edsp_fmt_t out_fmt, size_t frames)
+{
+	for (size_t i = 0; i < frames; i++) {
+		float l, r;
+		if (in_fmt == EDSP_S16) {
+			const int16_t *s = (const int16_t *)in + 2 * i;
+			l = (float)s[0] * (1.0f / 32768.0f);
+			r = (float)s[1] * (1.0f / 32768.0f);
+		} else if (in_fmt == EDSP_S24) {
+			const int32_t *s = (const int32_t *)in + 2 * i;
+			l = (float)((double)s[0] * (1.0 / 8388608.0));
+			r = (float)((double)s[1] * (1.0 / 8388608.0));
+		} else if (in_fmt == EDSP_S32) {
+			const int32_t *s = (const int32_t *)in + 2 * i;
+			l = (float)((double)s[0] * (1.0 / 2147483648.0));
+			r = (float)((double)s[1] * (1.0 / 2147483648.0));
+		} else {
+			const float *s = (const float *)in + 2 * i;
+			l = s[0];
+			r = s[1];
+		}
+
+		float yl, yr;
+		push_pull_lr(io, fn, ctx, l, r, &yl, &yr);
+
+		if (out_fmt == EDSP_S16) {
+			int16_t *d = (int16_t *)out + 2 * i;
+			d[0] = f32_to_s16(yl);
+			d[1] = f32_to_s16(yr);
+		} else if (out_fmt == EDSP_S24) {
+			int32_t *d = (int32_t *)out + 2 * i;
+			d[0] = f32_to_s24(yl);
+			d[1] = f32_to_s24(yr);
+		} else if (out_fmt == EDSP_S32) {
+			int32_t *d = (int32_t *)out + 2 * i;
+			d[0] = f32_to_s32(yl);
+			d[1] = f32_to_s32(yr);
+		} else {
+			float *d = (float *)out + 2 * i;
+			d[0] = yl;
+			d[1] = yr;
 		}
 	}
 }

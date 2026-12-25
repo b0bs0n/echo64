@@ -14,6 +14,7 @@
 
 #include "cannoli_dsp.h"
 #include "churro_dsp.h"
+#include "crown_dsp.h"
 
 #include <alloca.h>
 #include <alsa/asoundlib.h>
@@ -38,6 +39,8 @@
 #define TAIL_48K TAIL_FRAMES(CHURRO_DSP_FRAME, CHURRO_DSP_LA, CHURRO_DSP_LA)
 #define TAIL_96K TAIL_FRAMES(CANNOLI_DSP_FRAME, CANNOLI_DSP_MBL_LA, CANNOLI_DSP_FBL_LA)
 _Static_assert(TAIL_48K == 768, "48 kHz tail flush changed");
+_Static_assert(TAIL_FRAMES(CROWN_DSP_FRAME, CROWN_DSP_LA, CROWN_DSP_LA) == TAIL_48K,
+               "crown 48 kHz tail flush mismatch");
 _Static_assert(TAIL_96K == 1280, "96 kHz tail flush changed");
 _Static_assert(TAIL_96K <= MAX_PERIOD_FRAMES, "tail flush exceeds the period buffer");
 

@@ -126,6 +126,8 @@ void edsp_gain_ramp(edsp_lr_t *dst, const edsp_lr_t *src, size_t n, size_t ramp,
                     double g0, double g1);
 /* out = clamp(0.5 * (L + R), -1, 1). */
 void edsp_downmix(float *out, const edsp_lr_t *lr, size_t n);
+/* out[i][ch] = clamp(lr[i][ch], -1, 1) for independent stereo output. */
+void edsp_clamp_lr(float (*out)[EDSP_CH], const edsp_lr_t *lr, size_t n);
 
 /* ---------- Stereo-linked frame look-ahead peak limiter ---------- */
 
@@ -216,12 +218,15 @@ bool edsp_voleq_glide(edsp_ctl_t *c);
 void edsp_bypass_fade_in(edsp_ctl_t *c, edsp_lr_t *lr);
 /* On a pending toggle, fade out the old path's output and switch; true if filters need a reset. */
 bool edsp_bypass_fade_out(edsp_ctl_t *c, float *out);
+/* Stereo counterpart of edsp_bypass_fade_out. */
+bool edsp_bypass_fade_out_lr(edsp_ctl_t *c, float (*out)[EDSP_CH]);
 
 /* ---------- Framing FIFO and sample formats ---------- */
 
 typedef enum {
-	EDSP_F32, /* in: interleaved stereo float; out: mono float */
+	EDSP_F32, /* in: interleaved stereo float; out: mono float (stereo for edsp_io_lr) */
 	EDSP_S16, /* interleaved stereo S16_LE; out duplicates mono into both slots */
+	EDSP_S24, /* interleaved stereo S24_LE (24-bit signed right-aligned in int32_t) */
 	EDSP_S32, /* interleaved stereo S32_LE; out duplicates mono into both slots */
 } edsp_fmt_t;
 
@@ -242,5 +247,23 @@ void edsp_io_init(edsp_io_t *io, size_t n);
 void edsp_io_reset(edsp_io_t *io);
 void edsp_io_run(edsp_io_t *io, edsp_frame_fn fn, void *ctx,
                  const void *in, edsp_fmt_t in_fmt, void *out, edsp_fmt_t out_fmt, size_t frames);
+
+/* Processes one full frame: in (n stereo samples) -> out (n stereo samples). */
+typedef void (*edsp_frame_lr_fn)(void *ctx, const float (*in)[EDSP_CH], float (*out)[EDSP_CH]);
+
+/* Fixed-frame stereo FIFO giving any transfer size a constant n - 1 sample latency. */
+typedef struct {
+	float  in[EDSP_MAX_FRAME][EDSP_CH];
+	float  out[EDSP_MAX_FRAME][EDSP_CH];
+	size_t n;
+	size_t fill;
+	size_t read;
+	size_t avail;
+} edsp_io_lr_t;
+
+void edsp_io_lr_init(edsp_io_lr_t *io, size_t n);
+void edsp_io_lr_reset(edsp_io_lr_t *io);
+void edsp_io_lr_run(edsp_io_lr_t *io, edsp_frame_lr_fn fn, void *ctx,
+                    const void *in, edsp_fmt_t in_fmt, void *out, edsp_fmt_t out_fmt, size_t frames);
 
 #endif /* EDSP_CORE_H */

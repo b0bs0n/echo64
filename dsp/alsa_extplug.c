@@ -1,10 +1,11 @@
 /*
  * alsa_extplug.c — ALSA extplug PCM plugin shared by all echo64 playback DSP boards.
  *
- * Compiled once per board (-DEDSP_BOARD_CANNOLI or -DEDSP_BOARD_CHURRO, see
- * board.h) into libasound_module_pcm_<board>_dsp.so. Accepts stereo S16_LE or
- * S32_LE at the board rate, runs the malloc-free board DSP chain, and writes the
- * board's output format (S16_LE or S32_LE) to the slave hardware PCM.
+ * Compiled once per board (-DEDSP_BOARD_CANNOLI, -DEDSP_BOARD_CHURRO, or
+ * -DEDSP_BOARD_CROWN, see board.h) into libasound_module_pcm_<board>_dsp.so.
+ * Accepts stereo S16_LE or S32_LE at the board rate, runs the malloc-free board
+ * DSP chain, and writes the board's output format (S16_LE, S24_LE, or S32_LE)
+ * to the slave hardware PCM.
  *
  * Reads live controls lock-free from /run/echo-dsp/state (keeping the last valid
  * state if a snapshot read races). The thermal zone and audio_cooler files are
@@ -31,11 +32,11 @@
 #include <unistd.h>
 
 #define MAX_SYSFS_SCAN    32
-#define MAX_THERMAL_ZONES 4 /* cpu_virtual/soc_max/cpu-thermal, skin_virtual, case_virtual, back_virtual */
+#define MAX_THERMAL_ZONES 4 /* cpu_virtual/soc_max/cpu-thermal, skin/board0, case/board1, back/board2 */
 #define THERMAL_POLL_S    15.0
 
 #define OUT_BITS   (8u * (unsigned int)sizeof(board_out_t))
-#define OUT_FORMAT (sizeof(board_out_t) == 2 ? SND_PCM_FORMAT_S16_LE : SND_PCM_FORMAT_S32_LE)
+#define OUT_FORMAT EDSP_BOARD_OUT_FMT
 
 typedef struct {
 	snd_pcm_extplug_t ext;
@@ -145,7 +146,7 @@ static int reopen_into(int *slot, const char *path)
 /* Find the matching thermal zones and audio_cooler once at plugin open and keep them open. */
 static void open_thermal_files(plugin_t *p)
 {
-	int zone_prio[MAX_THERMAL_ZONES] = { 0 }; /* cpu_virtual(3) > soc_max(2) > cpu-thermal(1) */
+	int zone_prio[MAX_THERMAL_ZONES] = { 0 }; /* higher priority wins per slot */
 	char path[96];
 	char type[48];
 
@@ -156,12 +157,15 @@ static void open_thermal_files(plugin_t *p)
 
 		int z = -1;
 		int prio = 1;
-		if (strcmp(type, "cpu_virtual") == 0)       { z = 0; prio = 3; }
-		else if (strcmp(type, "soc_max") == 0)      { z = 0; prio = 2; }
-		else if (strcmp(type, "cpu-thermal") == 0)  { z = 0; prio = 1; }
-		else if (strcmp(type, "skin_virtual") == 0) { z = 1; }
-		else if (strcmp(type, "case_virtual") == 0) { z = 2; }
-		else if (strcmp(type, "back_virtual") == 0) { z = 3; }
+		if (strcmp(type, "cpu_virtual") == 0)         { z = 0; prio = 3; }
+		else if (strcmp(type, "soc_max") == 0)        { z = 0; prio = 2; }
+		else if (strcmp(type, "cpu-thermal") == 0)    { z = 0; prio = 1; }
+		else if (strcmp(type, "skin_virtual") == 0)   { z = 1; prio = 2; }
+		else if (strcmp(type, "board0-thermal") == 0) { z = 1; prio = 1; }
+		else if (strcmp(type, "case_virtual") == 0)   { z = 2; prio = 2; }
+		else if (strcmp(type, "board1-thermal") == 0) { z = 2; prio = 1; }
+		else if (strcmp(type, "back_virtual") == 0)   { z = 3; prio = 2; }
+		else if (strcmp(type, "board2-thermal") == 0) { z = 3; prio = 1; }
 		else continue;
 
 		if (prio <= zone_prio[z])

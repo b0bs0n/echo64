@@ -1,8 +1,8 @@
 /*
  * test_golden.c — Deterministic full-chain golden oracle for the playback DSP.
  *
- * Built once per board (-DEDSP_BOARD_CANNOLI or -DEDSP_BOARD_CHURRO, see board.h),
- * with and without -DEDSP_NO_NEON. Each case drives three DSP instances
+ * Built once per board (-DEDSP_BOARD_CANNOLI, -DEDSP_BOARD_CHURRO, or
+ * -DEDSP_BOARD_CROWN, see board.h), with and without -DEDSP_NO_NEON. Each case drives three DSP instances
  * (f32, S16 and S32 entry points) with identical synthetic input and control
  * schedules, then hashes the exact output bytes (little-endian IEEE-754 float
  * bits followed by the integer outputs) with SHA-256:
@@ -447,6 +447,29 @@ static void ctl_uspd(size_t pos, size_t n, ctl_t *c)
 	c->st.flags         = (s == 5) ? ECHO_DSP_FLAG_MUTE : 0;
 	c->st.thermal_mode  = (s == 7 || s == 8) ? 1 : 0;
 }
+#elif defined(EDSP_BOARD_CROWN)
+/* 8c. Stereo-panned independent tones & asymmetric limiter drive over sliding VolEQ HPF. */
+static void gen_stereo(float *lr, size_t n)
+{
+	double p_l = 0.0, p_r = 0.0;
+	for (size_t i = 0; i < n; i++) {
+		size_t s = seg_of(i, n, 4);
+		double al = (s == 0 || s == 2) ? 0.85 : 0.15;
+		double ar = (s == 1 || s == 2) ? 0.85 : 0.00;
+		lr[2 * i]     = (float)(al * dsin(p_l));
+		lr[2 * i + 1] = (float)(ar * dsin(p_r));
+		p_l += k_two_pi * 440.0 / (double)RATE;
+		p_r += k_two_pi * 1320.0 / (double)RATE;
+		if (p_l >= k_two_pi) p_l -= k_two_pi;
+		if (p_r >= k_two_pi) p_r -= k_two_pi;
+	}
+}
+
+static void ctl_stereo(size_t pos, size_t n, ctl_t *c)
+{
+	double x = (double)pos / (double)n;
+	c->st.volume = (float)(0.25 + 0.75 * x);
+}
 #else
 /* 8b. Band-selective loud/quiet tones for MBC attack/recovery over a sliding VolEQ HPF. */
 static void gen_mbc(float *lr, size_t n)
@@ -477,7 +500,7 @@ static void ctl_mbc(size_t pos, size_t n, ctl_t *c)
 static float     g_in_f32[MAX_N * 2];
 static int16_t   g_in_s16[MAX_N * 2];
 static int32_t   g_in_s32[MAX_N * 2];
-static float     g_out_f32[MAX_N];
+static float     g_out_f32[MAX_N * EDSP_BOARD_OUT_CH];
 static out_int_t g_out_a[MAX_N * 2];
 static out_int_t g_out_b[MAX_N * 2];
 static dsp_t     g_dsp[3];
@@ -505,7 +528,7 @@ static void quantize_inputs(size_t n)
 
 static void process_block(size_t pos, size_t len)
 {
-	board_dsp_f32(&g_dsp[0], g_in_f32 + 2 * pos, g_out_f32 + pos, len);
+	board_dsp_f32(&g_dsp[0], g_in_f32 + 2 * pos, g_out_f32 + EDSP_BOARD_OUT_CH * pos, len);
 	board_dsp_from_s16(&g_dsp[1], g_in_s16 + 2 * pos, g_out_a + 2 * pos, len);
 	board_dsp_from_s32(&g_dsp[2], g_in_s32 + 2 * pos, g_out_b + 2 * pos, len);
 }
@@ -545,7 +568,7 @@ static void hash_outputs(size_t n, uint8_t dg[32])
 {
 	sha256_t s;
 	sha256_init(&s);
-	for (size_t i = 0; i < n; i++)
+	for (size_t i = 0; i < n * EDSP_BOARD_OUT_CH; i++)
 		sha256_f32(&s, g_out_f32[i]);
 	for (size_t i = 0; i < 2 * n; i++)
 		sha256_int(&s, g_out_a[i]);
@@ -565,24 +588,36 @@ static void check(int ok, const char *name, const char *what)
 static void check_range(const char *name, size_t n)
 {
 	int ok = 1;
-	for (size_t i = 0; i < n; i++)
+	for (size_t i = 0; i < n * EDSP_BOARD_OUT_CH; i++)
 		if (!isfinite(g_out_f32[i]) || fabsf(g_out_f32[i]) > 1.0f)
 			ok = 0;
 	check(ok, name, "f32 output non-finite or outside [-1, 1]");
+#if EDSP_BOARD_OUT_CH == 1
 	ok = 1;
 	for (size_t i = 0; i < n; i++)
 		if (g_out_a[2 * i] != g_out_a[2 * i + 1] || g_out_b[2 * i] != g_out_b[2 * i + 1])
 			ok = 0;
 	check(ok, name, "integer output slots differ");
+#elif defined(EDSP_BOARD_CROWN)
+	ok = 1;
+	for (size_t i = 0; i < 2 * n; i++)
+		if (g_out_a[i] < -8388608 || g_out_a[i] > 8388607 ||
+		    g_out_b[i] < -8388608 || g_out_b[i] > 8388607)
+			ok = 0;
+	check(ok, name, "S24_LE output outside [-8388608, 8388607]");
+#endif
 }
 
 static double max_step(size_t from, size_t to)
 {
 	double m = 0.0;
 	for (size_t i = from + 1; i < to; i++) {
-		double d = fabs((double)g_out_f32[i] - (double)g_out_f32[i - 1]);
-		if (d > m)
-			m = d;
+		for (size_t ch = 0; ch < EDSP_BOARD_OUT_CH; ch++) {
+			double d = fabs((double)g_out_f32[i * EDSP_BOARD_OUT_CH + ch] -
+			                (double)g_out_f32[(i - 1) * EDSP_BOARD_OUT_CH + ch]);
+			if (d > m)
+				m = d;
+		}
 	}
 	return m;
 }
@@ -605,7 +640,7 @@ static void check_case(const golden_case_t *gc, size_t n)
 		check(trans <= steady * 2.0, gc->name, "bypass transition clicks");
 	} else if (strcmp(gc->name, "silence_denormal") == 0) {
 		int ok = 1;
-		for (size_t i = n * 7 / 8; i < n; i++)
+		for (size_t i = (n * 7 / 8) * EDSP_BOARD_OUT_CH; i < n * EDSP_BOARD_OUT_CH; i++)
 			if (fabsf(g_out_f32[i]) > 1e-6f)
 				ok = 0;
 		check(ok, gc->name, "tail does not decay to silence");
@@ -622,6 +657,8 @@ static const golden_case_t k_cases[] = {
 	{ "mixed_chunks",     1.0, 8, gen_mixed,   ctl_mixed   },
 #if defined(EDSP_BOARD_CANNOLI)
 	{ "ultrasound_uspd",  1.5, 1, gen_mixed,   ctl_uspd    },
+#elif defined(EDSP_BOARD_CROWN)
+	{ "stereo_sep",       1.6, 1, gen_stereo,  ctl_stereo  },
 #else
 	{ "mbc_recovery",     1.6, 1, gen_mbc,     ctl_mbc     },
 #endif
@@ -692,7 +729,7 @@ static void run_raw(const char *path)
 		}
 		quantize_inputs(got);
 		process_block(0, got);
-		for (size_t i = 0; i < got; i++)
+		for (size_t i = 0; i < got * EDSP_BOARD_OUT_CH; i++)
 			sha256_f32(&sf, g_out_f32[i]);
 		for (size_t i = 0; i < 2 * got; i++) {
 			sha256_int(&sa, g_out_a[i]);
