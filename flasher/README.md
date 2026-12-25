@@ -21,7 +21,7 @@ make -C flasher && make -C flasher test  # macOS & Linux (Windows MSVC: cl /std:
 ./echo64 backup  --board cannoli         # Verified UBI backup into devices/<serial>/backups/
 ./echo64 restore --board cannoli --backup <dir>
 ./echo64 rescue  --board cannoli         # Zero-flash RAM-boot interactive USB rescue shell
-./echo64 ramboot --board cannoli [fit]   # Zero-flash RAM-boot of a Linux 6.12 FIT
+./echo64 ramboot --board cannoli [fit]   # Zero-flash RAM-boot of a Linux 6.18 FIT
 ./echo64 setup-linux                     # Print Linux udev / ModemManager rules
 ```
 

@@ -104,7 +104,11 @@ typedef enum {
 
 typedef struct {
     const char *name, *model, *compatible;
-    uint16_t fastboot_pid;
+    e64_storage_t storage;
+    e64_boot_fmt_t boot_fmt;
+    uint16_t fastboot_vid, fastboot_pid;
+    const char *boot_release_file;
+    uint32_t boot_limit, system_max;
     uint32_t payload_len, hash_off, branch_offs[2];
     uint8_t unlock_old[8];
     uint32_t bootdelay_poff, mtk_boot_poff, tee_size;
@@ -118,11 +122,17 @@ typedef struct {
     const char *hook_blob_hex;
 } e64_board_t;
 
-static const e64_board_t E64_BOARDS[2] = {
+static const e64_board_t E64_BOARDS[] = {
     {"cannoli",
      "Echo Dot 5th Gen",
      "amazon,cannoli",
+     E64_STORAGE_UBI,
+     E64_BOOT_FIT,
+     E64_FASTBOOT_VID,
      0x0660,
+     "cannoli-618-boot-a.itb",
+     E64_BOOT_LIMIT,
+     E64_SYSTEM_MAX,
      E64_CANNOLI_PAYLOAD_LEN,
      E64_CANNOLI_HASH_OFF,
      {E64_CANNOLI_B0, E64_CANNOLI_B1},
@@ -168,7 +178,13 @@ static const e64_board_t E64_BOARDS[2] = {
     {"churro",
      "Echo Pop 1st Gen",
      "amazon,churro",
+     E64_STORAGE_UBI,
+     E64_BOOT_FIT,
+     E64_FASTBOOT_VID,
      0x0690,
+     "churro-618-boot-a.itb",
+     E64_BOOT_LIMIT,
+     E64_SYSTEM_MAX,
      E64_CHURRO_PAYLOAD_LEN,
      E64_CHURRO_HASH_OFF,
      {E64_CHURRO_B0, E64_CHURRO_B1},
@@ -210,12 +226,54 @@ static const e64_board_t E64_BOARDS[2] = {
      "c00000105ca6fd173031323334353637383961626364656663687572726f2d6b6579732d3f3f2d3f"
      "3f2d3f006d746b5f626f6f74006d772e6c20247b6c6f6164616464727d203020313b756269207265"
      "616420247b6c6f6164616464727d20626f6f745f623b626f6f746d20247b6c6f6164616464727d3b"
-     "726573657400"}};
+     "726573657400"},
+    {"crown",
+     "Echo Show 8 1st Gen",
+     "amazon,crown",
+     E64_STORAGE_EMMC,
+     E64_BOOT_ANDROID,
+     E64_FASTBOOT_VID,
+     0,
+     "crown-618-boot.img",
+     E64_CROWN_BOOT_LIMIT,
+     E64_EMMC_SYSTEM_MAX,
+     0,
+     0,
+     {0, 0},
+     {0},
+     0,
+     0,
+     0,
+     NULL,
+     NULL,
+     NULL,
+     0,
+     0,
+     0,
+     0,
+     NULL,
+     NULL,
+     NULL,
+     NULL,
+     NULL,
+     NULL,
+     NULL,
+     NULL,
+     0,
+     0,
+     0,
+     0,
+     {0},
+     {0},
+     NULL}};
+#define E64_NUM_BOARDS (sizeof(E64_BOARDS) / sizeof(E64_BOARDS[0]))
 static const e64_board_t *e64_find_board(const char *nm) {
-    return !nm                      ? NULL
-           : !strcmp(nm, "cannoli") ? &E64_BOARDS[0]
-           : !strcmp(nm, "churro")  ? &E64_BOARDS[1]
-                                    : NULL;
+    if (!nm)
+        return NULL;
+    for (size_t i = 0; i < E64_NUM_BOARDS; i++)
+        if (!strcmp(nm, E64_BOARDS[i].name))
+            return &E64_BOARDS[i];
+    return NULL;
 }
 
 // --- Section 1: Primitives, SHA-256, RSA-4096 (e=65537), and LZMA2/XZ ---
@@ -809,6 +867,312 @@ fail:
     return -1;
 }
 
+/* --- Zero-Dependency RFC 1951 DEFLATE / RFC 1952 Gzip Inflater + Crown FPGA Extractor --- */
+
+enum { E64_GZIP_MAX_OUT = 48u * 1024u * 1024u };
+
+typedef struct {
+    const uint8_t *src;
+    size_t len, pos;
+    uint32_t bitbuf;
+    int bitcnt;
+    int err;
+} gz_br_t;
+
+typedef struct {
+    uint16_t count[16];
+    uint16_t sym[288];
+} gz_huff_t;
+
+static uint32_t gz_bits(gz_br_t *r, int n) {
+    while (r->bitcnt < n) {
+        if (r->pos >= r->len) {
+            r->err = 1;
+            return 0u;
+        }
+        r->bitbuf |= (uint32_t)r->src[r->pos++] << r->bitcnt;
+        r->bitcnt += 8;
+    }
+    uint32_t v = r->bitbuf & ((1u << n) - 1u);
+    r->bitbuf >>= n;
+    r->bitcnt -= n;
+    return v;
+}
+
+static void gz_align(gz_br_t *r) {
+    int drop = r->bitcnt & 7;
+    r->bitbuf >>= drop;
+    r->bitcnt -= drop;
+    size_t unread = (size_t)(r->bitcnt / 8);
+    if (unread <= r->pos)
+        r->pos -= unread;
+    r->bitbuf = 0u;
+    r->bitcnt = 0;
+}
+
+static int gz_huff_build(gz_huff_t *h, const uint8_t *lens, int n) {
+    uint16_t offs[16];
+    memset(h->count, 0, sizeof(h->count));
+    for (int i = 0; i < n; i++) {
+        if (lens[i] > 15u)
+            return -1;
+        h->count[lens[i]]++;
+    }
+    int left = 1;
+    for (int len = 1; len <= 15; len++) {
+        left <<= 1;
+        left -= (int)h->count[len];
+        if (left < 0)
+            return -1;
+    }
+    offs[1] = 0u;
+    for (int len = 1; len < 15; len++)
+        offs[len + 1] = (uint16_t)(offs[len] + h->count[len]);
+    for (int sym = 0; sym < n; sym++) {
+        if (lens[sym] != 0u)
+            h->sym[offs[lens[sym]]++] = (uint16_t)sym;
+    }
+    return 0;
+}
+
+static int gz_huff_decode(gz_br_t *r, const gz_huff_t *h) {
+    int code = 0, first = 0, idx = 0;
+    for (int len = 1; len <= 15; len++) {
+        code |= (int)gz_bits(r, 1);
+        if (r->err)
+            return -1;
+        int cnt = (int)h->count[len];
+        if (code - cnt < first)
+            return (int)h->sym[idx + (code - first)];
+        idx += cnt;
+        first = (first + cnt) << 1;
+        code <<= 1;
+    }
+    r->err = 1;
+    return -1;
+}
+
+static int gz_out_reserve(uint8_t **buf, size_t *cap, size_t need, size_t max_out) {
+    if (need > max_out)
+        return -1;
+    if (need <= *cap)
+        return 0;
+    size_t ncap = *cap ? *cap : 262144u;
+    while (ncap < need) {
+        if (ncap >= max_out / 2u) {
+            ncap = max_out;
+            break;
+        }
+        ncap *= 2u;
+    }
+    uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+    if (!nb)
+        return -1;
+    *buf = nb;
+    *cap = ncap;
+    return 0;
+}
+
+static uint32_t e64_crc32(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return crc ^ 0xffffffffu;
+}
+
+static int e64_gzip_decompress(const uint8_t *in, size_t in_len, uint8_t **out_buf, size_t *out_len,
+                               size_t max_out) {
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!in || in_len < 18u || in[0] != 0x1fu || in[1] != 0x8bu || in[2] != 0x08u)
+        return -1;
+    uint8_t flg = in[3];
+    if (flg & 0xe0u)
+        return -1;
+    size_t pos = 10u;
+    if (flg & 0x04u) {
+        if (pos + 2u > in_len)
+            return -1;
+        size_t xlen = (size_t)in[pos] | ((size_t)in[pos + 1u] << 8);
+        pos += 2u;
+        if (xlen > in_len - pos)
+            return -1;
+        pos += xlen;
+    }
+    if (flg & 0x08u) {
+        while (pos < in_len && in[pos] != 0u)
+            pos++;
+        if (pos >= in_len)
+            return -1;
+        pos++;
+    }
+    if (flg & 0x10u) {
+        while (pos < in_len && in[pos] != 0u)
+            pos++;
+        if (pos >= in_len)
+            return -1;
+        pos++;
+    }
+    if (flg & 0x02u) {
+        if (pos + 2u > in_len)
+            return -1;
+        pos += 2u;
+    }
+
+    static const uint16_t LBASE[29] = {3,   4,   5,   6,   7,   8,   9,   10,  11,  13,
+                                       15,  17,  19,  23,  27,  31,  35,  43,  51,  59,
+                                       67,  83,  99,  115, 131, 163, 195, 227, 258};
+    static const uint8_t LEXT[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+                                     2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    static const uint16_t DBASE[30] = {1,     2,     3,     4,     5,     7,    9,    13,
+                                       17,    25,    33,    49,    65,    97,   129,  193,
+                                       257,   385,   513,   769,   1025,  1537, 2049, 3073,
+                                       4097,  6145,  8193,  12289, 16385, 24577};
+    static const uint8_t DEXT[30] = {0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
+                                     6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+    static const uint8_t CL_ORD[19] = {16, 17, 18, 0, 8,  7, 9,  6, 10, 5,
+                                       11, 4,  12, 3, 13, 2, 14, 1, 15};
+
+    gz_br_t br = {in, in_len, pos, 0u, 0, 0};
+    uint8_t *out = NULL;
+    size_t cap = 0, olen = 0;
+    uint32_t bfinal = 0u;
+
+    while (!bfinal) {
+        bfinal = gz_bits(&br, 1);
+        uint32_t btype = gz_bits(&br, 2);
+        if (br.err || btype == 3u)
+            goto fail;
+        if (btype == 0u) {
+            gz_align(&br);
+            if (br.pos + 4u > br.len)
+                goto fail;
+            uint16_t slen = (uint16_t)br.src[br.pos] | ((uint16_t)br.src[br.pos + 1u] << 8);
+            uint16_t nlen = (uint16_t)br.src[br.pos + 2u] | ((uint16_t)br.src[br.pos + 3u] << 8);
+            br.pos += 4u;
+            if ((uint16_t)(slen ^ nlen) != 0xffffu || slen > br.len - br.pos)
+                goto fail;
+            if (gz_out_reserve(&out, &cap, olen + (size_t)slen, max_out) < 0)
+                goto fail;
+            if (slen) {
+                memcpy(out + olen, br.src + br.pos, slen);
+                br.pos += slen;
+                olen += slen;
+            }
+            continue;
+        }
+
+        gz_huff_t lit_h, dist_h;
+        if (btype == 1u) {
+            uint8_t ll[288], dl[32];
+            for (int i = 0; i < 144; i++)
+                ll[i] = 8u;
+            for (int i = 144; i < 256; i++)
+                ll[i] = 9u;
+            for (int i = 256; i < 280; i++)
+                ll[i] = 7u;
+            for (int i = 280; i < 288; i++)
+                ll[i] = 8u;
+            for (int i = 0; i < 32; i++)
+                dl[i] = 5u;
+            if (gz_huff_build(&lit_h, ll, 288) < 0 || gz_huff_build(&dist_h, dl, 32) < 0)
+                goto fail;
+        } else {
+            int hlit = (int)gz_bits(&br, 5) + 257;
+            int hdist = (int)gz_bits(&br, 5) + 1;
+            int hclen = (int)gz_bits(&br, 4) + 4;
+            if (br.err || hlit > 286 || hdist > 30)
+                goto fail;
+            uint8_t cl[19] = {0};
+            for (int i = 0; i < hclen; i++)
+                cl[CL_ORD[i]] = (uint8_t)gz_bits(&br, 3);
+            if (br.err)
+                goto fail;
+            gz_huff_t cl_h;
+            if (gz_huff_build(&cl_h, cl, 19) < 0)
+                goto fail;
+            uint8_t lens[320];
+            int total = hlit + hdist;
+            for (int i = 0; i < total;) {
+                int sym = gz_huff_decode(&br, &cl_h);
+                if (sym < 0)
+                    goto fail;
+                if (sym < 16) {
+                    lens[i++] = (uint8_t)sym;
+                } else {
+                    int rep = 0;
+                    uint8_t val = 0u;
+                    if (sym == 16) {
+                        if (i == 0)
+                            goto fail;
+                        val = lens[i - 1];
+                        rep = 3 + (int)gz_bits(&br, 2);
+                    } else if (sym == 17) {
+                        rep = 3 + (int)gz_bits(&br, 3);
+                    } else {
+                        rep = 11 + (int)gz_bits(&br, 7);
+                    }
+                    if (br.err || i + rep > total)
+                        goto fail;
+                    while (rep--)
+                        lens[i++] = val;
+                }
+            }
+            if (lens[256] == 0u || gz_huff_build(&lit_h, lens, hlit) < 0 ||
+                gz_huff_build(&dist_h, lens + hlit, hdist) < 0)
+                goto fail;
+        }
+
+        for (;;) {
+            int sym = gz_huff_decode(&br, &lit_h);
+            if (sym < 0)
+                goto fail;
+            if (sym < 256) {
+                if (gz_out_reserve(&out, &cap, olen + 1u, max_out) < 0)
+                    goto fail;
+                out[olen++] = (uint8_t)sym;
+            } else if (sym == 256) {
+                break;
+            } else {
+                int li = sym - 257;
+                if (li < 0 || li >= 29)
+                    goto fail;
+                size_t mlen = (size_t)LBASE[li] + (size_t)gz_bits(&br, LEXT[li]);
+                int dsym = gz_huff_decode(&br, &dist_h);
+                if (br.err || dsym < 0 || dsym >= 30)
+                    goto fail;
+                size_t dist = (size_t)DBASE[dsym] + (size_t)gz_bits(&br, DEXT[dsym]);
+                if (br.err || dist == 0u || dist > olen)
+                    goto fail;
+                if (gz_out_reserve(&out, &cap, olen + mlen, max_out) < 0)
+                    goto fail;
+                for (size_t k = 0; k < mlen; k++) {
+                    out[olen] = out[olen - dist];
+                    olen++;
+                }
+            }
+        }
+    }
+
+    gz_align(&br);
+    if (br.pos + 8u > br.len)
+        goto fail;
+    uint32_t exp_crc = e64_le32(br.src + br.pos);
+    uint32_t exp_isize = e64_le32(br.src + br.pos + 4u);
+    if ((uint32_t)olen != exp_isize || e64_crc32(out, olen) != exp_crc)
+        goto fail;
+
+    *out_buf = out;
+    *out_len = olen;
+    return 0;
+fail:
+    free(out);
+    return -1;
+}
+
 // --- Section 2: Filesystem, FDT/FIT Patching, 8349 Prep, and Release Fetch ---
 static const char BD_OLD[13] = "bootdelay=-2", BD_NEW[13] = "bootdelay=03";
 static const char MB_OLD[60] = "mtk_boot=run boot_rd_img;bootm ${loadaddr}#${loadcfg};reset",
@@ -819,6 +1183,71 @@ static const uint8_t *mem_find(const uint8_t *h, size_t hl, const void *n, size_
         if (!memcmp(h + i, n, nl))
             return h + i;
     return NULL;
+}
+
+static bool scan_crown_fpga_blob(const uint8_t *blob, size_t blen, const char *exp_sha,
+                                 uint8_t out_fw[E64_CROWN_FPGA_FW_LEN]) {
+    static const uint8_t LAT_HDR[10] = {0xff, 0x00, 'L', 'a', 't', 't', 'i', 'c', 'e', 0x00};
+    static const uint8_t SYNC_W[4] = {0x7e, 0xaa, 0x99, 0x7e};
+    static const uint8_t END_MK[3] = {0x01, 0x06, 0x00};
+    for (size_t pos = 0; pos + E64_CROWN_FPGA_FW_LEN <= blen;) {
+        const uint8_t *hit = mem_find(blob + pos, blen - pos, LAT_HDR, sizeof(LAT_HDR));
+        if (!hit)
+            return false;
+        size_t at = (size_t)(hit - blob);
+        if (at + E64_CROWN_FPGA_FW_LEN > blen)
+            return false;
+        const uint8_t *slice = blob + at;
+        if (mem_find(slice, 0x80u, "Part: iCE40UL1K", 15u) &&
+            mem_find(slice, 512u, SYNC_W, sizeof(SYNC_W)) &&
+            mem_find(slice + E64_CROWN_FPGA_FW_LEN - 128u, 128u, END_MK, sizeof(END_MK))) {
+            char sha[65];
+            e64_sha256_hex(slice, E64_CROWN_FPGA_FW_LEN, sha);
+            if (strcmp(sha, exp_sha) == 0) {
+                memcpy(out_fw, slice, E64_CROWN_FPGA_FW_LEN);
+                return true;
+            }
+        }
+        pos = at + 1u;
+    }
+    return false;
+}
+
+static int e64_extract_crown_fpga(const uint8_t *boot_img, size_t boot_len, const char *exp_sha256,
+                                  uint8_t out_fw[E64_CROWN_FPGA_FW_LEN], char *err, size_t cap) {
+    const char *sha = (exp_sha256 && exp_sha256[0]) ? exp_sha256 : E64_CROWN_FPGA_FW_SHA256;
+    if (!boot_img || boot_len < 2048u || memcmp(boot_img, ANDROID_BOOT_MAGIC, 8u) != 0)
+        return e64_err(err, cap, "boot.orig.img is not an Android boot image");
+    uint32_t ksize = e64_le32(boot_img + 0x08u);
+    uint32_t psize = e64_le32(boot_img + 0x24u);
+    if (psize < 2048u || psize > 16384u || (psize & (psize - 1u)) != 0u || ksize == 0u ||
+        (uint64_t)psize + (uint64_t)ksize > (uint64_t)boot_len)
+        return e64_err(err, cap, "invalid kernel/page size in boot.orig.img");
+
+    const uint8_t *kern = boot_img + psize;
+    size_t klen = (size_t)ksize;
+    if (scan_crown_fpga_blob(kern, klen, sha, out_fw))
+        return 0;
+
+    static const uint8_t GZ_MAGIC[3] = {0x1f, 0x8b, 0x08};
+    for (size_t pos = 0; pos + 18u <= klen;) {
+        const uint8_t *gh = mem_find(kern + pos, klen - pos, GZ_MAGIC, sizeof(GZ_MAGIC));
+        if (!gh)
+            break;
+        size_t idx = (size_t)(gh - kern);
+        uint8_t *dec = NULL;
+        size_t dec_len = 0;
+        if (e64_gzip_decompress(kern + idx, klen - idx, &dec, &dec_len, E64_GZIP_MAX_OUT) == 0) {
+            bool ok = (dec_len >= E64_CROWN_FPGA_FW_LEN &&
+                       scan_crown_fpga_blob(dec, dec_len, sha, out_fw));
+            free(dec);
+            if (ok)
+                return 0;
+        }
+        pos = idx + 1u;
+    }
+    return e64_err(err, cap, "iCE40UL1K FPGA bitstream (%s) not found or SHA-256 mismatch",
+                   E64_CROWN_FPGA_FW_NAME);
 }
 
 static uint16_t e64_bl2_checksum16(const uint8_t *d, size_t n) {
@@ -1487,8 +1916,9 @@ static int e64_prepare_uboot_from_stock(const uint8_t *stock, size_t slen, const
 }
 
 static int e64_validate_boot_fit(const uint8_t *fit, size_t len, const e64_board_t *b,
-                                 bool inst_mode, uint8_t *ram_fit, char *err, size_t cap) {
-    size_t doff, dlen, hoff = 0, hlen = 0, coff, clen, ioff, ilen;
+                                 bool inst_mode, bool allow_install_flag, uint8_t *ram_fit,
+                                 char *err, size_t cap) {
+    size_t doff, dlen, hoff = 0, hlen = 0, coff, clen, ioff = 0, ilen = 0;
     if (len < 40 || memcmp(fit, FIT_MAGIC, 4) || len > E64_BOOT_LIMIT ||
         fdt_find(fit, len, "/images/fdt-1", "data", &doff, &dlen, NULL, NULL) < 0)
         return e64_err(err, cap, "invalid boot FIT");
@@ -1513,17 +1943,99 @@ static int e64_validate_boot_fit(const uint8_t *fit, size_t len, const e64_board
     }
     if (!cok)
         return e64_err(err, cap, "boot FIT compatible != %s", b->compatible);
-    if (fdt_find(dtb, dlen, "/chosen", "echo64,install-mode", &ioff, &ilen, NULL, NULL) < 0 ||
-        ilen != 4 || be32(dtb + ioff) != 0)
+    bool has_im =
+        (fdt_find(dtb, dlen, "/chosen", "echo64,install-mode", &ioff, &ilen, NULL, NULL) == 0 &&
+         ilen == 4);
+    if (!allow_install_flag && (!has_im || be32(dtb + ioff) != 0))
         return e64_err(err, cap, "NAND boot FIT must have echo64,install-mode = <0>");
     if (inst_mode) {
-        if (!h_ok || hlen != 32)
-            return e64_err(err, cap, "boot FIT missing fdt-1/hash-1");
+        if (!has_im || !h_ok || hlen != 32)
+            return e64_err(err, cap, "boot FIT missing fdt-1/hash-1 or install-mode");
         memcpy(ram_fit, fit, len);
         put_be32(ram_fit + doff + ioff, 1u);
         e64_sha256(ram_fit + doff, dlen, ram_fit + hoff);
     }
     return 0;
+}
+
+static bool ci_prefix_eq(const char *s, const char *pfx) {
+    for (; *pfx; s++, pfx++)
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*pfx))
+            return false;
+    return true;
+}
+
+static bool ci_str_eq(const char *a, const char *b) {
+    for (; *a && *b; a++, b++)
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+            return false;
+    return *a == '\0' && *b == '\0';
+}
+
+static int e64_validate_boot_android(const uint8_t *img, size_t len, const e64_board_t *b,
+                                     bool inst_mode, bool allow_install_flag, uint8_t *ram_img,
+                                     char *err, size_t cap) {
+    e64_aboot_info_t hdr;
+    if (!e64_aboot_parse_hdr(img, len, b->boot_limit, &hdr))
+        return e64_err(err, cap, "invalid Android boot.img v0 header");
+    size_t clen = strlen(hdr.cmdline);
+    if (clen > E64_CROWN_CMDLINE_MAX)
+        return e64_err(err, cap, "boot.img header cmdline (%zu chars) exceeds %s LK limit (%u)",
+                       clen, b->name, E64_CROWN_CMDLINE_MAX);
+    if (!allow_install_flag && strstr(hdr.cmdline, "echo64.install=1") != NULL)
+        return e64_err(err, cap, "flash boot.img must not contain echo64.install=1");
+
+    const uint8_t *kbuf = img + hdr.page_size;
+    size_t klen = hdr.kernel_size;
+    bool saw_dtb = false, compat_ok = false;
+    for (size_t off = 0; off + 40u <= klen; off++) {
+        if (kbuf[off] != FIT_MAGIC[0] || memcmp(kbuf + off, FIT_MAGIC, 4u) != 0)
+            continue;
+        fdt_hdr_t fh;
+        size_t coff = 0, csz = 0;
+        if (fdt_hdr(kbuf + off, klen - off, &fh) < 0)
+            continue;
+        if (fdt_find(kbuf + off, fh.total, "/", "compatible", &coff, &csz, NULL, NULL) == 0) {
+            saw_dtb = true;
+            const uint8_t *dtb = kbuf + off;
+            for (size_t i = 0; i < csz;) {
+                const uint8_t *nul = (const uint8_t *)memchr(dtb + coff + i, 0, csz - i);
+                size_t sl = nul ? (size_t)(nul - (dtb + coff + i)) : (csz - i);
+                if (sl == strlen(b->compatible) && !memcmp(dtb + coff + i, b->compatible, sl))
+                    compat_ok = true;
+                i += sl + 1u;
+            }
+        }
+        off += (size_t)fh.total - 1u;
+    }
+    if (saw_dtb && !compat_ok)
+        return e64_err(err, cap, "boot.img DTB compatible != %s", b->compatible);
+    if (!saw_dtb && !ci_str_eq(hdr.name, b->name))
+        return e64_err(err, cap, "boot.img missing %s compatible DTB or board name", b->name);
+
+    if (inst_mode) {
+        char patched[512];
+        int pn = clen > 0 ? snprintf(patched, sizeof(patched), "%s echo64.install=1", hdr.cmdline)
+                          : snprintf(patched, sizeof(patched), "echo64.install=1");
+        if (pn < 0 || (size_t)pn > E64_CROWN_CMDLINE_MAX || (size_t)pn >= sizeof(patched))
+            return e64_err(err, cap,
+                           "patched installer cmdline (%d chars) exceeds %s LK limit (%u)", pn,
+                           b->name, E64_CROWN_CMDLINE_MAX);
+        memcpy(ram_img, img, len);
+        memset(ram_img + 0x40u, 0, 512u);
+        memcpy(ram_img + 0x40u, patched, (size_t)pn);
+    }
+    return 0;
+}
+
+static int e64_validate_boot_image(const uint8_t *img, size_t len, const e64_board_t *b,
+                                   bool inst_mode, bool allow_install_flag, uint8_t *ram_img,
+                                   char *err, size_t cap) {
+    return b->boot_fmt == E64_BOOT_ANDROID
+               ? e64_validate_boot_android(img, len, b, inst_mode, allow_install_flag, ram_img, err,
+                                           cap)
+               : e64_validate_boot_fit(img, len, b, inst_mode, allow_install_flag, ram_img, err,
+                                       cap);
 }
 
 static int decode_8349(const uint8_t *sp, uint64_t base, const e64_board_t *b, uint8_t **ubo,
@@ -1709,6 +2221,35 @@ typedef struct {
 #endif
 } fb_t;
 
+#ifndef _WIN32
+static bool fb_parse_desc(const uint8_t *raw, size_t dl, int *ifn_out, int *ei_out, int *eo_out) {
+    bool infb = false;
+    int cif = -1, ci = -1, co = -1;
+    for (size_t i = 0; i + 2 <= dl && raw[i] >= 2 && i + raw[i] <= dl; i += raw[i]) {
+        if (raw[i + 1] == 4 && raw[i] >= 9) {
+            infb = (raw[i + 5] == 0xff && raw[i + 6] == 0x42 && raw[i + 7] == 0x03);
+            cif = raw[i + 2];
+            ci = co = -1;
+        } else if (raw[i + 1] == 5 && raw[i] >= 7 && infb && (raw[i + 3] & 3) == 2) {
+            if (raw[i + 2] & 0x80)
+                ci = raw[i + 2];
+            else
+                co = raw[i + 2];
+            if (ci >= 0 && co >= 0) {
+                if (ifn_out)
+                    *ifn_out = cif;
+                if (ei_out)
+                    *ei_out = ci;
+                if (eo_out)
+                    *eo_out = co;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
 #ifdef __APPLE__
 static bool cf_int(io_registry_entry_t e, CFStringRef k, int *out) {
     CFTypeRef r = IORegistryEntryCreateCFProperty(e, k, kCFAllocatorDefault, 0);
@@ -1758,6 +2299,35 @@ static int os_find_serial(uint16_t vid, uint16_t pid, char *out, size_t cap) {
     return cnt;
 }
 
+static bool mac_dev_has_fb_intf(io_service_t dev) {
+    IOCFPlugInInterface **pl = NULL;
+    IOUSBDeviceInterface187 **udi = NULL;
+    SInt32 sc = 0;
+    if (IOCreatePlugInInterfaceForService(dev, kIOUSBDeviceUserClientTypeID,
+                                          kIOCFPlugInInterfaceID, &pl, &sc) != KERN_SUCCESS ||
+        !pl)
+        return false;
+    (*pl)->QueryInterface(pl, CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID187), (LPVOID *)&udi);
+    (*pl)->Release(pl);
+    if (!udi)
+        return false;
+    UInt8 ncfg = 0;
+    bool has = false;
+    if ((*udi)->GetNumberOfConfigurations(udi, &ncfg) == KERN_SUCCESS) {
+        for (UInt8 ci = 0; ci < ncfg && !has; ci++) {
+            IOUSBConfigurationDescriptorPtr cd = NULL;
+            if ((*udi)->GetConfigurationDescriptorPtr(udi, ci, &cd) == KERN_SUCCESS && cd) {
+                const uint8_t *cb = (const uint8_t *)cd;
+                size_t wlen = (size_t)cb[2] | ((size_t)cb[3] << 8);
+                if (wlen >= 9u && fb_parse_desc(cb, wlen, NULL, NULL, NULL))
+                    has = true;
+            }
+        }
+    }
+    (*udi)->Release(udi);
+    return has;
+}
+
 static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
     io_iterator_t it = 0, iit = 0;
     io_service_t hit = 0, s, uif;
@@ -1767,8 +2337,9 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
         return 0;
     while ((s = IOIteratorNext(it)) != 0) {
         int v = -1, p = -1;
-        if (cf_int(s, CFSTR("idVendor"), &v) && cf_int(s, CFSTR("idProduct"), &p) && v == vid &&
-            p == pid && cnt++ == 0)
+        bool match = cf_int(s, CFSTR("idVendor"), &v) && cf_int(s, CFSTR("idProduct"), &p) &&
+                     v == vid && (pid != 0 ? p == pid : mac_dev_has_fb_intf(s));
+        if (match && cnt++ == 0)
             hit = s;
         else
             IOObjectRelease(s);
@@ -1937,30 +2508,6 @@ static size_t sys_read_bin(const char *path, uint8_t *buf, size_t cap) {
     return got;
 }
 
-static bool fb_parse_desc(const uint8_t *raw, size_t dl, int *ifn_out, int *ei_out, int *eo_out) {
-    bool infb = false;
-    int cif = -1, ci = -1, co = -1;
-    for (size_t i = 0; i + 2 <= dl && raw[i] >= 2 && i + raw[i] <= dl; i += raw[i]) {
-        if (raw[i + 1] == 4 && raw[i] >= 9) {
-            infb = (raw[i + 5] == 0xff && raw[i + 6] == 0x42 && raw[i + 7] == 0x03);
-            cif = raw[i + 2];
-            ci = co = -1;
-        } else if (raw[i + 1] == 5 && raw[i] >= 7 && infb && (raw[i + 3] & 3) == 2) {
-            if (raw[i + 2] & 0x80)
-                ci = raw[i + 2];
-            else
-                co = raw[i + 2];
-            if (ci >= 0 && co >= 0) {
-                *ifn_out = cif;
-                *ei_out = ci;
-                *eo_out = co;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
     DIR *d = opendir("/sys/bus/usb/devices");
     if (!d)
@@ -1973,7 +2520,7 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
         unsigned v = 0, p = 0, bn = 0, dn = 0;
         snprintf(dir, sizeof(dir), "/sys/bus/usb/devices/%s", de->d_name);
         if (!sys_num(dir, "idVendor", "%x", &v) || !sys_num(dir, "idProduct", "%x", &p) ||
-            v != vid || p != pid)
+            v != vid || (pid != 0 && p != pid))
             continue;
         snprintf(dp, sizeof(dp), "%s/descriptors", dir);
         uint8_t raw[4096];
@@ -2087,6 +2634,46 @@ static int os_find_serial(uint16_t vid, uint16_t pid, char *out, size_t cap) {
     return cnt;
 }
 
+static bool win_path_has_fb_intf(const char *path) {
+    HANDLE dh = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                            FILE_FLAG_OVERLAPPED, NULL);
+    if (dh == INVALID_HANDLE_VALUE)
+        return false;
+    WINUSB_INTERFACE_HANDLE uh = NULL;
+    if (!WinUsb_Initialize(dh, &uh)) {
+        CloseHandle(dh);
+        return false;
+    }
+    bool found = false;
+    for (int idx = -1; idx < 8 && !found; idx++) {
+        WINUSB_INTERFACE_HANDLE cur = uh;
+        if (idx >= 0 && !WinUsb_GetAssociatedInterface(uh, (UCHAR)idx, &cur))
+            break;
+        USB_INTERFACE_DESCRIPTOR id;
+        if (WinUsb_QueryInterfaceSettings(cur, 0, &id) && id.bInterfaceClass == 0xff &&
+            id.bInterfaceSubClass == 0x42 && id.bInterfaceProtocol == 0x03) {
+            UCHAR pin = 0, pout = 0;
+            for (UCHAR p = 0; p < id.bNumEndpoints; p++) {
+                WINUSB_PIPE_INFORMATION pi;
+                if (WinUsb_QueryPipe(cur, 0, p, &pi) && pi.PipeType == UsbdPipeTypeBulk) {
+                    if (USB_ENDPOINT_DIRECTION_IN(pi.PipeId))
+                        pin = pi.PipeId;
+                    else
+                        pout = pi.PipeId;
+                }
+            }
+            if (pin && pout)
+                found = true;
+        }
+        if (idx >= 0)
+            WinUsb_Free(cur);
+    }
+    WinUsb_Free(uh);
+    CloseHandle(dh);
+    return found;
+}
+
 static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
     (void)ser;
     HDEVINFO hdi =
@@ -2094,7 +2681,10 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
     if (hdi == INVALID_HANDLE_VALUE)
         return 0;
     char tag[32], dp[512] = "";
-    snprintf(tag, sizeof(tag), "vid_%04x&pid_%04x", vid, pid);
+    if (pid != 0)
+        snprintf(tag, sizeof(tag), "vid_%04x&pid_%04x", vid, pid);
+    else
+        snprintf(tag, sizeof(tag), "vid_%04x", vid);
     SP_DEVICE_INTERFACE_DATA ifd = {.cbSize = sizeof(ifd)};
     int cnt = 0;
     for (DWORD i = 0; SetupDiEnumDeviceInterfaces(hdi, NULL, &GUID_USB, i, &ifd); i++) {
@@ -2102,7 +2692,8 @@ static int fb_open(uint16_t vid, uint16_t pid, fb_t *f, char ser[64]) {
         PSP_DEVICE_INTERFACE_DETAIL_DATA_A det = (PSP_DEVICE_INTERFACE_DETAIL_DATA_A)db;
         det->cbSize = sizeof(*det);
         if (SetupDiGetDeviceInterfaceDetailA(hdi, &ifd, det, sizeof(db), NULL, NULL) &&
-            ci_has(det->DevicePath, tag) && cnt++ == 0)
+            ci_has(det->DevicePath, tag) &&
+            (pid != 0 || win_path_has_fb_intf(det->DevicePath)) && cnt++ == 0)
             snprintf(dp, sizeof(dp), "%s", det->DevicePath);
     }
     SetupDiDestroyDeviceInfoList(hdi);
@@ -2426,24 +3017,34 @@ static int fb_cmd(fb_t *f, const char *cmd, char rep[256]) {
     }
 }
 
-static int e64_fastboot_boot_fit(const e64_board_t *b, const uint8_t *fit, size_t len, int wait_s,
-                                 e64_mock_mode_t mock, char ser[64], char *err, size_t cap) {
+static int e64_fastboot_boot(const e64_board_t *b, const uint8_t *img, size_t len, int wait_s,
+                             e64_mock_mode_t mock, char ser[64], char *err, size_t cap) {
     ser[0] = '\0';
-    if (len < 4 || memcmp(fit, FIT_MAGIC, 4))
+    if (b->boot_fmt == E64_BOOT_ANDROID) {
+        if (len < 8 || memcmp(img, ANDROID_BOOT_MAGIC, 8))
+            return e64_err(err, cap, "Android boot image lacks magic");
+    } else if (len < 4 || memcmp(img, FIT_MAGIC, 4)) {
         return e64_err(err, cap, "FIT lacks magic");
+    }
     if (mock != E64_MOCK_NONE) {
         snprintf(ser, 64, "%s", mock == E64_MOCK_BAD_SERIAL ? "MOCKOTHER999" : "MOCK12345678");
-        fprintf(stderr, "[fastboot] (mock) Booted %zu B Linux 6.12 FIT on %s.\n", len, b->name);
+        fprintf(stderr, "[fastboot] (mock) Booted %zu B %s image on %s.\n", len,
+                b->boot_fmt == E64_BOOT_ANDROID ? "Android boot.img" : "Linux FIT", b->name);
         return 0;
     }
-    fprintf(stderr, "[fastboot] Waiting for Fastboot (%04x:%04x) for %s...\n", E64_FASTBOOT_VID,
-            b->fastboot_pid, b->name);
+    if (b->fastboot_pid)
+        fprintf(stderr, "[fastboot] Waiting for Fastboot (%04x:%04x) for %s...\n", b->fastboot_vid,
+                b->fastboot_pid, b->name);
+    else
+        fprintf(stderr,
+                "[fastboot] Waiting for unlocked LK Fastboot (%04x:*, class ff/42/03) for %s...\n",
+                b->fastboot_vid, b->name);
     char rep[256] = "", dlc[32];
     fb_t fb;
     memset(&fb, 0, sizeof(fb));
     int st = 0;
     for (uint64_t dl = now_ms() + (uint64_t)wait_s * 1000u; now_ms() < dl; sleep_ms(50)) {
-        st = fb_open(E64_FASTBOOT_VID, b->fastboot_pid, &fb, ser);
+        st = fb_open(b->fastboot_vid, b->fastboot_pid, &fb, ser);
         if (st == 1 || st == -2)
             break;
     }
@@ -2451,9 +3052,12 @@ static int e64_fastboot_boot_fit(const e64_board_t *b, const uint8_t *fit, size_
         return e64_err(err, cap,
                        st == -2   ? "multiple Fastboot devices"
                        : st == -3 ? "permission denied opening Fastboot USB (run sudo or ./echo64 setup-linux)"
-                                  : "timed out opening Fastboot USB");
+                       : b->storage == E64_STORAGE_EMMC
+                           ? "timed out waiting for unlocked Fastboot device (ensure bootloader is unlocked and in fastboot mode)"
+                           : "timed out opening Fastboot USB");
     if (fb_cmd(&fb, "getvar:product", rep) < 0 || strncmp(rep, "OKAY", 4) ||
-        (rep[4] && strncmp(rep + 4, b->name, strlen(b->name)))) {
+        (b->fastboot_pid == 0 ? (!rep[4] || !ci_prefix_eq(rep + 4, b->name))
+                              : (rep[4] && !ci_prefix_eq(rep + 4, b->name)))) {
         fb_close(&fb);
         return e64_err(err, cap, "product mismatch (%s)", rep);
     }
@@ -2463,7 +3067,7 @@ static int e64_fastboot_boot_fit(const e64_board_t *b, const uint8_t *fit, size_
         unsigned long long m = strtoull(rep + 4, NULL, 16);
         if (m && len > m) {
             fb_close(&fb);
-            return e64_err(err, cap, "FIT exceeds max-download-size");
+            return e64_err(err, cap, "boot image exceeds max-download-size");
         }
     }
     snprintf(dlc, sizeof(dlc), "download:%08zx", len);
@@ -2472,7 +3076,7 @@ static int e64_fastboot_boot_fit(const e64_board_t *b, const uint8_t *fit, size_
         return e64_err(err, cap, "download rejected");
     }
     for (size_t o = 0; o < len; o += 65536)
-        if (fb_wr(&fb, fit + o, len - o > 65536 ? 65536 : len - o) < 0) {
+        if (fb_wr(&fb, img + o, len - o > 65536 ? 65536 : len - o) < 0) {
             fb_close(&fb);
             return e64_err(err, cap, "Fastboot write failed");
         }
@@ -2483,8 +3087,12 @@ static int e64_fastboot_boot_fit(const e64_board_t *b, const uint8_t *fit, size_
     int brc = fb_cmd(&fb, "boot", rep);
     fb_close(&fb);
     if (brc == 0 && !strncmp(rep, "FAIL", 4))
-        return e64_err(err, cap, "Fastboot boot rejected (%s)", rep + 4);
-    fprintf(stderr, "[fastboot] Uploaded %zu B FIT and started Linux 6.12 in RAM.\n", len);
+        return e64_err(err, cap,
+                       b->storage == E64_STORAGE_EMMC
+                           ? "Fastboot boot rejected (%s) -- ensure bootloader is unlocked"
+                           : "Fastboot boot rejected (%s)",
+                       rep + 4);
+    fprintf(stderr, "[fastboot] Uploaded %zu B boot image and started Linux in RAM.\n", len);
     return 0;
 }
 
@@ -2560,6 +3168,19 @@ static int read_until(e64_gadget_t *g, const char *m, int to_s, char *out, size_
     }
 }
 #ifndef _WIN32
+static void make_mock_crown_fpga(uint8_t out[E64_CROWN_FPGA_FW_LEN], char sha_out[65]) {
+    memset(out, 0xa5, E64_CROWN_FPGA_FW_LEN);
+    static const uint8_t HDR[] = {0xff, 0x00, 'L', 'a', 't', 't', 'i', 'c', 'e', 0x00,
+                                  'P',  'a',  'r', 't', ':', ' ', 'i', 'C', 'E', '4',
+                                  '0',  'U',  'L', '1', 'K', '-', 'S', 'W', 'G', '1',
+                                  '6',  0x00, 0x00, 0xff, 0x7e, 0xaa, 0x99, 0x7e};
+    static const uint8_t END[] = {0x01, 0x06, 0x00, 0x00, 0x00, 0x00};
+    memcpy(out, HDR, sizeof(HDR));
+    memcpy(out + E64_CROWN_FPGA_FW_LEN - sizeof(END), END, sizeof(END));
+    if (sha_out)
+        e64_sha256_hex(out, E64_CROWN_FPGA_FW_LEN, sha_out);
+}
+
 static int start_mock(e64_gadget_t *g, const e64_board_t *b) {
     const char *ed = getenv("E64_MOCK_DIR"), *preset = getenv("E64_MOCK_PRESET");
     uint8_t r[2] = {0};
@@ -2572,21 +3193,65 @@ static int start_mock(e64_gadget_t *g, const e64_board_t *b) {
                  r[1]);
     if (!preset || !*preset || strcmp(preset, "1") != 0) {
         char cmd[2560];
-        snprintf(
-            cmd, sizeof(cmd),
-            "R='%s'; rm -rf \"$R\" && mkdir -p \"$R/bin\" \"$R/dev\" \"$R/proc/device-tree\" \"$R/mnt/data/techo5-linux\" \"$R/sys/class/ubi/ubi0\" && printf '%s\\0mediatek,mt8519\\0' > \"$R/proc/device-tree/compatible\" && printf '%s' > \"$R/proc/device-tree/serial-number\" && echo 0 > \"$R/sys/class/ubi/ubi0/ro_mode\" && "
-            "for spec in '0:uboot_a:4:1032192' '3:tee1:5:647168' '4:tee2:5:647168' '7:boot_a:53:4096' '9:system_a:508:4096' '11:userdata:400:4096'; do IFS=: read id nm eb us <<EOF\n$spec\nEOF\nvd=\"$R/sys/class/ubi/ubi0/ubi0_$id\"; mkdir -p \"$vd\"; printf '%%s' \"$nm\" > \"$vd/name\"; echo \"$eb\" > \"$vd/reserved_ebs\"; echo 258048 > \"$vd/usable_eb_size\"; echo \"$us\" > \"$vd/data_bytes\"; echo 0 > \"$vd/upd_marker\"; dd if=/dev/zero of=\"$R/dev/ubi0_$id\" bs=\"$us\" count=1 2>/dev/null; done && "
-            "printf '\\320\\015\\376\\355ORIG' | dd of=\"$R/dev/ubi0_0\" bs=1 count=8 conv=notrunc 2>/dev/null && %sprintf 'ctrl_interface=/run/wpa\\nnetwork={\\n\\tssid=\"HomeNet\"\\n\\tpsk=\"secret123\"\\n}\\n' > \"$R/mnt/data/techo5-linux/wpa_supplicant.conf\" && printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti mock@host\\n' > \"$R/mnt/data/techo5-linux/authorized_keys\" && cat > \"$R/bin/ubiupdatevol\" <<'EOS'\n#!/bin/sh\ncp \"$2\" \"$1\"\n%sEOS\nchmod 755 \"$R/bin/ubiupdatevol\"",
-            g->mock_dir, b->compatible,
-            g->mock == E64_MOCK_BAD_SERIAL ? "MOCKOTHER999" : "MOCK12345678",
-            g->mock == E64_MOCK_CORRUPT_UBOOT
-                ? "echo 1 > \"$R/sys/class/ubi/ubi0/ubi0_0/upd_marker\" && echo 0 > \"$R/sys/class/ubi/ubi0/ubi0_0/data_bytes\" && : > \"$R/dev/ubi0_0\" && "
-                : "",
-            g->mock == E64_MOCK_UBOOT_FAIL
-                ? "if echo \"$1\" | grep -q 'ubi0_0$' && [ ! -f \"$1.fail1\" ]; then touch \"$1.fail1\"; printf X | dd of=\"$1\" bs=1 count=1 conv=notrunc 2>/dev/null; fi\n"
-                : "");
-        if (system(cmd) != 0)
-            return -1;
+        if (b->storage == E64_STORAGE_EMMC) {
+            snprintf(
+                cmd, sizeof(cmd),
+                "R='%s'; rm -rf \"$R\" && mkdir -p \"$R/bin\" \"$R/dev/block/by-name\" \"$R/proc/device-tree\" \"$R/mnt/data/techo5-linux\" \"$R/mnt/store\" \"$R/mnt/stock_sys/vendor/firmware\" \"$R/sys/class/block\" && "
+                "printf '%s\\0mediatek,mt8163\\0' > \"$R/proc/device-tree/compatible\" && printf '%s' > \"$R/proc/device-tree/serial-number\" && "
+                "for spec in '1:lk:8' '2:tee1:8' '3:tee2:8' '4:misc:8' '9:boot:128' '10:recovery:16' '11:system:128' '12:userdata:16'; do "
+                "IFS=: read pn nm sc <<EOF\n$spec\nEOF\n"
+                "bd=\"$R/sys/class/block/mmcblk0p$pn\"; mkdir -p \"$bd\"; printf 'DEVNAME=mmcblk0p%%s\\nPARTNAME=%%s\\n' \"$pn\" \"$nm\" > \"$bd/uevent\"; echo \"$sc\" > \"$bd/size\"; "
+                "dd if=/dev/zero of=\"$R/dev/mmcblk0p$pn\" bs=512 count=\"$sc\" 2>/dev/null; ln -sf \"/dev/mmcblk0p$pn\" \"$R/dev/block/by-name/$nm\"; done && "
+                "printf 'MOCK_EEPROM' > \"$R/mnt/stock_sys/vendor/firmware/EEPROM_MT7668.bin\" && "
+                "printf 'MOCK_WIFIRAM' > \"$R/mnt/stock_sys/vendor/firmware/WIFI_RAM_CODE_MT7668.bin\" && "
+                "printf 'MOCK_WIFIRAM2' > \"$R/mnt/stock_sys/vendor/firmware/WIFI_RAM_CODE2_SDIO_MT7668.bin\" && "
+                "printf 'MOCK_BTPATCH' > \"$R/mnt/stock_sys/vendor/firmware/mt7668_patch_e2_hdr.bin\" && "
+                "printf 'MOCK_TXPWR' > \"$R/mnt/stock_sys/vendor/firmware/TxPwrLimit_MT76x8.dat\" && "
+                "printf 'MOCK_WIFICFG' > \"$R/mnt/stock_sys/vendor/firmware/wifi.cfg\" && "
+                "printf 'ctrl_interface=/run/wpa\\nnetwork={\\n\\tssid=\"HomeNet\"\\n\\tpsk=\"secret123\"\\n}\\n' > \"$R/mnt/data/techo5-linux/wpa_supplicant.conf\" && "
+                "printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti mock@host\\n' > \"$R/mnt/data/techo5-linux/authorized_keys\"",
+                g->mock_dir, b->compatible,
+                g->mock == E64_MOCK_BAD_SERIAL ? "MOCKOTHER999" : "MOCK12345678");
+            if (system(cmd) != 0)
+                return -1;
+            /* Write synthetic stock Android boot.img v0 containing mock FPGA bitstream into mmcblk0p9 */
+            uint8_t *sboot = (uint8_t *)calloc(1, 65536u);
+            if (!sboot)
+                return -1;
+            memcpy(sboot, ANDROID_BOOT_MAGIC, 8u);
+            uint32_t ksz = 4096u + E64_CROWN_FPGA_FW_LEN;
+            put_le32(sboot + 0x08u, ksz);
+            put_le32(sboot + 0x0cu, 0x40080000u);
+            put_le32(sboot + 0x10u, 0u);
+            put_le32(sboot + 0x14u, 0x44000000u);
+            put_le32(sboot + 0x20u, 0x48000000u);
+            put_le32(sboot + 0x24u, 2048u);
+            put_le32(sboot + 0x28u, 0u);
+            memcpy(sboot + 0x30u, "crown", 5u);
+            make_mock_crown_fpga(sboot + 2048u + 1024u, NULL);
+            char bp[600];
+            snprintf(bp, sizeof(bp), "%s/dev/mmcblk0p9", g->mock_dir);
+            int wrc = e64_atomic_write(bp, sboot, 65536u, NULL, 0);
+            free(sboot);
+            if (wrc < 0)
+                return -1;
+        } else {
+            snprintf(
+                cmd, sizeof(cmd),
+                "R='%s'; rm -rf \"$R\" && mkdir -p \"$R/bin\" \"$R/dev\" \"$R/proc/device-tree\" \"$R/mnt/data/techo5-linux\" \"$R/sys/class/ubi/ubi0\" && printf '%s\\0mediatek,mt8519\\0' > \"$R/proc/device-tree/compatible\" && printf '%s' > \"$R/proc/device-tree/serial-number\" && echo 0 > \"$R/sys/class/ubi/ubi0/ro_mode\" && "
+                "for spec in '0:uboot_a:4:1032192' '3:tee1:5:647168' '4:tee2:5:647168' '7:boot_a:53:4096' '9:system_a:508:4096' '11:userdata:400:4096'; do IFS=: read id nm eb us <<EOF\n$spec\nEOF\nvd=\"$R/sys/class/ubi/ubi0/ubi0_$id\"; mkdir -p \"$vd\"; printf '%%s' \"$nm\" > \"$vd/name\"; echo \"$eb\" > \"$vd/reserved_ebs\"; echo 258048 > \"$vd/usable_eb_size\"; echo \"$us\" > \"$vd/data_bytes\"; echo 0 > \"$vd/upd_marker\"; dd if=/dev/zero of=\"$R/dev/ubi0_$id\" bs=\"$us\" count=1 2>/dev/null; done && "
+                "printf '\\320\\015\\376\\355ORIG' | dd of=\"$R/dev/ubi0_0\" bs=1 count=8 conv=notrunc 2>/dev/null && %sprintf 'ctrl_interface=/run/wpa\\nnetwork={\\n\\tssid=\"HomeNet\"\\n\\tpsk=\"secret123\"\\n}\\n' > \"$R/mnt/data/techo5-linux/wpa_supplicant.conf\" && printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti mock@host\\n' > \"$R/mnt/data/techo5-linux/authorized_keys\" && cat > \"$R/bin/ubiupdatevol\" <<'EOS'\n#!/bin/sh\ncp \"$2\" \"$1\"\n%sEOS\nchmod 755 \"$R/bin/ubiupdatevol\"",
+                g->mock_dir, b->compatible,
+                g->mock == E64_MOCK_BAD_SERIAL ? "MOCKOTHER999" : "MOCK12345678",
+                g->mock == E64_MOCK_CORRUPT_UBOOT
+                    ? "echo 1 > \"$R/sys/class/ubi/ubi0/ubi0_0/upd_marker\" && echo 0 > \"$R/sys/class/ubi/ubi0/ubi0_0/data_bytes\" && : > \"$R/dev/ubi0_0\" && "
+                    : "",
+                g->mock == E64_MOCK_UBOOT_FAIL
+                    ? "if echo \"$1\" | grep -q 'ubi0_0$' && [ ! -f \"$1.fail1\" ]; then touch \"$1.fail1\"; printf X | dd of=\"$1\" bs=1 count=1 conv=notrunc 2>/dev/null; fi\n"
+                    : "");
+            if (system(cmd) != 0)
+                return -1;
+        }
     }
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
@@ -2870,7 +3535,7 @@ static e64_gadget_t *e64_gadget_connect(const char *eport, int wait_s, e64_mock_
         }
         g->h_wr = g->h_rd;
     } else {
-        fprintf(stderr, "[gadget] Waiting for Linux 6.12 USB console (0525:a4a7)...\n");
+        fprintf(stderr, "[gadget] Waiting for Linux 6.18 USB console (0525:a4a7)...\n");
         for (uint64_t dl = now_ms() + (uint64_t)wait_s * 1000u; now_ms() < dl; sleep_ms(100)) {
             int c1 = os_find_serial(E64_GADGET_VID, E64_GADGET_PID1, port, sizeof(port));
             int c2 = c1 ? 0 : os_find_serial(E64_GADGET_VID, E64_GADGET_PID2, port, sizeof(port));
@@ -3098,7 +3763,123 @@ static const char TARGET_AGENT_SH[] =
     "    *wifi.conf) awk -v cc=\"$3\" -v fl=\"5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700 5720 5745 5765 5785 5805 5825\" '/^[ \\t]*ssid=/{sub(/^[ \\t]*ssid=/,\"\");sub(/\\r$/,\"\");s=$0}/^[ \\t]*psk=/{sub(/^[ \\t]*psk=/,\"\");sub(/\\r$/,\"\");k=$0}END{if(s==\"\"||k==\"\")exit 1;print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc;print \"\\nnetwork={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\\tpsk=\"k\"\\n\\tfreq_list=\"fl\"\\n\\tpriority=10\\n}\\n\\nnetwork={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\\tpsk=\"k\"\\n\\tpriority=1\\n}\"}' \"$2\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;;\n"
     "    *) awk -v cc=\"$3\" 'BEGIN{print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc}/^[ \\t]*network[ \\t]*=/{b=1;print \"\\nnetwork={\";next}b&&/^[ \\t]*\\}/{b=0;print \"}\";ok++;next}b&&/^[ \\t]*(ssid|psk|key_mgmt|scan_ssid|priority|freq_list|ieee80211w)[ \\t]*=/{sub(/^[ \\t]+/,\"\");sub(/\\r$/,\"\");print \"\\t\"$0}END{if(!ok)exit 1}' \"$2\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;; esac || { [ \"$mnt\" = 1 ] && umount /mnt/data; exit 1; }; fi\n"
     "  if [ \"$4\" = new ]; then mv -f \"$R/tmp/e64/authorized_keys\" \"$D/techo5-linux/authorized_keys\" && chmod 600 \"$D/techo5-linux/authorized_keys\" && rm -f \"$D/cannoli64/authorized_keys\"; elif [ \"$4\" = reuse ] && [ \"$5\" != \"$D/techo5-linux/authorized_keys\" ]; then cp \"$5\" \"$D/techo5-linux/authorized_keys\" && chmod 600 \"$D/techo5-linux/authorized_keys\"; fi\n"
-    "  for p in \"name|$D/misc/echolocal/name|644\" \"hostname|$D/techo5-linux/hostname|644\" \"psk|$D/misc/echolocal/psk|600\" \"world|$D/techo5-linux/firstboot-world|644\"; do k=\"${p%%|*}\"; r=\"${p#*|}\"; d=\"${r%%|*}\"; m=\"${r#*|}\"; [ -f \"$R/tmp/e64/$k\" ] && mkdir -p -m 0700 \"${d%/*}\" && mv -f \"$R/tmp/e64/$k\" \"$d\" && chmod \"$m\" \"$d\"; done; sync; [ \"$mnt\" = 1 ] && umount /mnt/data || true; echo \"SEED=OK\" ;;\nesac\n";
+    "  for p in \"name|$D/misc/echolocal/name|644\" \"hostname|$D/techo5-linux/hostname|644\" \"psk|$D/misc/echolocal/psk|600\" \"world|$D/techo5-linux/firstboot-world|644\"; do k=\"${p%%|*}\"; r=\"${p#*|}\"; d=\"${r%%|*}\"; m=\"${r#*|}\"; [ -f \"$R/tmp/e64/$k\" ] && mkdir -p -m 0700 \"${d%/*}\" && mv -f \"$R/tmp/e64/$k\" \"$d\" && chmod \"$m\" \"$d\"; done; sync; [ \"$mnt\" = 1 ] && umount /mnt/data || true; echo \"SEED=OK\" ;;\n"
+    "probe_emmc)\n"
+    "  tr '\\0' '\\n' < \"$R/proc/device-tree/compatible\" 2>/dev/null | grep -qx \"$1\" || { echo \"ERR=board mismatch\"; exit 1; }\n"
+    "  ser=\"$(tr -d '\\0\\r\\n ' < \"$R/proc/device-tree/serial-number\" 2>/dev/null || true)\"\n"
+    "  [ -n \"$ser\" ] || ser=\"$(sed -n 's/.*androidboot\\.serialno=\\([^ ]*\\).*/\\1/p' \"$R/proc/cmdline\" 2>/dev/null | head -n1)\"\n"
+    "  echo \"SERIAL=$ser\"; echo \"RO=0\"; echo \"WRITER=emmc\"\n"
+    "  echo \"UID=${E64_MOCK_UID:-$(id -u 2>/dev/null || echo 0)}\"; echo \"ARCH=${E64_MOCK_ARCH:-$(uname -m 2>/dev/null || echo unknown)}\"\n"
+    "  sl=\"\"; for sf in \"$R/etc/echo64-slot\"; do [ -f \"$sf\" ] || continue; s=\"$(tr -d ' \\t\\r\\n' < \"$sf\" 2>/dev/null || true)\"; case \"$s\" in _a|_b) sl=\"$s\"; break ;; esac; done; echo \"SLOT=${sl:-unknown}\"\n"
+    "  mkdir -p \"$R/tmp/e64\" \"$R/dev/block/by-name\"\n"
+    "  tkb=\"$(df -Pk \"$R/tmp/e64\" 2>/dev/null | awk 'NR==2{print $4}')\"; mkb=\"$(awk '/^MemAvailable:/{print $2}' \"$R/proc/meminfo\" 2>/dev/null || true)\"; [ -z \"$tkb\" ] || echo \"TMP_KB=$tkb\"; [ -z \"$mkb\" ] || echo \"MEM_KB=$mkb\"\n"
+    "  uddev=\"\"; for uev in \"$R\"/sys/class/block/mmcblk0p*/uevent; do [ -f \"$uev\" ] || continue; dv=\"${uev%/uevent}\"; dv=\"${dv##*/}\"\n"
+    "    pn=\"$(sed -n 's/^PARTNAME=//p' \"$uev\" | head -n1)\"; [ -n \"$pn\" ] || continue\n"
+    "    sc=\"$(cat \"${uev%/uevent}/size\" 2>/dev/null || echo 0)\"; sz=$((sc * 512))\n"
+    "    [ -e \"$R/dev/block/by-name/$pn\" ] || ln -sf \"/dev/$dv\" \"$R/dev/block/by-name/$pn\" 2>/dev/null || true\n"
+    "    echo \"VOL=$pn|/dev/$dv|$sz|$sz|0\"; [ \"$pn\" = userdata ] && uddev=\"/dev/$dv\"; done\n"
+    "  D=\"$R/mnt/data\"; mkdir -p \"$D\"; mnt=0\n"
+    "  if [ -z \"$R\" ] && [ -n \"$uddev\" ] && [ -b \"$uddev\" ] && ! grep -q ' /mnt/data ' /proc/mounts 2>/dev/null; then mount -o ro,noload \"$uddev\" /mnt/data 2>/dev/null && mnt=1 || mount -o ro \"$uddev\" /mnt/data 2>/dev/null && mnt=1 || true; fi\n"
+    "  for f in \"$D/techo5-linux/wpa_supplicant.conf\" \"$D/techo5-linux/wifi.conf\" \"$D/wpa_supplicant.conf\" \"$D/misc/apexdata/com.android.wifi/WifiConfigStore.xml\" \"$D/misc/wifi/WifiConfigStore.xml\" \"$D/misc/wifi/wpa_supplicant.conf\"; do [ -s \"$f\" ] || continue; ss=\"$(grep -Eo '(ssid=(\\\"[^\\\"]+\\\"|[0-9A-Fa-f]{2,64})|<string name=\\\"SSID\\\">[^<]+)' \"$f\" 2>/dev/null | sed -E 's/^ssid=//;s/^<string name=\"SSID\">//;s/&quot;/\"/g' | head -n1)\"; [ -n \"$ss\" ] && { echo \"WIFI=$f|$ss\"; break; }; done\n"
+    "  for f in \"$D/techo5-linux/authorized_keys\" \"$D/misc/echolocal/ssh/authorized_keys\" \"$D/techo5-linux/ssh/authorized_keys\" \"$D/ssh/authorized_keys\"; do [ -s \"$f\" ] && grep -Eq '^(ssh-|ecdsa-|sk-)' \"$f\" 2>/dev/null && { echo \"SSH=$f|$(grep -Ec '^(ssh-|ecdsa-|sk-)' \"$f\")\"; break; }; done\n"
+    "  nm=\"$(head -n1 \"$D/misc/echolocal/name\" 2>/dev/null | tr -d '\\r\\n' || true)\"; [ -z \"$nm\" ] || echo \"NAME=$nm\"; hn=\"$(head -n1 \"$D/techo5-linux/hostname\" 2>/dev/null | tr -d '\\r\\n' || true)\"; [ -z \"$hn\" ] || echo \"HOST=$hn\"; head -n1 \"$D/misc/echolocal/psk\" 2>/dev/null | tr -d ' \\t\\r\\n' | grep -Eq '^[A-Za-z0-9+/]{43}=?$' && echo \"PSK=1\"; [ \"$mnt\" = 1 ] && umount /mnt/data 2>/dev/null || true ;;\n"
+    "extract_fw)\n"
+    "  sdev=\"$1\"; vdev=\"$2\"; fname=\"$3\"; fsha=\"$4\"; fdir=\"$R${5:-/tmp/e64/fw}\"\n"
+    "  mkdir -p \"$fdir\" \"$R/tmp/e64\"; smnt=0; vmnt=0\n"
+    "  if [ -z \"$R\" ]; then\n"
+    "    if [ -n \"$sdev\" ] && [ -b \"$sdev\" ]; then mkdir -p /mnt/stock_sys; mount -o ro,noload \"$sdev\" /mnt/stock_sys 2>/dev/null && smnt=1 || mount -o ro \"$sdev\" /mnt/stock_sys 2>/dev/null && smnt=1 || true; fi\n"
+    "    if [ -n \"$vdev\" ] && [ -b \"$vdev\" ]; then mkdir -p /mnt/stock_vnd; mount -o ro,noload \"$vdev\" /mnt/stock_vnd 2>/dev/null && vmnt=1 || mount -o ro \"$vdev\" /mnt/stock_vnd 2>/dev/null && vmnt=1 || true; fi\n"
+    "  fi\n"
+    "  for sd in \"$R/mnt/stock_sys/fw\" \"$R/mnt/stock_sys/vendor/firmware\" \"$R/mnt/stock_sys/system/vendor/firmware\" \"$R/mnt/stock_sys/etc/firmware\" \"$R/mnt/stock_sys/lib/firmware\" \"$R/mnt/stock_vnd/firmware\" \"$R/mnt/stock_vnd/etc/firmware\"; do\n"
+    "    [ -d \"$sd\" ] || continue\n"
+    "    if [ ! -f \"$fdir/$fname\" ] || [ \"$(sha256sum \"$fdir/$fname\" 2>/dev/null | awk '{print $1}')\" != \"$fsha\" ]; then\n"
+    "      if [ -f \"$sd/$fname\" ] && [ \"$(sha256sum \"$sd/$fname\" 2>/dev/null | awk '{print $1}')\" = \"$fsha\" ]; then cp \"$sd/$fname\" \"$fdir/$fname\" && chmod 644 \"$fdir/$fname\"; fi\n"
+    "    fi\n"
+    "    for _f in \"$sd\"/EEPROM_MT7668*.bin \"$sd\"/WIFI_RAM_CODE* \"$sd\"/mt7668_patch_e2_hdr.bin \"$sd\"/TxPwrLimit_MT76x8.dat \"$sd\"/wifi.cfg; do [ -f \"$_f\" ] || continue; cp \"$_f\" \"$fdir/${_f##*/}\" && chmod 644 \"$fdir/${_f##*/}\"; done\n"
+    "  done\n"
+    "  [ \"$smnt\" = 1 ] && umount /mnt/stock_sys 2>/dev/null || true; [ \"$vmnt\" = 1 ] && umount /mnt/stock_vnd 2>/dev/null || true\n"
+    "  for _req in WIFI_RAM_CODE_MT7668.bin mt7668_patch_e2_hdr.bin EEPROM_MT7668.bin; do\n"
+    "    [ -s \"$fdir/$_req\" ] || { echo \"ERR=missing essential wireless firmware $_req\"; exit 1; }\n"
+    "  done\n"
+    "  if [ -f \"$fdir/$fname\" ] && [ \"$(sha256sum \"$fdir/$fname\" 2>/dev/null | awk '{print $1}')\" = \"$fsha\" ]; then echo \"FW_FPGA=ok\"; echo \"FW_COUNT=$(ls -1 \"$fdir\" | wc -l | tr -d ' ')\"; exit 0; fi\n"
+    "  echo \"ERR=fpga firmware $fname missing or sha256 mismatch\"; exit 1 ;;\n"
+    "flash_emmc_part)\n"
+    "  dev=\"$R$1\"; stg=\"$R$2\"; sz=\"$3\"; exp=\"$4\"; afw=\"${5:-0}\"; rcf=\"$stg.rc\"; rm -f \"$rcf\"\n"
+    "  case \"$1\" in\n"
+    "    /dev/mmcblk0p[0-9]*) case \"${1#/dev/mmcblk0p}\" in \"\"|*[!0-9]*) echo \"ERR=unsafe $1\"; exit 1 ;; esac ;;\n"
+    "    /dev/mmcblk0|/dev/mmcblk0boot[01]) [ \"$afw\" = 1 ] || { echo \"ERR=refusing raw $1 without --allow-firmware\"; exit 1; } ;;\n"
+    "    *) echo \"ERR=unsafe $1\"; exit 1 ;;\n"
+    "  esac\n"
+    "  _bn=\"${1#/dev/}\"; pn=\"\"\n"
+    "  [ -f \"$R/sys/class/block/$_bn/uevent\" ] && pn=\"$(sed -n 's/^PARTNAME=//p' \"$R/sys/class/block/$_bn/uevent\" | head -n1)\"\n"
+    "  case \"$pn\" in\n"
+    "    lk|lk2|tee1|tee2|kb|dkb|seccfg|proinfo|nvram|preloader|mmcblk0boot0|mmcblk0boot1)\n"
+    "      [ \"$afw\" = 1 ] || { echo \"ERR=refusing firmware partition $pn ($1) without --allow-firmware\"; exit 1; } ;;\n"
+    "  esac\n"
+    "  [ -r \"$stg\" ] || { echo \"ERR=missing staged $stg\"; exit 1; }\n"
+    "  mkdir -p \"$R/tmp/e64\"; orig=\"$R/tmp/e64/boot.orig\"; osha=\"\"; osz=0\n"
+    "  if [ \"$pn\" = boot ]; then\n"
+    "    sc=\"$(cat \"$R/sys/class/block/$_bn/size\" 2>/dev/null || echo 0)\"; bsz=$((sc * 512))\n"
+    "    if [ \"$bsz\" -le 0 ] || [ \"$bsz\" -gt 33554432 ]; then bsz=\"$sz\"; fi\n"
+    "    head -c \"$bsz\" \"$dev\" > \"$orig\" 2>/dev/null && osz=\"$(wc -c < \"$orig\" | tr -d ' ')\" && [ \"${osz:-0}\" -gt 0 ] && osha=\"$(sha256sum \"$orig\" | awk '{print $1}')\" || rm -f \"$orig\"\n"
+    "  fi\n"
+    "  cat > \"$stg.sh\" <<EOS\ndd if='$stg' of='$dev' bs=65536 conv=notrunc >'$stg.log' 2>&1 || dd if='$stg' of='$dev' bs=65536 >'$stg.log' 2>&1\nrc=\\$?; sync\n[ -z '$R' ] && echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true\ngot=\\$(head -c $sz '$dev' | sha256sum | awk '{print \\$1}')\nif [ \"\\$rc\" != 0 ] || [ \"\\$got\" != '$exp' ]; then\n  if [ '$pn' = boot ] && [ -s '$orig' ] && [ '${osz:-0}' -gt 0 ]; then\n    dd if='$orig' of='$dev' bs=65536 conv=notrunc >>'$stg.log' 2>&1 || dd if='$orig' of='$dev' bs=65536 >>'$stg.log' 2>&1\n    sync; [ -z '$R' ] && echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true\n    [ \"\\$(head -c $osz '$dev' | sha256sum | awk '{print \\$1}')\" = '$osha' ] && echo ROLLED_BACK >'$rcf.t' || echo CRITICAL >'$rcf.t'\n  else echo \"FAIL:\\$rc:\\$got\" >'$rcf.t'; fi\nelse echo OK >'$rcf.t'; fi\nmv -f '$rcf.t' '$rcf'; rm -f '$stg' '$stg.sh' '$orig'\nEOS\n"
+    "  (trap '' HUP INT TERM; if command -v setsid >/dev/null 2>&1; then exec setsid sh \"$stg.sh\"; elif [ -x /bin/busybox ] && /bin/busybox setsid true 2>/dev/null; then exec /bin/busybox setsid sh \"$stg.sh\"; else exec sh \"$stg.sh\"; fi) </dev/null >/dev/null 2>&1 &\n"
+    "  i=0; while [ $i -lt 1800 ]; do if [ -f \"$rcf\" ]; then r=\"$(cat \"$rcf\")\"; rm -f \"$rcf\" \"$stg.log\"; echo \"RES=$r\"; [ \"$r\" = OK ] && exit 0 || exit 1; fi; if sleep 0.1 2>/dev/null; then i=$((i + 1)); else sleep 1; i=$((i + 10)); fi; done; echo \"RES=TIMEOUT\"; exit 1 ;;\n"
+    "seed_emmc)\n"
+    "  sdev=\"$1\"; ddev=\"$2\"; sl=\"$3\"; bstg=\"$R$4\"; bsha=\"$5\"; sstg=\"$R$6\"; ssha=\"$7\"; fwstg=\"$R$8\"; wm=\"$9\"; shift 9\n"
+    "  wpath=\"${1:-}\"; cc=\"${2:-}\"; sm=\"${3:-none}\"; spath=\"${4:-}\"\n"
+    "  case \"$sdev\" in\n"
+    "    /dev/mmcblk0p[0-9]*) case \"${sdev#/dev/mmcblk0p}\" in \"\"|*[!0-9]*) echo \"ERR=unsafe store dev $sdev\"; exit 1 ;; esac ;;\n"
+    "    *) echo \"ERR=unsafe store dev $sdev\"; exit 1 ;;\n"
+    "  esac\n"
+    "  _spn=\"$(sed -n 's/^PARTNAME=//p' \"$R/sys/class/block/${sdev#/dev/}/uevent\" 2>/dev/null | head -n1)\"\n"
+    "  [ \"$_spn\" = system ] || { echo \"ERR=refusing to format non-system partition ${_spn:-unknown} ($sdev)\"; exit 1; }\n"
+    "  rdir=\"$R/tmp/e64/reuse\"; rm -rf \"$rdir\"; wsrc=\"\"; ssrc=\"\"\n"
+    "  if [ \"$wm\" = reuse ] || [ \"$sm\" = reuse ]; then\n"
+    "    mkdir -p -m 0700 \"$rdir\"; rmnt=0\n"
+    "    if [ -z \"$R\" ] && [ -n \"$ddev\" ] && [ -b \"$ddev\" ] && ! grep -q ' /mnt/data ' /proc/mounts 2>/dev/null; then\n"
+    "      mkdir -p /mnt/data\n"
+    "      mount -o ro,noload \"$ddev\" /mnt/data 2>/dev/null && rmnt=1 || mount -o ro \"$ddev\" /mnt/data 2>/dev/null && rmnt=1 || true\n"
+    "    fi\n"
+    "    if [ \"$wm\" = reuse ]; then\n"
+    "      if [ -r \"$wpath\" ] && cp \"$wpath\" \"$rdir/wifi.src\"; then chmod 600 \"$rdir/wifi.src\"; wsrc=\"$rdir/wifi.src\"; else [ \"$rmnt\" = 1 ] && umount /mnt/data 2>/dev/null || true; rm -rf \"$rdir\"; echo \"ERR=cannot stage reuse wifi $wpath\"; exit 1; fi\n"
+    "    fi\n"
+    "    if [ \"$sm\" = reuse ]; then\n"
+    "      if [ -r \"$spath\" ] && cp \"$spath\" \"$rdir/ssh.src\"; then chmod 600 \"$rdir/ssh.src\"; ssrc=\"$rdir/ssh.src\"; else [ \"$rmnt\" = 1 ] && umount /mnt/data 2>/dev/null || true; rm -rf \"$rdir\"; echo \"ERR=cannot stage reuse ssh $spath\"; exit 1; fi\n"
+    "    fi\n"
+    "    [ \"$rmnt\" = 1 ] && umount /mnt/data 2>/dev/null || true\n"
+    "  fi\n"
+    "  S=\"$R/mnt/store\"; mkdir -p \"$S\"; smnt=0\n"
+    "  if [ -z \"$R\" ]; then\n"
+    "    if ! mount -o rw,noatime \"$sdev\" /mnt/store 2>/dev/null || [ ! -d /mnt/store/slots ]; then\n"
+    "      umount /mnt/store 2>/dev/null || true\n"
+    "      mkfs.ext4 -F -L echo64-store \"$sdev\" >/dev/null 2>&1 || { rm -rf \"$rdir\"; echo \"ERR=mkfs.ext4 failed\"; exit 1; }\n"
+    "      mount -t ext4 -o rw,noatime \"$sdev\" /mnt/store || { rm -rf \"$rdir\"; echo \"ERR=mount store failed\"; exit 1; }\n"
+    "    fi; smnt=1\n"
+    "  fi\n"
+    "  mkdir -p \"$S/fw\" \"$S/slots/$sl\"\n"
+    "  if [ -d \"$fwstg\" ]; then for _f in \"$fwstg\"/*; do [ -f \"$_f\" ] || continue; cp \"$_f\" \"$S/fw/${_f##*/}\" && chmod 644 \"$S/fw/${_f##*/}\"; done; fi\n"
+    "  cp \"$bstg\" \"$S/slots/$sl/boot.img.tmp\" && [ \"$(sha256sum \"$S/slots/$sl/boot.img.tmp\" | awk '{print $1}')\" = \"$bsha\" ] && mv -f \"$S/slots/$sl/boot.img.tmp\" \"$S/slots/$sl/boot.img\" || { [ \"$smnt\" = 1 ] && umount /mnt/store 2>/dev/null || true; rm -rf \"$rdir\"; echo \"ERR=boot stage failed\"; exit 1; }\n"
+    "  cp \"$sstg\" \"$S/slots/$sl/system.sqfs.tmp\" && [ \"$(sha256sum \"$S/slots/$sl/system.sqfs.tmp\" | awk '{print $1}')\" = \"$ssha\" ] && mv -f \"$S/slots/$sl/system.sqfs.tmp\" \"$S/slots/$sl/system.sqfs\" || { [ \"$smnt\" = 1 ] && umount /mnt/store 2>/dev/null || true; rm -rf \"$rdir\"; echo \"ERR=system stage failed\"; exit 1; }\n"
+    "  rm -f \"$sstg\"\n"
+    "  printf '%s  boot.img\\n%s  system.sqfs\\n' \"$bsha\" \"$ssha\" > \"$S/slots/$sl/sha256.tmp\" && mv -f \"$S/slots/$sl/sha256.tmp\" \"$S/slots/$sl/sha256\"\n"
+    "  printf 'active=%s\\nprev=%s\\ntrial=0\\ntries=0\\nboot_restored=0\\nboot_sha=%s\\n' \"$sl\" \"$sl\" \"$bsha\" > \"$S/slot.state.tmp\" && mv -f \"$S/slot.state.tmp\" \"$S/slot.state\"\n"
+    "  D=\"$R/mnt/data\"; mkdir -p \"$D\"; dmnt=0\n"
+    "  if [ -z \"$R\" ]; then\n"
+    "    if [ -n \"$ddev\" ] && [ -b \"$ddev\" ] && mount -o rw,noatime \"$ddev\" /mnt/data 2>/dev/null; then dmnt=1; else mkdir -p \"$S/data\"; D=\"$S/data\"; fi\n"
+    "  fi\n"
+    "  umask 077; mkdir -p -m 0700 \"$D/techo5-linux\"; dstw=\"$D/techo5-linux/wpa_supplicant.conf\"\n"
+    "  if [ \"$wm\" = new ]; then mv -f \"$R/tmp/e64/wpa.conf\" \"$dstw\" && chmod 600 \"$dstw\"\n"
+    "  elif [ \"$wm\" = reuse ]; then case \"$wpath\" in\n"
+    "    *WifiConfigStore.xml) awk -v cc=\"$cc\" -v fl=\"5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700 5720 5745 5765 5785 5805 5825\" 'BEGIN{print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc;print \"\"}{gsub(/></,\">\\n<\");n=split($0,a,\"\\n\");for(i=1;i<=n;i++){if(a[i]~/<Network>/){b=1;s=\"\";k=\"\"}else if(b&&a[i]~/name=\"SSID\">/){s=a[i];sub(/^[^>]*>/,\"\",s);sub(/<.*$/,\"\",s);gsub(/&quot;/,\"\\\"\",s)}else if(b&&a[i]~/name=\"PreSharedKey\">/){k=a[i];sub(/^[^>]*>/,\"\",k);sub(/<.*$/,\"\",k);gsub(/&quot;/,\"\\\"\",k)}else if(b&&a[i]~/<\\/Network>/){if(s!=\"\"){km=(k!=\"\"?\"\\tpsk=\"k:\"\\tkey_mgmt=NONE\");print \"network={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\"km\"\\n\\tfreq_list=\"fl\"\\n\\tpriority=10\\n}\\n\\nnetwork={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\"km\"\\n\\tpriority=1\\n}\";ok++}b=0}}}END{if(!ok)exit 1}' \"$wsrc\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;;\n"
+    "    *wifi.conf) awk -v cc=\"$cc\" -v fl=\"5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700 5720 5745 5765 5785 5805 5825\" '/^[ \\t]*ssid=/{sub(/^[ \\t]*ssid=/,\"\");sub(/\\r$/,\"\");s=$0}/^[ \\t]*psk=/{sub(/^[ \\t]*psk=/,\"\");sub(/\\r$/,\"\");k=$0}END{if(s==\"\"||k==\"\")exit 1;print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc;print \"\\nnetwork={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\\tpsk=\"k\"\\n\\tfreq_list=\"fl\"\\n\\tpriority=10\\n}\\n\\nnetwork={\\n\\tssid=\"s\"\\n\\tscan_ssid=1\\n\\tpsk=\"k\"\\n\\tpriority=1\\n}\"}' \"$wsrc\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;;\n"
+    "    *) awk -v cc=\"$cc\" 'BEGIN{print \"ctrl_interface=/run/wpa\\nupdate_config=1\";if(cc!=\"\")print \"country=\"cc}/^[ \\t]*network[ \\t]*=/{b=1;print \"\\nnetwork={\";next}b&&/^[ \\t]*\\}/{b=0;print \"}\";ok++;next}b&&/^[ \\t]*(ssid|psk|key_mgmt|scan_ssid|priority|freq_list|ieee80211w)[ \\t]*=/{sub(/^[ \\t]+/,\"\");sub(/\\r$/,\"\");print \"\\t\"$0}END{if(!ok)exit 1}' \"$wsrc\" >\"$dstw.t\" && mv -f \"$dstw.t\" \"$dstw\" && chmod 600 \"$dstw\" ;; esac || { rm -rf \"$rdir\"; [ \"$dmnt\" = 1 ] && umount /mnt/data 2>/dev/null; [ \"$smnt\" = 1 ] && umount /mnt/store 2>/dev/null; exit 1; }; fi\n"
+    "  if [ \"$sm\" = new ]; then mv -f \"$R/tmp/e64/authorized_keys\" \"$D/techo5-linux/authorized_keys\" && chmod 600 \"$D/techo5-linux/authorized_keys\"; elif [ \"$sm\" = reuse ]; then cp \"$ssrc\" \"$D/techo5-linux/authorized_keys\" && chmod 600 \"$D/techo5-linux/authorized_keys\"; fi\n"
+    "  rm -rf \"$rdir\"\n"
+    "  for p in \"name|$D/misc/echolocal/name|644\" \"hostname|$D/techo5-linux/hostname|644\" \"psk|$D/misc/echolocal/psk|600\" \"world|$D/techo5-linux/firstboot-world|644\"; do k=\"${p%%|*}\"; r=\"${p#*|}\"; d=\"${r%%|*}\"; m=\"${r#*|}\"; [ -f \"$R/tmp/e64/$k\" ] && mkdir -p -m 0700 \"${d%/*}\" && mv -f \"$R/tmp/e64/$k\" \"$d\" && chmod \"$m\" \"$d\"; done\n"
+    "  sync; [ \"$dmnt\" = 1 ] && umount /mnt/data 2>/dev/null || true; [ \"$smnt\" = 1 ] && umount /mnt/store 2>/dev/null || true; echo \"SEED=OK\" ;;\n"
+    "esac\n";
 typedef struct {
     char name[32], dev[32];
     uint64_t used, cap;
@@ -3111,7 +3892,7 @@ typedef struct {
     int uid, ro_mode, ssh_count, nvols;
     uint64_t tmp_kb, mem_kb;
     bool tee1_ok, tee2_ok, has_psk, mnt_a;
-    ubi_vol_t vols[24];
+    ubi_vol_t vols[32];
 } probe_info_t;
 
 static const ubi_vol_t *find_vol(const probe_info_t *p, const char *nm) {
@@ -3213,10 +3994,14 @@ static int resolve_profile_image(const char *board_name, const char *profile, co
                                  size_t world_cap, char *err, size_t err_cap) {
     const char *p = (profile && profile[0]) ? profile : "base";
     const char *eff_pkgs = pkgs ? pkgs : "";
-    if (strcmp(p, "base") && strcmp(p, "full"))
-        return e64_err(err, err_cap, "unknown --profile '%s' (expected base or full)", p);
-    if (!eff_pkgs[0] && !has_local_sys && !strcmp(p, "full"))
-        eff_pkgs = "echo64-bluetooth,echo64-debug";
+    if (strcmp(p, "base") && strcmp(p, "full") && strcmp(p, "display"))
+        return e64_err(err, err_cap, "unknown --profile '%s' (expected base, full, or display)", p);
+    if (!eff_pkgs[0] && !has_local_sys) {
+        if (!strcmp(p, "full"))
+            eff_pkgs = "echo64-bluetooth,echo64-debug";
+        else if (!strcmp(p, "display"))
+            eff_pkgs = "echo64-display";
+    }
     if (build_world_packages(board_name, eff_pkgs, world, world_cap) < 0)
         return e64_err(err, err_cap, "invalid package name in --packages");
     snprintf(sfn, sfn_cap, "system-%s-base.sqfs", board_name);
@@ -3361,9 +4146,7 @@ static int load_fit(const char *ws, const e64_board_t *b, const char *p, uint8_t
         *out = e64_read_file(p, len);
         return *out ? 0 : e64_err(err, cap, "cannot read %s", p);
     }
-    char fn[64];
-    snprintf(fn, sizeof(fn), "%s-612-boot-a.itb", b->name);
-    return e64_fetch_release_file(ws, fn, out, len, err, cap);
+    return e64_fetch_release_file(ws, b->boot_release_file, out, len, err, cap);
 }
 
 static int agent_probe(e64_gadget_t *g, const e64_board_t *b, const char *fser, probe_info_t *pi,
@@ -3371,8 +4154,12 @@ static int agent_probe(e64_gadget_t *g, const e64_board_t *b, const char *fser, 
     char asha[65], cmd[256], out[8192] = "";
     int rc = -1;
     e64_sha256_hex((const uint8_t *)TARGET_AGENT_SH, strlen(TARGET_AGENT_SH), asha);
-    snprintf(cmd, sizeof(cmd), "sh \"$E64_ROOT/tmp/e64-agent.sh\" probe '%s' %u '%s'",
-             b->compatible, b->tee_size, b->tee_sha256);
+    if (b->storage == E64_STORAGE_EMMC)
+        snprintf(cmd, sizeof(cmd), "sh \"$E64_ROOT/tmp/e64-agent.sh\" probe_emmc '%s'",
+                 b->compatible);
+    else
+        snprintf(cmd, sizeof(cmd), "sh \"$E64_ROOT/tmp/e64-agent.sh\" probe '%s' %u '%s'",
+                 b->compatible, b->tee_size, b->tee_sha256);
     if (e64_gadget_push(g, "/tmp/e64-agent.sh", (const uint8_t *)TARGET_AGENT_SH,
                         strlen(TARGET_AGENT_SH), asha, err, cap) < 0 ||
         e64_gadget_exec(g, cmd, 45, out, sizeof(out), &rc, err, cap) < 0 || rc != 0) {
@@ -3434,7 +4221,7 @@ static int agent_probe(e64_gadget_t *g, const e64_board_t *b, const char *fser, 
                 snprintf(pi->ssh_path, sizeof(pi->ssh_path), "%s", ln + 4);
                 pi->ssh_count = atoi(p + 1);
             }
-        } else if (!strncmp(ln, "VOL=", 4) && pi->nvols < 24) {
+        } else if (!strncmp(ln, "VOL=", 4) && pi->nvols < 32) {
             ubi_vol_t *v = &pi->vols[pi->nvols];
             int upd = 0;
             unsigned long long u = 0, c = 0;
@@ -3461,28 +4248,43 @@ static e64_gadget_t *boot_and_probe(const char *ws, const e64_board_t *b, const 
                                     e64_mock_mode_t mock, probe_info_t *pi, char *err, size_t cap) {
     char fser[64] = "";
     if (!port || !*port) {
-        uint8_t *rub = (uint8_t *)malloc(E64_UBOOT_SIZE), *rfit = (uint8_t *)malloc(flen);
-        if (!rub || !rfit || e64_load_built_firmware(ws, b, mock, NULL, rub, NULL, err, cap) < 0) {
-            free(rub);
-            free(rfit);
-            if (!err[0])
-                e64_err(err, cap, "OOM");
+        uint8_t *rfit = (uint8_t *)malloc(flen);
+        if (!rfit) {
+            e64_err(err, cap, "OOM");
             return NULL;
         }
-        int brc = skip_bl2 ? 0
-                           : ((memcmp(rub + 4, "MOCK", 4) &&
-                               e64_arm_bl2_el3_handoff(rub, E64_UBOOT_SIZE, b, err, cap) < 0)
-                                  ? -1
-                                  : e64_bl2_listen_upload(rub, E64_UBOOT_SIZE, 60, mock, err, cap));
-        free(rub);
-        if (brc < 0 ||
-            (!ram_only && e64_validate_boot_fit(fit, flen, b, true, rfit, err, cap) < 0)) {
-            free(rfit);
-            return NULL;
-        }
-        if (ram_only)
+        if (ram_only) {
+            if (e64_validate_boot_image(fit, flen, b, false, true, NULL, err, cap) < 0) {
+                free(rfit);
+                return NULL;
+            }
             memcpy(rfit, fit, flen);
-        int frc = e64_fastboot_boot_fit(b, rfit, flen, 30, mock, fser, err, cap);
+        } else if (e64_validate_boot_image(fit, flen, b, true, false, rfit, err, cap) < 0) {
+            free(rfit);
+            return NULL;
+        }
+        if (b->storage == E64_STORAGE_UBI) {
+            uint8_t *rub = (uint8_t *)malloc(E64_UBOOT_SIZE);
+            if (!rub || e64_load_built_firmware(ws, b, mock, NULL, rub, NULL, err, cap) < 0) {
+                free(rub);
+                free(rfit);
+                if (!err[0])
+                    e64_err(err, cap, "OOM");
+                return NULL;
+            }
+            int brc = skip_bl2 ? 0
+                               : ((memcmp(rub + 4, "MOCK", 4) &&
+                                   e64_arm_bl2_el3_handoff(rub, E64_UBOOT_SIZE, b, err, cap) < 0)
+                                      ? -1
+                                      : e64_bl2_listen_upload(rub, E64_UBOOT_SIZE, 60, mock, err,
+                                                              cap));
+            free(rub);
+            if (brc < 0) {
+                free(rfit);
+                return NULL;
+            }
+        }
+        int frc = e64_fastboot_boot(b, rfit, flen, 30, mock, fser, err, cap);
         free(rfit);
         if (frc < 0 || ram_only)
             return NULL;
@@ -3494,7 +4296,7 @@ static e64_gadget_t *boot_and_probe(const char *ws, const e64_board_t *b, const 
         e64_gadget_close(g);
         return NULL;
     }
-    if (!strcmp(pi->writer, "none")) {
+    if (b->storage == E64_STORAGE_UBI && !strcmp(pi->writer, "none")) {
         e64_err(err, cap, "ubiupdatevol missing on target");
         e64_gadget_close(g);
         return NULL;
@@ -3515,15 +4317,19 @@ static int run_backup(const char *ws, const e64_board_t *b, e64_gadget_t *g, con
     strftime(ts, sizeof(ts), "%Y%m%dT%H%M%SZ", gmtime(&now));
     snprintf(bdir, 1024, "%s/devices/%s/backups/%s", ws, id, ts);
     e64_mkdirs(bdir);
-    static const char *BV[] = {"uboot_a", "boot_a", "tee1", "tee2", "mcupm_a", "scp_a", NULL};
+    static const char *BV_UBI[] = {"uboot_a", "boot_a", "tee1", "tee2", "mcupm_a", "scp_a", NULL};
+    static const char *BV_EMMC[] = {"boot", "recovery", "lk", "tee1", "tee2", "misc", NULL};
+    const char *const *bv = (b->storage == E64_STORAGE_EMMC) ? BV_EMMC : BV_UBI;
     int ml = snprintf(mf, sizeof(mf), "board=%s\nserial=%s\ncreated=%s\n", b->name, id, ts);
     *ub_ok = false;
-    for (int i = 0; BV[i]; i++) {
-        const ubi_vol_t *v = find_vol(pi, BV[i]);
+    for (int i = 0; bv[i]; i++) {
+        const ubi_vol_t *v = find_vol(pi, bv[i]);
         if (!v || !v->used || v->upd)
             continue;
-        uint64_t sz =
-            (!strcmp(v->name, "uboot_a") && v->used >= E64_UBOOT_SIZE) ? E64_UBOOT_SIZE : v->used;
+        uint64_t sz = (b->storage == E64_STORAGE_UBI && !strcmp(v->name, "uboot_a") &&
+                       v->used >= E64_UBOOT_SIZE)
+                          ? E64_UBOOT_SIZE
+                          : v->used;
         char fp[1100], sha[65] = "";
         snprintf(fp, sizeof(fp), "%s/%s.orig.img", bdir, v->name);
         fprintf(stderr, "[backup] Pulling %s (%llu B)...\n", v->name, (unsigned long long)sz);
@@ -3536,13 +4342,41 @@ static int run_backup(const char *ws, const e64_board_t *b, e64_gadget_t *g, con
                 return e64_err(err, cap, "backup manifest too large");
             ml += add;
         }
-        if (!strcmp(v->name, "uboot_a"))
+        if ((b->storage == E64_STORAGE_UBI && !strcmp(v->name, "uboot_a")) ||
+            (b->storage == E64_STORAGE_EMMC && !strcmp(v->name, "boot")))
             *ub_ok = true;
     }
     snprintf(mp, sizeof(mp), "%s/manifest.txt", bdir);
     return e64_atomic_write(mp, (const uint8_t *)mf, (size_t)ml, err, cap) < 0
                ? -1
                : (fprintf(stderr, "[backup] Saved verified backup to %s\n", bdir), 0);
+}
+
+static int flash_emmc_part(e64_gadget_t *g, const probe_info_t *pi, const char *pn,
+                           const uint8_t *data, size_t len, bool allow_fw, char *err, size_t cap) {
+    const ubi_vol_t *v = find_vol(pi, pn);
+    if (!v || !len || len > v->cap)
+        return e64_err(err, cap, "partition '%s' missing or image (%zu B) exceeds capacity", pn,
+                       len);
+    char sha[65], stg[128], cmd[512], out[512] = "";
+    int rc = -1;
+    e64_sha256_hex(data, len, sha);
+    snprintf(stg, sizeof(stg), "/tmp/e64/%s.img", pn);
+    fprintf(stderr, "[flash] Writing eMMC %s (%s, %zu B)...\n", pn, v->dev, len);
+    if (e64_gadget_push(g, stg, data, len, sha, err, cap) < 0)
+        return -1;
+    snprintf(cmd, sizeof(cmd),
+             "sh \"$E64_ROOT/tmp/e64-agent.sh\" flash_emmc_part '%s' '%s' %zu '%s' %d", v->dev, stg,
+             len, sha, allow_fw ? 1 : 0);
+    if (e64_gadget_exec(g, cmd, 180, out, sizeof(out), &rc, err, cap) < 0 || rc != 0)
+        return e64_err(
+            err, cap,
+            strstr(out, "RES=ROLLED_BACK")
+                ? "eMMC %s verification failed; autonomous rollback restored original boot"
+                : "failed writing eMMC %s: %s",
+            pn, out);
+    fprintf(stderr, "[flash] Verified eMMC %s (sha256=%.12s... OK).\n", pn, sha);
+    return 0;
 }
 
 static int flash_vol(e64_gadget_t *g, const probe_info_t *pi, const char *vn, const uint8_t *data,
@@ -3638,24 +4472,116 @@ static bool write_gate(bool yes) {
     if (yes)
         return true;
     char a[32] = "";
-    ask("Type WRITE to unlock NAND flashing (anything else aborts)", NULL, false, a, sizeof(a));
+    ask("Type WRITE to unlock flash writing (anything else aborts)", NULL, false, a, sizeof(a));
     return !strcmp(a, "WRITE");
+}
+
+static bool load_crown_fpga_from_backup_dir(const char *bdir, const char *exp_sha,
+                                            uint8_t out_fw[E64_CROWN_FPGA_FW_LEN]) {
+    char p[1200];
+    size_t len = 0;
+    snprintf(p, sizeof(p), "%s/%s", bdir, E64_CROWN_FPGA_FW_NAME);
+    uint8_t *raw = e64_read_file(p, &len);
+    if (raw) {
+        bool ok = false;
+        if (len == E64_CROWN_FPGA_FW_LEN) {
+            char sha[65];
+            e64_sha256_hex(raw, len, sha);
+            if (strcmp(sha, exp_sha) == 0) {
+                memcpy(out_fw, raw, E64_CROWN_FPGA_FW_LEN);
+                ok = true;
+            }
+        }
+        free(raw);
+        if (ok)
+            return true;
+    }
+    snprintf(p, sizeof(p), "%s/boot.orig.img", bdir);
+    uint8_t *bimg = e64_read_file(p, &len);
+    if (bimg) {
+        bool ok = (e64_extract_crown_fpga(bimg, len, exp_sha, out_fw, NULL, 0) == 0);
+        free(bimg);
+        if (ok)
+            return true;
+    }
+    return false;
+}
+
+static bool find_crown_fpga_on_host(const char *bdir, const char *exp_sha,
+                                    uint8_t out_fw[E64_CROWN_FPGA_FW_LEN]) {
+    if (load_crown_fpga_from_backup_dir(bdir, exp_sha, out_fw))
+        return true;
+    /* Reinstall fallback: scan prior timestamped backup dirs under <device>/backups/ */
+    char parent[1024];
+    snprintf(parent, sizeof(parent), "%s", bdir);
+    char *sl = strrchr(parent, '/'), *bs = strrchr(parent, '\\');
+    if (bs && (!sl || bs > sl))
+        sl = bs;
+    if (!sl || sl == parent)
+        return false;
+    *sl = '\0';
+#ifdef _WIN32
+    char pat[1040];
+    snprintf(pat, sizeof(pat), "%s\\*", parent);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    bool ok = false;
+    do {
+        if (fd.cFileName[0] == '.' || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            continue;
+        char sub[1536];
+        int nw = snprintf(sub, sizeof(sub), "%s/%s", parent, fd.cFileName);
+        if (nw < 0 || (size_t)nw >= sizeof(sub))
+            continue;
+        if (load_crown_fpga_from_backup_dir(sub, exp_sha, out_fw)) {
+            ok = true;
+            break;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return ok;
+#else
+    DIR *d = opendir(parent);
+    if (!d)
+        return false;
+    bool ok = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        char sub[1536];
+        int nw = snprintf(sub, sizeof(sub), "%s/%s", parent, de->d_name);
+        if (nw < 0 || (size_t)nw >= sizeof(sub))
+            continue;
+        if (load_crown_fpga_from_backup_dir(sub, exp_sha, out_fw)) {
+            ok = true;
+            break;
+        }
+    }
+    closedir(d);
+    return ok;
+#endif
 }
 
 static int exec_install(cli_opts_t *o, bool wiz, char *err, size_t cap) {
     const e64_board_t *b = e64_find_board(o->board_arg);
     if (!b)
         return e64_err(err, cap, "unknown board '%s'", o->board_arg);
-    uint8_t *nub = (uint8_t *)malloc(E64_UBOOT_SIZE), *tee = (uint8_t *)malloc(b->tee_size),
-            *fit = NULL, *sqfs = NULL;
+    uint8_t *nub = NULL, *tee = NULL, *fit = NULL, *sqfs = NULL;
     char *skeys = NULL, wpa[1024] = "", psk[45] = "", ehost[68] = "", world[512] = "", sfn[64];
     size_t fl = 0, sl = 0;
     int ret = -1;
-    if (!nub || !tee ||
-        e64_load_built_firmware(o->ws_dir, b, o->mock, nub, NULL, tee, err, cap) < 0) {
-        if (!err[0])
-            e64_err(err, cap, "OOM");
-        goto out;
+    if (b->storage == E64_STORAGE_UBI) {
+        nub = (uint8_t *)malloc(E64_UBOOT_SIZE);
+        tee = (uint8_t *)malloc(b->tee_size);
+        if (!nub || !tee ||
+            e64_load_built_firmware(o->ws_dir, b, o->mock, nub, NULL, tee, err, cap) < 0) {
+            if (!err[0])
+                e64_err(err, cap, "OOM");
+            goto out;
+        }
     }
     if (resolve_profile_image(b->name, o->profile, o->pkgs, o->sys_path[0] != '\0', sfn,
                               sizeof(sfn), world, sizeof(world), err, cap) < 0)
@@ -3674,8 +4600,8 @@ static int exec_install(cli_opts_t *o, bool wiz, char *err, size_t cap) {
         }
     } else if (e64_fetch_release_file(o->ws_dir, sfn, &sqfs, &sl, err, cap) < 0)
         goto out;
-    if (sl < 4 || memcmp(sqfs, "hsqs", 4) || sl > E64_SYSTEM_MAX ||
-        e64_validate_boot_fit(fit, fl, b, false, NULL, err, cap) < 0) {
+    if (sl < 4 || memcmp(sqfs, "hsqs", 4) || sl > b->system_max ||
+        e64_validate_boot_image(fit, fl, b, false, false, NULL, err, cap) < 0) {
         if (!err[0])
             e64_err(err, cap, "invalid SquashFS image");
         goto out;
@@ -3732,6 +4658,145 @@ static int exec_install(cli_opts_t *o, bool wiz, char *err, size_t cap) {
                                      o->mock, &pi, err, cap);
     if (!g)
         goto out;
+    if (b->storage == E64_STORAGE_EMMC) {
+        const ubi_vol_t *vboot = find_vol(&pi, "boot"), *vsys = find_vol(&pi, "system"),
+                        *vvnd = find_vol(&pi, "vendor"), *vdata = find_vol(&pi, "userdata");
+        if (!vboot || !vsys) {
+            e64_err(err, cap, "eMMC GPT missing required 'boot' or 'system' partition");
+            e64_gadget_close(g);
+            goto out;
+        }
+        if (wiz && o->wifi_reuse && !pi.wifi_path[0]) {
+            ask("No saved Wi-Fi on /data — enter SSID (blank to skip)", NULL, false, o->wifi_ssid,
+                sizeof(o->wifi_ssid));
+            o->wifi_reuse = false;
+            if (o->wifi_ssid[0]) {
+                ask("Wi-Fi password", NULL, true, o->wifi_psk, sizeof(o->wifi_psk));
+                ask("2-letter country code", "US", false, o->wifi_cc, sizeof(o->wifi_cc));
+                if (build_wpa(o->wifi_ssid, o->wifi_psk, o->wifi_cc, wpa, sizeof(wpa)) < 0) {
+                    e64_err(err, cap, "invalid Wi-Fi");
+                    e64_gadget_close(g);
+                    goto out;
+                }
+            }
+        }
+        if ((o->wifi_reuse && !pi.wifi_path[0]) || (o->ssh_reuse && !pi.ssh_path[0])) {
+            e64_err(err, cap, "requested /data credentials not found");
+            e64_gadget_close(g);
+            goto out;
+        }
+        char bdir[1024] = "";
+        bool boot_bkp = false;
+        if (run_backup(o->ws_dir, b, g, &pi, o->dev_id, bdir, &boot_bkp, err, cap) < 0 ||
+            !boot_bkp) {
+            if (!err[0])
+                e64_err(err, cap, "verified eMMC boot partition backup required");
+            e64_gadget_close(g);
+            goto out;
+        }
+        /* Extract & verify FPGA bitstream on host from boot.orig.img (or prior backup on reinstall),
+         * push to target, then copy & verify essential MT7668 wireless firmware RO before formatting. */
+        char fpga_sha[65];
+        snprintf(fpga_sha, sizeof(fpga_sha), "%s", E64_CROWN_FPGA_FW_SHA256);
+#ifndef _WIN32
+        if (o->mock != E64_MOCK_NONE) {
+            uint8_t *tmp_fpga = (uint8_t *)malloc(E64_CROWN_FPGA_FW_LEN);
+            if (tmp_fpga) {
+                make_mock_crown_fpga(tmp_fpga, fpga_sha);
+                free(tmp_fpga);
+            }
+        }
+#endif
+        uint8_t *fpga_fw = (uint8_t *)malloc(E64_CROWN_FPGA_FW_LEN);
+        if (!fpga_fw) {
+            e64_err(err, cap, "OOM");
+            e64_gadget_close(g);
+            goto out;
+        }
+        if (find_crown_fpga_on_host(bdir, fpga_sha, fpga_fw)) {
+            char bfw[1100], rfw[128];
+            snprintf(bfw, sizeof(bfw), "%s/%s", bdir, E64_CROWN_FPGA_FW_NAME);
+            (void)e64_atomic_write(bfw, fpga_fw, E64_CROWN_FPGA_FW_LEN, NULL, 0);
+            snprintf(rfw, sizeof(rfw), "/tmp/e64/fw/%s", E64_CROWN_FPGA_FW_NAME);
+            fprintf(stderr, "[firmware] Host verified %s (sha256=%.12s...); pushing to target...\n",
+                    E64_CROWN_FPGA_FW_NAME, fpga_sha);
+            if (e64_gadget_push(g, rfw, fpga_fw, E64_CROWN_FPGA_FW_LEN, fpga_sha, err, cap) < 0) {
+                free(fpga_fw);
+                e64_gadget_close(g);
+                goto out;
+            }
+        }
+        free(fpga_fw);
+        char fwcmd[768], fwout[512] = "";
+        int fwrc = -1;
+        snprintf(fwcmd, sizeof(fwcmd),
+                 "sh \"$E64_ROOT/tmp/e64-agent.sh\" extract_fw '%s' '%s' '%s' '%s' '/tmp/e64/fw'",
+                 vsys->dev, vvnd ? vvnd->dev : "", E64_CROWN_FPGA_FW_NAME, fpga_sha);
+        fprintf(stderr, "[firmware] Extracting unit wireless firmware (read-only)...\n");
+        if (e64_gadget_exec(g, fwcmd, 60, fwout, sizeof(fwout), &fwrc, err, cap) < 0 || fwrc != 0) {
+            e64_err(err, cap, "unit firmware extraction failed: %s", fwout);
+            e64_gadget_close(g);
+            goto out;
+        }
+        fprintf(stderr, "\n=== Frozen eMMC Write Plan (%s / serial %s) ===\n", b->name,
+                pi.serial[0] ? pi.serial : "unknown");
+        fprintf(stderr, "  - system (%s) -> ext4 /store/slots/a/{boot.img,system.sqfs} + /store/fw/\n",
+                vsys->dev);
+        fprintf(stderr, "  - boot   (%s) <- %zu B Android boot.img [LAST + VERIFIED]\n", vboot->dev,
+                fl);
+        if (!write_gate(o->auto_yes)) {
+            fprintf(stderr, "Aborted (zero flash writes).\n");
+            ret = 0;
+            e64_gadget_close(g);
+            goto out;
+        }
+        char bsha[65], ssha[65];
+        e64_sha256_hex(fit, fl, bsha);
+        e64_sha256_hex(sqfs, sl, ssha);
+        if (e64_gadget_push(g, "/tmp/e64/boot.img", fit, fl, bsha, err, cap) < 0 ||
+            e64_gadget_push(g, "/tmp/e64/system.sqfs", sqfs, sl, ssha, err, cap) < 0 ||
+            push_opt(g, "/tmp/e64/wpa.conf", wpa, false, err, cap) < 0 ||
+            push_opt(g, "/tmp/e64/authorized_keys", skeys, false, err, cap) < 0 ||
+            push_opt(g, "/tmp/e64/world", world, false, err, cap) < 0 ||
+            push_opt(g, "/tmp/e64/name", o->t5_name, true, err, cap) < 0 ||
+            push_opt(g, "/tmp/e64/hostname", ehost, true, err, cap) < 0 ||
+            push_opt(g, "/tmp/e64/psk", psk, true, err, cap) < 0) {
+            e64_gadget_close(g);
+            goto out;
+        }
+        const char *wm = wpa[0] ? "new" : (o->wifi_reuse ? "reuse" : "none"),
+                   *sm = skeys ? "new" : (o->ssh_reuse ? "reuse" : "none");
+        char scmd[1024], sout[512] = "";
+        int src = -1;
+        snprintf(scmd, sizeof(scmd),
+                 "sh \"$E64_ROOT/tmp/e64-agent.sh\" seed_emmc '%s' '%s' a '/tmp/e64/boot.img' '%s' "
+                 "'/tmp/e64/system.sqfs' '%s' '/tmp/e64/fw' '%s' '%s' '%s' '%s' '%s'",
+                 vsys->dev, vdata ? vdata->dev : "", bsha, ssha, wm, pi.wifi_path, o->wifi_cc, sm,
+                 pi.ssh_path);
+        fprintf(stderr, "[store] Staging eMMC slot A + firmware + credentials...\n");
+        if (e64_gadget_exec(g, scmd, 240, sout, sizeof(sout), &src, err, cap) < 0 || src != 0) {
+            e64_err(err, cap, "eMMC store staging failed: %s", sout);
+            e64_gadget_close(g);
+            goto out;
+        }
+        char fcmd[512], fout[512] = "";
+        int frc = -1;
+        snprintf(fcmd, sizeof(fcmd),
+                 "sh \"$E64_ROOT/tmp/e64-agent.sh\" flash_emmc_part '%s' '/tmp/e64/boot.img' %zu '%s' 0",
+                 vboot->dev, fl, bsha);
+        fprintf(stderr, "[flash] Writing eMMC boot (%s, %zu B)...\n", vboot->dev, fl);
+        if (e64_gadget_exec(g, fcmd, 180, fout, sizeof(fout), &frc, err, cap) < 0 || frc != 0) {
+            e64_err(err, cap,
+                    strstr(fout, "RES=ROLLED_BACK")
+                        ? "eMMC boot verification failed; autonomous rollback restored original boot"
+                        : "failed writing eMMC boot: %s",
+                    fout);
+            e64_gadget_close(g);
+            goto out;
+        }
+        fprintf(stderr, "[flash] Verified eMMC boot (sha256=%.12s... OK).\n", bsha);
+        goto finish_install;
+    }
     if (pi.nvols == 0 || pi.ro_mode != 0) {
         e64_err(
             err, cap,
@@ -3822,6 +4887,7 @@ static int exec_install(cli_opts_t *o, bool wiz, char *err, size_t cap) {
             goto out;
         }
     }
+finish_install:
     fprintf(stderr, "\n=== Done! SSH: ssh root@%s.local ===\n",
             ehost[0] ? ehost : (pi.hostname[0] ? pi.hostname : b->name));
     if (psk[0])
@@ -3858,7 +4924,7 @@ static int exec_restore(cli_opts_t *o, char *err, size_t cap) {
     const e64_board_t *b = e64_find_board(o->board_arg);
     if (!b || !o->bkp_dir[0])
         return e64_err(err, cap, "restore requires --board and --backup <dir>");
-    char mp[1100], bser[64] = "";
+    char mp[1100], bser[64] = "", bboard[64] = "";
     snprintf(mp, sizeof(mp), "%s/manifest.txt", o->bkp_dir);
     size_t ml = 0, fl = 0;
     char *mt = (char *)e64_read_file(mp, &ml);
@@ -3885,7 +4951,9 @@ static int exec_restore(cli_opts_t *o, char *err, size_t cap) {
     char *sv = NULL;
     for (char *ln = strtok_r(mt, "\r\n", &sv); ln; ln = strtok_r(NULL, "\r\n", &sv)) {
         unsigned long long sz = 0;
-        if (!strncmp(ln, "serial=", 7))
+        if (!strncmp(ln, "board=", 6))
+            snprintf(bboard, sizeof(bboard), "%s", ln + 6);
+        else if (!strncmp(ln, "serial=", 7))
             snprintf(bser, sizeof(bser), "%s", ln + 7);
         else if (!strncmp(ln, "vol=", 4) && ne < 16 &&
                  sscanf(ln + 4, "%31[^|]|%63[^|]|%llu|%64s", e[ne].vol, e[ne].file, &sz,
@@ -3893,15 +4961,29 @@ static int exec_restore(cli_opts_t *o, char *err, size_t cap) {
             e[ne++].sz = sz;
     }
     free(mt);
+    if ((bboard[0] && strcmp(bboard, b->name) != 0) ||
+        (!bboard[0] && b->storage == E64_STORAGE_EMMC)) {
+        e64_gadget_close(g);
+        return e64_err(err, cap, "refusing cross-board restore (manifest board '%s' != '%s')",
+                       bboard[0] ? bboard : "missing", b->name);
+    }
     if (bser[0] && pi.serial[0] && strcmp(bser, pi.serial)) {
         e64_gadget_close(g);
         return e64_err(err, cap, "refusing cross-serial restore (%s != %s)", bser, pi.serial);
     }
-    const char *want = o->vols_csv[0] ? o->vols_csv : "boot_a,system_a,uboot_a";
+    const char *want = o->vols_csv[0]
+                           ? o->vols_csv
+                           : (b->storage == E64_STORAGE_EMMC ? "boot,recovery"
+                                                             : "boot_a,system_a,uboot_a");
+    const char *fw_list =
+        b->storage == E64_STORAGE_EMMC
+            ? "lk,lk2,tee1,tee2,kb,dkb,seccfg,proinfo,nvram,preloader,mmcblk0,mmcblk0boot0,"
+              "mmcblk0boot1"
+            : "tee1,tee2,mcupm_a,scp_a";
     for (int i = 0; i < ne; i++) {
         if (!csv_has(want, e[i].vol))
             continue;
-        if (csv_has("tee1,tee2,mcupm_a,scp_a", e[i].vol) && !o->allow_fw) {
+        if (csv_has(fw_list, e[i].vol) && !o->allow_fw) {
             e64_gadget_close(g);
             return e64_err(err, cap, "refusing firmware restore of '%s' without --allow-firmware",
                            e[i].vol);
@@ -3932,8 +5014,9 @@ static int exec_restore(cli_opts_t *o, char *err, size_t cap) {
             return e64_err(err, cap, "missing %s", fp);
         }
         e64_sha256_hex(bd, bl, act);
-        int frc = strcmp(act, e[i].sha)
-                      ? e64_err(err, cap, "corrupt %s", fp)
+        int frc = strcmp(act, e[i].sha) ? e64_err(err, cap, "corrupt %s", fp)
+                  : b->storage == E64_STORAGE_EMMC
+                      ? flash_emmc_part(g, &pi, e[i].vol, bd, bl, o->allow_fw, err, cap)
                       : flash_vol(g, &pi, e[i].vol, bd, bl, !strcmp(e[i].vol, "uboot_a"), err, cap);
         free(bd);
         if (frc < 0) {
@@ -4003,7 +5086,7 @@ static int exec_migrate(cli_opts_t *o, char *err, size_t cap) {
     } else if (e64_fetch_release_file(o->ws_dir, sfn, &sqfs, &sl, err, cap) < 0)
         goto out;
     if (sl < 4 || memcmp(sqfs, SQFS_MAGIC, 4) || sl > E64_SYSTEM_MAX ||
-        e64_validate_boot_fit(fit, fl, b, false, NULL, err, cap) < 0) {
+        e64_validate_boot_fit(fit, fl, b, false, false, NULL, err, cap) < 0) {
         if (!err[0])
             e64_err(err, cap, "invalid SquashFS image");
         goto out;
@@ -4208,9 +5291,12 @@ static int run_wizard(cli_opts_t *o, char *err, size_t cap) {
     fprintf(stderr, "=== echo64 Guided Flasher v" E64_VERSION " ===\n");
     ask("Workspace directory", o->ws_dir, false, o->ws_dir, sizeof(o->ws_dir));
     e64_mkdirs(o->ws_dir);
-    ask("Board (1 = cannoli Echo Dot 5, 2 = churro Echo Pop)", "1", false, a, sizeof(a));
+    ask("Board (1 = cannoli Echo Dot 5, 2 = churro Echo Pop, 3 = crown Echo Show 8)", "1", false, a,
+        sizeof(a));
     snprintf(o->board_arg, sizeof(o->board_arg), "%s",
-             (a[0] == '2' || !strcmp(a, "churro")) ? "churro" : "cannoli");
+             (a[0] == '2' || !strcmp(a, "churro"))  ? "churro"
+             : (a[0] == '3' || !strcmp(a, "crown")) ? "crown"
+                                                    : "cannoli");
     ask("Action (1 = Install USB, 2 = Backup, 3 = Restore, 4 = Rescue Shell, 5 = RAM-Boot, "
         "6 = Migrate 32-bit TECHO5 over SSH)",
         "1", false, a, sizeof(a));
@@ -4332,8 +5418,8 @@ int main(int argc, char **argv) {
             puts("Usage: echo64 [--dir DIR] [--mock] [--skip-bl2] [--attach-console PORT]\n"
                  "              [prep | install | migrate <root@host> | backup | restore | "
                  "rescue | ramboot | setup-linux]\n"
-                 "              [--board cannoli|churro] [--profile base|full] [--boot FIT] "
-                 "[--system SQFS]\n"
+                 "              [--board cannoli|churro|crown] [--profile base|full|display] "
+                 "[--boot IMG] [--system SQFS]\n"
                  "              [-i KEY] [-p PORT] [--ubiblock BIN] [--dry-run] [--yes] [--reboot]");
             return 0;
         }
@@ -4402,12 +5488,21 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: unknown board '%s'\n", ba);
             return 1;
         }
-        for (int i = 0; i < 2; i++)
-            if ((!strcmp(ba, "all") || !strcmp(ba, E64_BOARDS[i].name)) &&
-                e64_prep_board_firmware(o.ws_dir, &E64_BOARDS[i], err, sizeof(err)) < 0) {
+        for (size_t i = 0; i < E64_NUM_BOARDS; i++) {
+            if (strcmp(ba, "all") && strcmp(ba, E64_BOARDS[i].name))
+                continue;
+            if (E64_BOARDS[i].storage != E64_STORAGE_UBI) {
+                if (!strcmp(ba, E64_BOARDS[i].name))
+                    fprintf(stderr,
+                            "[prep] %s uses unlocked LK Fastboot (no 8349 U-Boot prep needed).\n",
+                            E64_BOARDS[i].name);
+                continue;
+            }
+            if (e64_prep_board_firmware(o.ws_dir, &E64_BOARDS[i], err, sizeof(err)) < 0) {
                 fprintf(stderr, "error: %s\n", err);
                 return 1;
             }
+        }
         return 0;
     }
     if (!strcmp(o.cmd, "install")) {
@@ -4437,7 +5532,7 @@ int main(int argc, char **argv) {
     }
     const e64_board_t *b = e64_find_board(o.board_arg);
     if (!b) {
-        fprintf(stderr, "error: %s requires --board cannoli|churro\n", o.cmd);
+        fprintf(stderr, "error: %s requires --board cannoli|churro|crown\n", o.cmd);
         return 1;
     }
     uint8_t *fit = NULL;
