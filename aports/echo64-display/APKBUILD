@@ -1,0 +1,46 @@
+# Maintainer: Louis <louis@dnge.de>
+pkgname=echo64-display
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="Direct DRM/KMS + Panfrost GPU graphics runtime and fallback status splash for echo64 display boards"
+url="https://github.com/b0bs0n/echo64"
+arch="aarch64"
+license="GPL-2.0-only"
+depends="
+	libdrm
+	libinput
+	mesa-dri-gallium
+	mesa-egl
+	mesa-gbm
+	mesa-gles
+	ttf-dejavu
+"
+makedepends="gcc libdrm-dev musl-dev"
+source="
+	echo64-splash.c
+	test_echo64_splash.c
+	25-echo64-splash.conf
+"
+
+build() {
+	mkdir -p "$builddir"
+	cc -std=c11 -Wall -Wextra -Werror -march=armv8-a -mtune=cortex-a55 -O2 \
+		-I/usr/include/libdrm \
+		-o "$builddir/echo64-splash" \
+		"$srcdir/echo64-splash.c" \
+		-ldrm -lm
+	cc -std=c11 -Wall -Wextra -Werror -march=armv8-a -mtune=cortex-a55 -O2 \
+		-o "$builddir/test_echo64_splash" \
+		"$srcdir/test_echo64_splash.c" \
+		-lm
+}
+
+check() {
+	"$builddir/test_echo64_splash"
+}
+
+package() {
+	install -Dm755 "$builddir/echo64-splash" "$pkgdir/usr/sbin/echo64-splash"
+	install -Dm644 "$srcdir/25-echo64-splash.conf" \
+		"$pkgdir/etc/echo64/services.d/25-echo64-splash.conf"
+}

@@ -39,10 +39,10 @@ check() {
 	# Run heavy CPU tests first, then timing-sensitive e2e sequentially so
 	# abuild's MAKEFLAGS=-j$JOBS cannot starve e2e sleeps.
 	make -C "$builddir" SAN="" \
-		CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 -Wno-stringop-overflow -Wno-stringop-overread" \
+		CFLAGS="-march=armv8-a -mtune=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 -Wno-stringop-overflow -Wno-stringop-overread" \
 		test-unit golden test-release-math
 	make -C "$builddir" -j1 SAN="" \
-		CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 -Wno-stringop-overflow -Wno-stringop-overread" \
+		CFLAGS="-march=armv8-a -mtune=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2 -Wno-stringop-overflow -Wno-stringop-overread" \
 		test-e2e-release
 }
 

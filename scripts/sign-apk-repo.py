@@ -135,12 +135,24 @@ def verify_echo64_keys_apk(apks: list[Path], expected_keys_dir: Path) -> None:
     print(f"[sign] Verified {key_apks[0].name} embeds exact keys: {', '.join(sorted(packaged))}")
 
 
+def _safe_tar_path(raw_name: str, apk_path: Path) -> str:
+    norm = raw_name.removeprefix("./")
+    if norm.startswith("/") or ".." in Path(norm).parts:
+        raise ValueError(f"{apk_path}: unsafe tar path: {raw_name}")
+    return norm
+
+
 def verify_echo64_boot_apks(apks: list[Path], expected_boot_dir: Path) -> None:
-    for board in ("cannoli", "churro"):
-        expected_fit = expected_boot_dir / f"{board}-612-boot-a.itb"
-        if not expected_fit.is_file():
-            raise ValueError(f"expected boot FIT missing: {expected_fit}")
-        expected_bytes = expected_fit.read_bytes()
+    specs = (
+        ("cannoli", "cannoli-618-boot-a.itb", "usr/share/echo64/boot.itb"),
+        ("churro", "churro-618-boot-a.itb", "usr/share/echo64/boot.itb"),
+        ("crown", "crown-618-boot.img", "usr/share/echo64/boot.img"),
+    )
+    for board, fname, inner_path in specs:
+        expected_img = expected_boot_dir / fname
+        if not expected_img.is_file():
+            raise ValueError(f"expected boot image missing: {expected_img}")
+        expected_bytes = expected_img.read_bytes()
 
         prefix = f"echo64-boot-{board}-"
         boot_apks = [p for p in apks if p.name.startswith(prefix)]
@@ -150,24 +162,70 @@ def verify_echo64_boot_apks(apks: list[Path], expected_boot_dir: Path) -> None:
         (_, ctrl_tar), (_, data_tar) = apk_streams(boot_apks[0])
         _reject_apk_scripts(boot_apks[0], ctrl_tar)
 
-        packaged_fit: bytes | None = None
+        packaged_img: bytes | None = None
+        seen: set[str] = set()
         with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as tf:
             for member in tf.getmembers():
-                norm = member.name.removeprefix("./")
+                norm = _safe_tar_path(member.name, boot_apks[0])
                 if member.isdir():
                     continue
-                if norm == "usr/share/echo64/boot.itb" and member.isfile():
+                if norm in seen:
+                    raise ValueError(f"{boot_apks[0]}: duplicate entry in boot apk: {norm}")
+                seen.add(norm)
+                if norm == inner_path and member.isfile():
                     fobj = tf.extractfile(member)
                     assert fobj is not None
-                    packaged_fit = fobj.read()
+                    packaged_img = fobj.read()
                 else:
                     raise ValueError(f"{boot_apks[0]}: unexpected entry in boot apk: {norm}")
 
-        if packaged_fit != expected_bytes:
+        if packaged_img != expected_bytes:
             raise ValueError(
-                f"{boot_apks[0]}: usr/share/echo64/boot.itb does not match {expected_fit} byte-for-byte!"
+                f"{boot_apks[0]}: {inner_path} does not match {expected_img} byte-for-byte!"
             )
-        print(f"[sign] Verified {boot_apks[0].name} matches {expected_fit.name} ({len(expected_bytes)} B)")
+        print(f"[sign] Verified {boot_apks[0].name} matches {expected_img.name} ({len(expected_bytes)} B)")
+
+    # Verify echo64-modules-crown matches crown-618-modules.tar.gz byte-for-byte when present.
+    mod_tar = expected_boot_dir / "crown-618-modules.tar.gz"
+    if not mod_tar.is_file():
+        raise ValueError(f"expected crown modules tarball missing: {mod_tar}")
+    expected_mods: dict[str, bytes] = {}
+    with tarfile.open(mod_tar, mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if member.isdir():
+                continue
+            norm = _safe_tar_path(member.name, mod_tar)
+            if not member.isfile() or not norm.startswith("lib/modules/") or not norm.endswith(".ko"):
+                raise ValueError(f"{mod_tar}: unexpected module tarball entry: {norm}")
+            fobj = tf.extractfile(member)
+            assert fobj is not None
+            expected_mods[norm] = fobj.read()
+    if not expected_mods:
+        raise ValueError(f"{mod_tar}: contains zero .ko modules")
+
+    mod_apks = [p for p in apks if p.name.startswith("echo64-modules-crown-")]
+    if len(mod_apks) != 1:
+        raise ValueError(f"expected exactly 1 echo64-modules-crown-*.apk, found {len(mod_apks)}: {mod_apks}")
+    (_, ctrl_tar), (_, data_tar) = apk_streams(mod_apks[0])
+    _reject_apk_scripts(mod_apks[0], ctrl_tar)
+    packaged_mods: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.isdir():
+                continue
+            norm = _safe_tar_path(member.name, mod_apks[0])
+            if norm in packaged_mods:
+                raise ValueError(f"{mod_apks[0]}: duplicate entry: {norm}")
+            if not member.isfile() or not norm.startswith("lib/modules/") or not norm.endswith(".ko"):
+                raise ValueError(f"{mod_apks[0]}: unexpected entry in modules apk: {norm}")
+            fobj = tf.extractfile(member)
+            assert fobj is not None
+            packaged_mods[norm] = fobj.read()
+    if packaged_mods != expected_mods:
+        raise ValueError(
+            f"{mod_apks[0]}: packaged modules ({sorted(packaged_mods)}) do not match {mod_tar} ({sorted(expected_mods)})!"
+        )
+    print(f"[sign] Verified {mod_apks[0].name} matches {mod_tar.name} ({len(expected_mods)} modules)")
 
 
 def main() -> int:
@@ -177,7 +235,7 @@ def main() -> int:
     ap.add_argument("--pubkey-name", required=True, help="Public key basename under /etc/apk/keys/ (e.g. echo64-2026.rsa.pub)")
     ap.add_argument("--arch", default="aarch64", help="Target Alpine arch (default: aarch64)")
     ap.add_argument("--verify-keys-dir", default="", help="Optional dir of committed *.pub keys that echo64-keys-*.apk must match byte-for-byte before signing")
-    ap.add_argument("--verify-boot-dir", default="", help="Optional dir containing <board>-612-boot-a.itb that echo64-boot-<board>-*.apk must match byte-for-byte before signing")
+    ap.add_argument("--verify-boot-dir", default="", help="Optional dir containing Linux 6.18 boot images that echo64-boot-<board>-*.apk must match byte-for-byte before signing")
     args = ap.parse_args()
 
     repo_dir = Path(args.repo_dir)

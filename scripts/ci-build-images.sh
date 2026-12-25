@@ -21,10 +21,11 @@ docker run --rm \
 	-e TRUST_KEYS_DIR="$trust_keys_dir" \
 	"$ALPINE_IMAGE" \
 	sh -ec '
-		for board in cannoli churro; do
+		for board in cannoli churro crown; do
 			for profile in base; do
 				TARGET_DEVICE="$board" PROFILE="$profile" /work/scripts/build-image-from-apk.sh
 			done
 		done
+		TARGET_DEVICE="crown" PROFILE="display" /work/scripts/build-image-from-apk.sh
 	'
 ls -lh out/system-*.sqfs

@@ -1,6 +1,6 @@
 # Maintainer: Louis <louis@dnge.de>
 pkgname=echo64-dsp
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=0
 pkgdesc="ARMv8 NEON ALSA extplug playback DSP tools and plugins for echo64"
 url="https://github.com/b0bs0n/echo64"
@@ -8,7 +8,7 @@ arch="aarch64"
 license="GPL-2.0-only"
 depends="alsa-plugins"
 makedepends="gcc musl-dev alsa-lib-dev binutils make"
-subpackages="$pkgname-cannoli $pkgname-churro"
+subpackages="$pkgname-cannoli $pkgname-churro $pkgname-crown"
 options="!fhs"
 
 _src_root() {
@@ -28,7 +28,7 @@ build() {
 check() {
 	cd "$builddir"
 	local board
-	for board in cannoli churro; do
+	for board in cannoli churro crown; do
 		local so="libasound_module_pcm_${board}_dsp.so"
 		nm -D --defined-only "$so" | grep -q "_snd_pcm_${board}_dsp_open"
 		nm -D --defined-only "$so" | grep -q "__snd_pcm_${board}_dsp_open_dlsym_pcm_001"
@@ -38,7 +38,7 @@ check() {
 		fi
 	done
 	# FP_POLICY (-ffp-contract=off) is forced by the Makefile; golden asserts NEON == scalar.
-	make -C "$builddir" SAN="" CFLAGS="-mcpu=cortex-a55 -std=c11 -Wall -Wextra -Werror -O2" test golden
+	make -C "$builddir" SAN="" CFLAGS="-march=armv8-a -std=c11 -Wall -Wextra -Werror -O2" test golden
 }
 
 package() {
@@ -52,7 +52,7 @@ package() {
 
 cannoli() {
 	pkgdesc="Echo Dot 5th Gen (cannoli) 96 kHz NEON playback DSP plugin"
-	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-churro"
+	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-churro !echo64-dsp-crown"
 
 	install -Dm755 "$builddir/libasound_module_pcm_cannoli_dsp.so" \
 		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_cannoli_dsp.so"
@@ -62,10 +62,20 @@ cannoli() {
 
 churro() {
 	pkgdesc="Echo Pop 1st Gen (churro) 48 kHz NEON playback DSP plugin"
-	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-cannoli"
+	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-cannoli !echo64-dsp-crown"
 
 	install -Dm755 "$builddir/libasound_module_pcm_churro_dsp.so" \
 		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_churro_dsp.so"
 	install -Dm644 "$builddir/alsa/churro.conf" \
+		"$subpkgdir/etc/alsa/conf.d/40-echo64-dsp.conf"
+}
+
+crown() {
+	pkgdesc="Echo Show 8 1st Gen (crown) 48 kHz stereo NEON playback DSP plugin"
+	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-cannoli !echo64-dsp-churro"
+
+	install -Dm755 "$builddir/libasound_module_pcm_crown_dsp.so" \
+		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_crown_dsp.so"
+	install -Dm644 "$builddir/alsa/crown.conf" \
 		"$subpkgdir/etc/alsa/conf.d/40-echo64-dsp.conf"
 }

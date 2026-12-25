@@ -1,30 +1,44 @@
 # Maintainer: Louis <louis@dnge.de>
 pkgname=echo64-board
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=0
-pkgdesc="Board profiles and unified ALSA routing for echo64 MT8519 smart speakers"
+pkgdesc="Board profiles and unified ALSA routing for echo64 smart speakers and displays"
 url="https://github.com/b0bs0n/echo64"
 arch="noarch"
 license="GPL-2.0-only"
 options="!check !tracedeps"
-source="50-echo64.conf"
+source="
+	50-echo64.conf
+	05-crown-wireless.sh
+	06-crown-audio.sh
+"
 install="
 	$pkgname-cannoli.post-install
 	$pkgname-churro.post-install
+	$pkgname-crown.post-install
 "
 subpackages="
 	$pkgname-cannoli
 	$pkgname-churro
+	$pkgname-crown
 "
 
 package() {
-	# Meta parent package; install echo64-board-cannoli or echo64-board-churro.
+	# Meta parent package; install echo64-board-{cannoli,churro,crown}.
 	mkdir -p "$pkgdir"
 }
 
 cannoli() {
 	pkgdesc="Echo Dot 5th Gen (cannoli) board profile for echo64"
-	depends="echo64-base echo64-dsp-cannoli echo64-mic !echo64-board-churro"
+	depends="
+		echo64-base
+		echo64-dsp-cannoli
+		echo64-firmware-mt7663
+		echo64-mic
+		mtd-utils-ubi
+		!echo64-board-churro
+		!echo64-board-crown
+	"
 
 	mkdir -p "$subpkgdir/etc"
 	echo "cannoli" > "$subpkgdir/etc/echo64-board"
@@ -34,10 +48,40 @@ cannoli() {
 
 churro() {
 	pkgdesc="Echo Pop 1st Gen (churro) board profile for echo64"
-	depends="echo64-base echo64-dsp-churro echo64-mic !echo64-board-cannoli"
+	depends="
+		echo64-base
+		echo64-dsp-churro
+		echo64-firmware-mt7663
+		echo64-mic
+		mtd-utils-ubi
+		!echo64-board-cannoli
+		!echo64-board-crown
+	"
 
 	mkdir -p "$subpkgdir/etc"
 	echo "churro" > "$subpkgdir/etc/echo64-board"
 	install -Dm644 "$srcdir/50-echo64.conf" \
 		"$subpkgdir/etc/alsa/conf.d/50-echo64.conf"
+}
+
+crown() {
+	pkgdesc="Echo Show 8 1st Gen (crown) board profile for echo64"
+	depends="
+		alsa-utils
+		echo64-base
+		echo64-dsp-crown
+		echo64-mic
+		echo64-modules-crown
+		!echo64-board-cannoli
+		!echo64-board-churro
+	"
+
+	mkdir -p "$subpkgdir/etc"
+	echo "crown" > "$subpkgdir/etc/echo64-board"
+	install -Dm644 "$srcdir/50-echo64.conf" \
+		"$subpkgdir/etc/alsa/conf.d/50-echo64.conf"
+	install -Dm755 "$srcdir/05-crown-wireless.sh" \
+		"$subpkgdir/etc/echo64/services.d/05-crown-wireless.sh"
+	install -Dm755 "$srcdir/06-crown-audio.sh" \
+		"$subpkgdir/etc/echo64/services.d/06-crown-audio.sh"
 }

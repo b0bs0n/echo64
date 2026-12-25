@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#define ECHO64_SPLASH_UNIT_TEST 1
+#include "echo64-splash.c"
+
+#include <assert.h>
+
+static void test_rotation_and_render(void)
+{
+	/* Portrait 800x1280 physical buffer rotated 90 deg -> 1280x800 landscape. */
+	const uint32_t pw = 800u, ph = 1280u;
+	uint32_t *buf = calloc((size_t)pw * ph, sizeof(uint32_t));
+	assert(buf != NULL);
+
+	splash_fb_t fb = {
+		.px = buf,
+		.phys_w = pw,
+		.phys_h = ph,
+		.stride_px = pw,
+		.rotate_deg = 90,
+	};
+	assert(splash_logical_w(&fb) == 1280u);
+	assert(splash_logical_h(&fb) == 800u);
+
+	splash_info_t info = {
+		.board = "crown",
+		.slot = "_a",
+		.kernel = "6.18.56",
+		.ip = "192.0.2.10 (wlan0)",
+		.status = "Ready (waiting for display client)",
+	};
+	splash_render(&fb, &info);
+
+	/* Verify non-uniform output: background, card, accent bar, and rendered text pixels. */
+	size_t fg_hits = 0, accent_hits = 0, card_hits = 0;
+	for (size_t i = 0; i < (size_t)pw * ph; i++) {
+		if (buf[i] == 0x00F1F5F9u)
+			fg_hits++;
+		else if (buf[i] == 0x0038BDF8u)
+			accent_hits++;
+		else if (buf[i] == 0x0018202Au)
+			card_hits++;
+	}
+	assert(fg_hits > 5000u);
+	assert(accent_hits > 4000u);
+	assert(card_hits > 100000u);
+
+	/* Out-of-bounds draws must clip safely without memory errors under ASan. */
+	splash_put_px(&fb, 9999u, 9999u, 0x00FFFFFFu);
+	splash_draw_text(&fb, 1260u, 790u, "CLIP_TEST_OVERFLOW", 4u, 0x00FFFFFFu);
+
+	free(buf);
+}
+
+static void test_als_curve(void)
+{
+	assert(splash_als_to_backlight(0, 0) == 0u);
+	/* Missing ALS falls back to safe mid-brightness and stays >= 1 even for max=1. */
+	uint32_t def = splash_als_to_backlight(-1, 1023u);
+	assert(def >= 500u && def <= 600u);
+	assert(splash_als_to_backlight(-1, 1u) == 1u);
+	assert(splash_als_to_backlight(-1, 100000000u) == 55000000u);
+
+	assert(splash_parse_rotate("0") == 0);
+	assert(splash_parse_rotate("90") == 90);
+	assert(splash_parse_rotate("180") == 180);
+	assert(splash_parse_rotate("270") == 270);
+	assert(splash_parse_rotate("45") == 90);
+	assert(splash_parse_rotate("bogus") == 90);
+
+	/* Dark room stays readable (>= 8% floor), monotonically rises to 100%. */
+	uint32_t prev = 0u;
+	const int samples[] = {0, 1, 10, 50, 200, 1000, 4096, 20000};
+	for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {
+		uint32_t v = splash_als_to_backlight(samples[i], 1023u);
+		assert(v >= 81u && v <= 1023u);
+		assert(v >= prev);
+		prev = v;
+	}
+	assert(prev == 1023u);
+}
+
+int main(void)
+{
+	test_rotation_and_render();
+	test_als_curve();
+	printf("test_echo64_splash: ALL PASSED\n");
+	return 0;
+}

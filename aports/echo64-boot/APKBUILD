@@ -1,14 +1,16 @@
 # Maintainer: Louis <louis@dnge.de>
 pkgname=echo64-boot
-pkgver=6.12.120
+pkgver=6.18.56
 pkgrel=0
-pkgdesc="Signed Linux 6.12 boot FIT images for echo64-ota (staged by --with-boot, not installed in rootfs)"
+pkgdesc="Signed Linux 6.18 boot images and board kernel modules for echo64"
 url="https://github.com/b0bs0n/echo64"
 arch="aarch64"
 license="GPL-2.0-only"
 subpackages="
 	$pkgname-cannoli
 	$pkgname-churro
+	$pkgname-crown
+	echo64-modules-crown:modules_crown
 "
 options="!check !strip !tracedeps"
 
@@ -30,20 +32,49 @@ _verify_fit() {
 	}
 }
 
+_verify_aboot() {
+	local img="$1"
+	local max_bytes=$((16 * 1024 * 1024))
+	[ -f "$img" ] || { error "missing Android boot image: $img"; return 1; }
+	local magic sz
+	magic="$(dd if="$img" bs=1 count=8 2>/dev/null)"
+	[ "$magic" = "ANDROID!" ] || { error "$img has bad Android boot magic"; return 1; }
+	sz="$(stat -c '%s' "$img")"
+	[ "$sz" -gt 2048 ] && [ "$sz" -le "$max_bytes" ] || {
+		error "$img ($sz B) exceeds 16 MiB boot partition limit ($max_bytes B)"
+		return 1
+	}
+}
+
 package() {
 	mkdir -p "$pkgdir"
 }
 
 cannoli() {
-	pkgdesc="Echo Dot 5th Gen (cannoli) Linux 6.12 boot FIT image"
-	local img="$(_boot_dir)/cannoli-612-boot-a.itb"
+	pkgdesc="Echo Dot 5th Gen (cannoli) Linux 6.18 boot FIT image"
+	local img="$(_boot_dir)/cannoli-618-boot-a.itb"
 	_verify_fit "$img"
 	install -Dm644 "$img" "$subpkgdir/usr/share/echo64/boot.itb"
 }
 
 churro() {
-	pkgdesc="Echo Pop 1st Gen (churro) Linux 6.12 boot FIT image"
-	local img="$(_boot_dir)/churro-612-boot-a.itb"
+	pkgdesc="Echo Pop 1st Gen (churro) Linux 6.18 boot FIT image"
+	local img="$(_boot_dir)/churro-618-boot-a.itb"
 	_verify_fit "$img"
 	install -Dm644 "$img" "$subpkgdir/usr/share/echo64/boot.itb"
+}
+
+crown() {
+	pkgdesc="Echo Show 8 1st Gen (crown) Linux 6.18 Android boot image"
+	local img="$(_boot_dir)/crown-618-boot.img"
+	_verify_aboot "$img"
+	install -Dm644 "$img" "$subpkgdir/usr/share/echo64/boot.img"
+}
+
+modules_crown() {
+	pkgdesc="Echo Show 8 1st Gen (crown) Linux 6.18 wireless kernel modules"
+	local mod_tar="$(_boot_dir)/crown-618-modules.tar.gz"
+	[ -f "$mod_tar" ] || { error "missing crown modules tarball: $mod_tar"; return 1; }
+	mkdir -p "$subpkgdir"
+	tar -xzf "$mod_tar" -C "$subpkgdir"
 }

@@ -104,12 +104,33 @@ class TestApkStreams(unittest.TestCase):
     def test_verify_boot_apks(self) -> None:
         apks = []
         for board in ("cannoli", "churro"):
-            (self.dir / f"{board}-612-boot-a.itb").write_bytes(board.encode())
+            (self.dir / f"{board}-618-boot-a.itb").write_bytes(board.encode())
             apks.append(self.apk(f"echo64-boot-{board}-1-r0.apk", CTRL, tar_gz({"usr/share/echo64/boot.itb": board.encode()})))
+        (self.dir / "crown-618-boot.img").write_bytes(b"crown")
+        (self.dir / "crown-618-modules.tar.gz").write_bytes(
+            tar_gz({"lib/modules/6.18.56/extra/btmtksdio.ko": b"kmod"})
+        )
+        apks.append(self.apk("echo64-boot-crown-1-r0.apk", CTRL, tar_gz({"usr/share/echo64/boot.img": b"crown"})))
+        apks.append(
+            self.apk(
+                "echo64-modules-crown-1-r0.apk",
+                CTRL,
+                tar_gz({"lib/modules/6.18.56/extra/btmtksdio.ko": b"kmod"}),
+            )
+        )
         sign.verify_echo64_boot_apks(apks, self.dir)
 
         apks[1].write_bytes(CTRL + tar_gz({"usr/share/echo64/boot.itb": b"churro", "etc/x": b""}))
         with self.assertRaisesRegex(ValueError, "unexpected entry"):
+            sign.verify_echo64_boot_apks(apks, self.dir)
+
+        apks[1].write_bytes(CTRL + tar_gz({"usr/share/echo64/boot.itb": b"churro"}))
+        apks[3].write_bytes(CTRL + tar_gz({"lib/modules/6.18.56/extra/btmtksdio.ko": b"tampered"}))
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            sign.verify_echo64_boot_apks(apks, self.dir)
+
+        apks[3].write_bytes(CTRL + tar_gz({"lib/modules/../../etc/evil.ko": b"kmod"}))
+        with self.assertRaisesRegex(ValueError, "unsafe tar path"):
             sign.verify_echo64_boot_apks(apks, self.dir)
 
 

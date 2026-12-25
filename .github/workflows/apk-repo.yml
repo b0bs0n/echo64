@@ -10,12 +10,15 @@ on:
       - "dts/**"
       - "keys/**"
       - "mic/**"
-      - "patches/mt8519-612/**"
+      - "patches/mt8519-618/**"
+      - "patches/mt8163-618/**"
+      - "patches/mt7668-618/**"
       - "flasher/echo64_boards.h"
       - "scripts/build-aports.sh"
       - "scripts/build-boot-fit.sh"
       - "scripts/build-image-from-apk.sh"
       - "scripts/ci-build-images.sh"
+      - "scripts/pack-android-boot.py"
       - "scripts/reboot-bootloader-arm64.S"
       - "scripts/sign-apk-repo.py"
       - "scripts/stage1-init.sh"
@@ -28,12 +31,15 @@ on:
       - "dts/**"
       - "keys/**"
       - "mic/**"
-      - "patches/mt8519-612/**"
+      - "patches/mt8519-618/**"
+      - "patches/mt8163-618/**"
+      - "patches/mt7668-618/**"
       - "flasher/echo64_boards.h"
       - "scripts/build-aports.sh"
       - "scripts/build-boot-fit.sh"
       - "scripts/build-image-from-apk.sh"
       - "scripts/ci-build-images.sh"
+      - "scripts/pack-android-boot.py"
       - "scripts/reboot-bootloader-arm64.S"
       - "scripts/sign-apk-repo.py"
       - "scripts/stage1-init.sh"
@@ -57,36 +63,38 @@ env:
   ALPINE_BRANCH: v3.25
   ALPINE_IMAGE: "docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
   APK_KEY_NAME: echo64-2026.rsa.pub
-  BOOT_CACHE_REV: v1
+  BOOT_CACHE_REV: v2
 
 jobs:
-  # Job 1: Build reproducible Linux 6.12 boot FIT images (cannoli & churro), ZERO access to secrets.
+  # Job 1: Build reproducible Linux 6.18 boot images (cannoli, churro, crown), ZERO access to secrets.
   build-boot:
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout echo64
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Cache built boot FIT images for unchanged kernel/DTS/initramfs
+      - name: Cache built boot images for unchanged kernel/DTS/initramfs
         id: boot-cache
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
-            out/cannoli-612-boot-a.itb
-            out/churro-612-boot-a.itb
-          key: boot-fits-${{ env.BOOT_CACHE_REV }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ALPINE_IMAGE }}-${{ hashFiles('patches/mt8519-612/**', 'configs/**', 'dts/**', 'scripts/build-boot-fit.sh', 'scripts/stage1-init.sh', 'scripts/reboot-bootloader-arm64.S') }}
+            out/cannoli-618-boot-a.itb
+            out/churro-618-boot-a.itb
+            out/crown-618-boot.img
+            out/crown-618-modules.tar.gz
+          key: boot-imgs-${{ env.BOOT_CACHE_REV }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ALPINE_IMAGE }}-${{ hashFiles('patches/mt8519-618/**', 'patches/mt8163-618/**', 'configs/**', 'dts/**', 'scripts/build-boot-fit.sh', 'scripts/pack-android-boot.py', 'scripts/stage1-init.sh', 'scripts/reboot-bootloader-arm64.S') }}
 
-      - name: Cache upstream kernel tarball & MT7663 firmware (only on FIT cache miss; SHA-256 verified)
+      - name: Cache upstream kernel tarball & MT7663 firmware (only on cache miss; SHA-256 verified)
         if: steps.boot-cache.outputs.cache-hit != 'true'
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: |
-            work/boot-cache/linux-6.12.120.tar.xz
+            work/boot-cache/linux-6.18.56.tar.xz
             work/boot-cache/mt7663pr2h-20250917.bin
             work/boot-cache/mt7663_n9_v3-20250917.bin
-          key: boot-sources-6.12.120-fw20250917-v1
+          key: boot-sources-6.18.56-fw20250917-v1
 
-      - name: Build Linux 6.12 boot FIT images natively on aarch64
+      - name: Build Linux 6.18 boot images natively on aarch64
         if: steps.boot-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -95,12 +103,12 @@ jobs:
             "${ALPINE_IMAGE}" \
             /work/scripts/build-boot-fit.sh all
 
-      - name: Verify boot FIT magic and capacity
+      - name: Verify boot image magic and capacity
         run: |
           set -euo pipefail
           MAX_BYTES=$((0xD0B000))
           for board in cannoli churro; do
-            img="out/${board}-612-boot-a.itb"
+            img="out/${board}-618-boot-a.itb"
             [ -f "$img" ] || { echo "ERROR: missing $img" >&2; exit 1; }
             magic="$(dd if="$img" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')"
             [ "$magic" = "d00dfeed" ] || { echo "ERROR: $img bad magic 0x$magic" >&2; exit 1; }
@@ -110,15 +118,22 @@ jobs:
               exit 1
             }
           done
-          sha256sum out/cannoli-612-boot-a.itb out/churro-612-boot-a.itb
+          crown_img="out/crown-618-boot.img"
+          [ -f "$crown_img" ] || { echo "ERROR: missing $crown_img" >&2; exit 1; }
+          [ "$(dd if="$crown_img" bs=1 count=8 2>/dev/null)" = "ANDROID!" ] || { echo "ERROR: $crown_img bad magic" >&2; exit 1; }
+          csz="$(stat -c '%s' "$crown_img")"
+          [ "$csz" -gt 2048 ] && [ "$csz" -le 16777216 ] || { echo "ERROR: $crown_img size $csz > 16 MiB" >&2; exit 1; }
+          sha256sum out/cannoli-618-boot-a.itb out/churro-618-boot-a.itb out/crown-618-boot.img
 
-      - name: Upload built boot FIT images
+      - name: Upload built boot images
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: boot-fits
           path: |
-            out/cannoli-612-boot-a.itb
-            out/churro-612-boot-a.itb
+            out/cannoli-618-boot-a.itb
+            out/churro-618-boot-a.itb
+            out/crown-618-boot.img
+            out/crown-618-modules.tar.gz
           retention-days: 1
 
   # Job 2: Compile all apk packages (including echo64-boot) with ZERO access to APK_SIGN_KEY.
@@ -160,7 +175,7 @@ jobs:
             "${ALPINE_IMAGE}" \
             /work/scripts/build-aports.sh all
 
-          for pkg in echo64-boot-cannoli echo64-boot-churro; do
+          for pkg in echo64-boot-cannoli echo64-boot-churro echo64-boot-crown echo64-modules-crown echo64-display; do
             ls "out/apk-repo/${ALPINE_BRANCH}/aarch64/${pkg}-"*.apk >/dev/null || {
               echo "ERROR: expected ${pkg} package was not built!" >&2
               exit 1
@@ -287,10 +302,12 @@ jobs:
 
           # Explicit names so a missing image fails the copy instead of shrinking SHA256SUMS
           for board in cannoli churro; do
-            cp "out/${board}-612-boot-a.itb" "out/system-${board}-base.sqfs" \
+            cp "out/${board}-618-boot-a.itb" "out/system-${board}-base.sqfs" \
               release-assets/
           done
-          (cd release-assets && sha256sum *.sqfs *.itb > SHA256SUMS)
+          cp out/crown-618-boot.img out/system-crown-base.sqfs out/system-crown-display.sqfs \
+            release-assets/
+          (cd release-assets && sha256sum *.sqfs *.itb *.img > SHA256SUMS)
 
           # Sign release SHA256SUMS with the release key (ephemeral; wiped on step exit)
           trap 'rm -rf "$RUNNER_TEMP/sign-keys"' EXIT
@@ -356,7 +373,7 @@ jobs:
           set -euo pipefail
           TAG="rolling"
           NOTES="$(printf '%s\n\n%s\n%s\n%s\n%s\n' \
-            "Rolling prebuilt echo64 Alpine ${ALPINE_BRANCH} (aarch64) SquashFS rootfs images and Linux 6.12.120 boot FIT images built from \`${GITHUB_SHA}\`." \
+            "Rolling prebuilt echo64 Alpine ${ALPINE_BRANCH} (aarch64) SquashFS rootfs images and Linux 6.18.56 boot images built from \`${GITHUB_SHA}\`." \
             "- Signed \`apk\` repository: https://b0bs0n.github.io/echo64/apk/${ALPINE_BRANCH}" \
             "- Verify \`SHA256SUMS.sig\` against \`keys/${APK_KEY_NAME}\` committed in git:" \
             "  \`openssl dgst -sha256 -verify keys/${APK_KEY_NAME} -signature SHA256SUMS.sig SHA256SUMS && sha256sum -c SHA256SUMS\`" \
@@ -374,7 +391,7 @@ jobs:
             fi
             # Upload binary images first, then SHA256SUMS + SHA256SUMS.sig last
             gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
-              release-assets/*.sqfs release-assets/*.itb
+              release-assets/*.sqfs release-assets/*.itb release-assets/*.img
             gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
               release-assets/SHA256SUMS release-assets/SHA256SUMS.sig
             gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" \
@@ -386,6 +403,6 @@ jobs:
               --prerelease \
               --title "echo64 Rolling Build (${ALPINE_BRANCH})" \
               --notes "${NOTES}" \
-              release-assets/*.sqfs release-assets/*.itb \
+              release-assets/*.sqfs release-assets/*.itb release-assets/*.img \
               release-assets/SHA256SUMS release-assets/SHA256SUMS.sig
           fi

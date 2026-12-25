@@ -14,7 +14,7 @@
 #   ECHO64_DEV_KEYS      (set to 1 for local/PR dev builds without APK_SIGN_KEY to embed ephemeral key)
 #   ECHO64_PKGREL        (override the per-package pkgrel derived from git history of its inputs)
 #   ECHO64_REPO_URL      (override repo URL written into echo64-keys/echo64.list)
-#   ECHO64_BOOT_DIR      (dir containing <board>-612-boot-a.itb when building echo64-boot)
+#   ECHO64_BOOT_DIR      (dir containing <board>-618-boot* artifacts when building echo64-boot)
 set -eu
 
 ALPINE_BRANCH="${ALPINE_BRANCH:-v3.25}"
@@ -26,13 +26,14 @@ WORK_DIR="${WORK_DIR:-/tmp/aports-build}"
 KEY_DIR="${WORK_DIR}/keys"
 APK_KEY_NAME="${APK_KEY_NAME:-echo64-2026.rsa.pub}"
 
-CORE_PKGS="echo64-keys echo64-firmware-mt7663 echo64-base echo64-dsp echo64-mic echo64-board echo64-bluetooth echo64-debug"
+CORE_PKGS="echo64-keys echo64-firmware-mt7663 echo64-base echo64-dsp echo64-mic echo64-display echo64-board echo64-bluetooth echo64-debug"
 
 if [ $# -gt 0 ]; then
 	if [ "$1" = "all" ]; then
 		PKGS="${CORE_PKGS}"
-		if [ -f "${ECHO64_BOOT_DIR:-${WORK_ROOT}/out}/cannoli-612-boot-a.itb" ] && \
-		   [ -f "${ECHO64_BOOT_DIR:-${WORK_ROOT}/out}/churro-612-boot-a.itb" ]; then
+		if [ -f "${ECHO64_BOOT_DIR:-${WORK_ROOT}/out}/cannoli-618-boot-a.itb" ] && \
+		   [ -f "${ECHO64_BOOT_DIR:-${WORK_ROOT}/out}/churro-618-boot-a.itb" ] && \
+		   [ -f "${ECHO64_BOOT_DIR:-${WORK_ROOT}/out}/crown-618-boot.img" ]; then
 			PKGS="${PKGS} echo64-boot"
 		fi
 	else
@@ -51,7 +52,7 @@ fi
 mkdir -p "${CACHE_DIR}/apk" "${CACHE_DIR}/distfiles"
 
 # Build-time makedepends union for echo64 packages so abuild -d runs cleanly once
-BUILD_TOOLS="alpine-sdk sudo python3 linux-headers alsa-lib-dev alsa-plugins"
+BUILD_TOOLS="alpine-sdk sudo python3 linux-headers alsa-lib-dev alsa-plugins libdrm-dev"
 
 echo "[aports] Installing build toolchain..."
 # shellcheck disable=SC2086
@@ -68,8 +69,9 @@ pkg_inputs() {
 		echo64-debug) echo "aports/echo64-debug" ;;
 		echo64-dsp) echo "aports/echo64-dsp dsp" ;;
 		echo64-mic) echo "aports/echo64-mic mic" ;;
+		echo64-display) echo "aports/echo64-display" ;;
 		echo64-board) echo "aports/echo64-board" ;;
-		echo64-boot) echo "aports/echo64-boot configs dts patches/mt8519-612 scripts/build-boot-fit.sh scripts/stage1-init.sh scripts/reboot-bootloader-arm64.S" ;;
+		echo64-boot) echo "aports/echo64-boot configs dts patches/mt8519-618 patches/mt8163-618 scripts/build-boot-fit.sh scripts/pack-android-boot.py scripts/stage1-init.sh scripts/reboot-bootloader-arm64.S" ;;
 		*) return 1 ;;
 	esac
 }
