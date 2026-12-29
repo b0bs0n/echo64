@@ -35,10 +35,15 @@
 		stdout-path = "serial0:921600n8";
 	};
 
-	memory@40000000 {
+	/*
+	 * Stock LK finds the memory node by its exact name ("memory",
+	 * fdt_subnode_offset(fdt, 0, "memory")) and writes the live DRAM banks
+	 * into it. A node with a unit address is left alone, omitting LK's
+	 * carve-outs (BL31, TEE, and the scanout framebuffer).
+	 */
+	memory {
 		device_type = "memory";
-		/* 1 GiB DRAM on crown; stock LK rewrites actual size at boot. */
-		reg = <0 0x40000000 0 0x40000000>;
+		reg = <0 0x40000000 0 0x20000000>;
 	};
 
 	reserved-memory {
@@ -68,9 +73,16 @@
 		ramoops@44410000 {
 			compatible = "ramoops";
 			reg = <0 0x44410000 0 0xe0000>;
+			no-map;
 			record-size = <0x1000>;
 			console-size = <0x10000>;
 			pmsg-size = <0x10000>;
+		};
+
+		/* Stock minirdump window completes LK's 1 MiB 0x44400000 block. */
+		minirdump@444f0000 {
+			reg = <0 0x444f0000 0 0x10000>;
+			no-map;
 		};
 	};
 
@@ -270,6 +282,7 @@
 		vsp-supply = <&tps65132_pos>;
 		vsn-supply = <&tps65132_neg>;
 		backlight = <&disp_backlight>;
+		rotation = <270>;
 
 		port {
 			panel_in: endpoint {
@@ -539,10 +552,9 @@
 	resets = <&infracfg MT8163_INFRA_RST0_MSDC2>;
 	reset-names = "hrst";
 	bus-width = <4>;
-	max-frequency = <200000000>;
+	/* MT7668 SDIO high speed (50 MHz, no UHS tuning; avoids 6.18 CMD53 CRC errors). */
+	max-frequency = <50000000>;
 	cap-sd-highspeed;
-	sd-uhs-sdr50;
-	sd-uhs-sdr104;
 	cap-sdio-irq;
 	keep-power-in-suspend;
 	enable-sdio-wakeup;
@@ -554,6 +566,14 @@
 	assigned-clocks = <&topckgen CLK_TOP_MSDC30_2_SEL>;
 	assigned-clock-parents = <&topckgen CLK_TOP_MSDCPLL_D2>;
 	status = "okay";
+};
+
+&watchdog {
+	/delete-property/ interrupts;
+};
+
+&mt6323keys {
+	status = "disabled";
 };
 
 /* Critical and boot-on MT6323 PMIC rails matching stock crown.dtsi + crown_pvt.dts. */

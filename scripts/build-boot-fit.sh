@@ -410,6 +410,7 @@ if [ "${WANT_MT8163}" = "1" ]; then
 		sed -i 's/=m$/=n/' "${KBUILD_8163}/.config"
 		"${LINUX_SRC_8163}/scripts/kconfig/merge_config.sh" -m -O "${KBUILD_8163}" \
 			"${KBUILD_8163}/.config" \
+			"${LINUX_SRC_8163}/kernel/configs/hardening.config" \
 			"${WORK_ROOT}/configs/mt8163-618-base.config" \
 			"${WORK_ROOT}/configs/mt8163-618-show.config" \
 			"${WORK_ROOT}/configs/mt8163-618-echo64.config" >/dev/null
@@ -429,6 +430,16 @@ if [ "${WANT_MT8163}" = "1" ]; then
 				exit 1
 			}
 		done
+
+		grep -q '^# CONFIG_SERIAL_8250_CONSOLE is not set$' "${KBUILD_8163}/.config" || {
+			echo "ERROR: CONFIG_SERIAL_8250_CONSOLE must stay disabled (crown LK prepends broken earlycon)" >&2
+			exit 1
+		}
+		IMG_SZ="$(stat -c %s "${KBUILD_8163}/arch/arm64/boot/Image")"
+		[ "${IMG_SZ}" -le 27262976 ] || {
+			echo "ERROR: uncompressed Image (${IMG_SZ} B) exceeds 26 MiB safety cap for stock MT8163 LK" >&2
+			exit 1
+		}
 
 		IMAGE_GZ_8163="${KBUILD_8163}/arch/arm64/boot/Image.gz"
 

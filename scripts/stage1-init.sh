@@ -32,10 +32,28 @@ rescue_shell() {
     ubiblock --remove "/dev/${ROOT_VOL}" >/dev/kmsg 2>&1 || true
   fi
   echo "[boot_a] $1 -- dropping to rescue shell on /dev/ttyGS0 (use 'reboot -f' or '/sbin/reboot-bootloader')" > /dev/kmsg
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5; do
     [ -c /dev/ttyGS0 ] && break
     usleep 200000
   done
+  if [ ! -c /dev/ttyGS0 ]; then
+    mount -t configfs none /sys/kernel/config 2>/dev/null || true
+    _g=/sys/kernel/config/usb_gadget/echo64
+    if mkdir -p "$_g/functions/acm.usb0" "$_g/configs/c.1/strings/0x409" "$_g/strings/0x409" 2>/dev/null; then
+      echo 0x0525 > "$_g/idVendor" 2>/dev/null || true
+      echo 0xa4a7 > "$_g/idProduct" 2>/dev/null || true
+      echo "echo64" > "$_g/strings/0x409/manufacturer" 2>/dev/null || true
+      echo "echo64 rescue" > "$_g/strings/0x409/product" 2>/dev/null || true
+      echo "acm" > "$_g/configs/c.1/strings/0x409/configuration" 2>/dev/null || true
+      ln -sf "$_g/functions/acm.usb0" "$_g/configs/c.1/" 2>/dev/null || true
+      _udc="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
+      [ -n "$_udc" ] && echo "$_udc" > "$_g/UDC" 2>/dev/null || true
+    fi
+    for _ in 1 2 3 4 5; do
+      [ -c /dev/ttyGS0 ] && break
+      usleep 200000
+    done
+  fi
   while true; do
     if [ -c /dev/ttyGS0 ]; then
       /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1

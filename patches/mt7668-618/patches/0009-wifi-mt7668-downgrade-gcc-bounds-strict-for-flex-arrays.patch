@@ -1,0 +1,23 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH] wifi: mt7668: replace GCC -fsanitize=bounds-strict with -fsanitize=bounds
+
+Linux 6.18 scripts/Makefile.ubsan appends -fsanitize=bounds-strict for GCC
+builds with CONFIG_UBSAN_BOUNDS_STRICT=y, which ignores -fstrict-flex-arrays=1
+and traps unconditionally on legacy C89 trailing [0]/[1] flexible arrays
+(such as CMD_SET_COUNTRY_CHANNEL_POWER_LIMIT_V2_T::rChannelPowerLimit[0]).
+
+Substitute -fsanitize=bounds-strict with -fsanitize=bounds in CFLAGS_UBSAN
+for this out-of-tree module while keeping -fstrict-flex-arrays=1 and full
+bounds-trap checking on all fixed-size arrays.
+
+---
+--- a/Makefile
++++ b/Makefile
+@@ -148,6 +148,7 @@
+ ccflags-y += -DCFG_SUPPORT_TSF_USING_BOOTTIME=$(CFG_SUPPORT_TSF_USING_BOOTTIME)
+ ccflags-y += -Werror
+ ccflags-y += $(call cc-option,-fstrict-flex-arrays=1)
++CFLAGS_UBSAN := $(subst -fsanitize=bounds-strict,-fsanitize=bounds,$(CFLAGS_UBSAN))
+ ccflags-y:=$(filter-out -U$(WLAN_CHIP_ID),$(ccflags-y))
+ ccflags-y += -DLINUX -D$(WLAN_CHIP_ID)
+ 
