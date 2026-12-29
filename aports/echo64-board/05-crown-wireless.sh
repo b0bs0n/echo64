@@ -20,6 +20,17 @@ if [ -d /store/fw ]; then
 		[ -e "/lib/firmware/${base}" ] || ln -sf "$f" "/lib/firmware/${base}"
 		[ -e "/lib/firmware/mediatek/${base}" ] || ln -sf "$f" "/lib/firmware/mediatek/${base}"
 	done
+	# Apply the unit's factory Wi-Fi MAC from DT idme when present so wlan0
+	# does not fall back to the default placeholder MAC in EEPROM_MT7668.bin.
+	if [ -r /proc/device-tree/idme/mac_addr/value ] && [ -f /store/fw/wifi.cfg ]; then
+		raw_mac="$(tr -d '\0\r\n' < /proc/device-tree/idme/mac_addr/value | tr 'A-F' 'a-f')"
+		if [ "${#raw_mac}" -eq 12 ] && printf '%s' "$raw_mac" | grep -Eq '^[0-9a-f]{12}$'; then
+			fmt_mac="$(printf '%s' "$raw_mac" | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1:\2:\3:\4:\5:\6/')"
+			rm -f /lib/firmware/wifi.cfg
+			cp -f /store/fw/wifi.cfg /lib/firmware/wifi.cfg
+			printf '\nMacOverride 1\nMacAddr %s\n' "$fmt_mac" >> /lib/firmware/wifi.cfg
+		fi
+	fi
 fi
 
 WLAN_KO=""

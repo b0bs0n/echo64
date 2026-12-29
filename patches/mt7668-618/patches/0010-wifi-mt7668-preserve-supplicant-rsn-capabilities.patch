@@ -1,0 +1,57 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH 10/10] wifi: mt7668: preserve supplicant RSN capabilities in AssocReq
+SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+
+In CFG_SUPPORT_CFG80211_AUTH mode (WPA3-SAE / user-space SME),
+mtk_cfg80211_assoc() parses the supplicant's RSN IE from req->ie into
+rRsnInfo, extracts only the MFP bits and PMKID list, and discards
+rRsnInfo.u2RsnCap. rsnGenerateRSNIE() then emits the AP's beacon
+u2RsnSelectedCapInfo (and overwrites it with raw MFP bits).
+
+When the AP advertises 1-PTKSA-RC (RSN Capabilities 0x0000) while
+wpa_supplicant requests 16-PTKSA-RC (0x000c, standard with WMM), the
+Association Request RSN IE ends in 00 00 while EAPOL-Key 2/4 ends in
+0c 00, causing strict APs to immediately deauthenticate with reason 2
+(PREV_AUTH_NOT_VALID) on message 2/4.
+
+Preserve rRsnInfo.u2RsnCap and fgRsnCapPresent from req->ie in
+prConnSettings->rRsnInfo and emit it in rsnGenerateRSNIE() for AIS
+associations so AssocReq and EAPOL-Key 2/4 carry identical RSN
+Capabilities.
+
+---
+--- a/os/linux/gl_cfg80211.c
++++ b/os/linux/gl_cfg80211.c
+@@ -3337,6 +3337,8 @@
+ 	prGlueInfo->rWpaInfo.ucRSNMfpCap = RSN_AUTH_MFP_DISABLED;
+ #endif
+ 	prGlueInfo->rWpaInfo.ucRSNMfpCap = RSN_AUTH_MFP_DISABLED;
++	prConnSettings->rRsnInfo.u2RsnCap = 0;
++	prConnSettings->rRsnInfo.fgRsnCapPresent = FALSE;
+ 
+ 	/* 2.Fill WPA version */
+ 	if (req->crypto.wpa_versions & NL80211_WPA_VERSION_1)
+@@ -3600,6 +3602,8 @@
+ 				} else
+ 					prGlueInfo->rWpaInfo.ucRSNMfpCap = RSN_AUTH_MFP_DISABLED;
+ #endif
++				prConnSettings->rRsnInfo.u2RsnCap = rRsnInfo.u2RsnCap;
++				prConnSettings->rRsnInfo.fgRsnCapPresent = rRsnInfo.fgRsnCapPresent;
+ 				prGlueInfo->rWpaInfo.ucRsneLen = rRsnInfo.ucRsneLen;
+ 
+ 				/* Fill RSNE PMKID Count and List */
+--- a/mgmt/rsn.c
++++ b/mgmt/rsn.c
+@@ -1468,6 +1468,12 @@
+ 			/* for AP mode, keep origin RSN IE content w/o update */
+ 		}
+ #endif
++#if CFG_SUPPORT_CFG80211_AUTH
++		if (GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex)->eNetworkType == NETWORK_TYPE_AIS &&
++		    prConnSettings->rRsnInfo.fgRsnCapPresent) {
++			WLAN_SET_FIELD_16(cp, prConnSettings->rRsnInfo.u2RsnCap);
++		}
++#endif
+ 		cp += 2;
+ 
+ #if CFG_SUPPORT_CFG80211_AUTH
