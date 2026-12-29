@@ -10,9 +10,10 @@ set -u
 KREL="$(uname -r)"
 MOD_DIR="/lib/modules/${KREL}/extra"
 
-# Stage unit-extracted firmware into /lib/firmware if not already linked.
+# Stage unit-extracted firmware into /lib/firmware (and /vendor/firmware for LK's firmware_class.path).
 if [ -d /store/fw ]; then
-	mkdir -p /lib/firmware /lib/firmware/mediatek
+	mkdir -p /lib/firmware /lib/firmware/mediatek /vendor
+	[ -e /vendor/firmware ] || ln -s /lib/firmware /vendor/firmware
 	for f in /store/fw/*; do
 		[ -f "$f" ] || continue
 		base="$(basename "$f")"

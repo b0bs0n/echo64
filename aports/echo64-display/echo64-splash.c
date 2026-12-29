@@ -575,6 +575,19 @@ fail:
 	return false;
 }
 
+static bool drm_open_any(splash_drm_t *c, const char *explicit_card)
+{
+	if (explicit_card && explicit_card[0])
+		return drm_open_ctx(c, explicit_card);
+	char path[32];
+	for (int i = 0; i < 8; i++) {
+		snprintf(path, sizeof(path), "/dev/dri/card%d", i);
+		if (drm_open_ctx(c, path))
+			return true;
+	}
+	return false;
+}
+
 static bool drm_present(splash_drm_t *c, const splash_info_t *info, int rotate)
 {
 	splash_fb_t fb = {
@@ -607,7 +620,7 @@ static void drain_inotify(int ifd)
 int main(int argc, char **argv)
 {
 	int rotate = 90;
-	const char *card = "/dev/dri/card0";
+	const char *card = NULL;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--rotate") == 0 && i + 1 < argc)
 			rotate = splash_parse_rotate(argv[++i]);
@@ -641,7 +654,7 @@ int main(int argc, char **argv)
 			}
 		} else {
 			if (drm.fd < 0)
-				drm_open_ctx(&drm, card);
+				drm_open_any(&drm, card);
 			if (drm.fd >= 0) {
 				update_backlight_from_als();
 				splash_info_t info;
