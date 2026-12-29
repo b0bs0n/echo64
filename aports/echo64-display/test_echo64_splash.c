@@ -67,9 +67,9 @@ static void test_als_curve(void)
 	assert(splash_parse_rotate("45") == 90);
 	assert(splash_parse_rotate("bogus") == 90);
 
-	/* Dark room stays readable (>= 8% floor), monotonically rises to 100%. */
+	/* Dark room stays readable (>= 8% floor), monotonically rises to 100%, gentle 1-LSB steps. */
 	uint32_t prev = 0u;
-	const int samples[] = {0, 1, 10, 50, 200, 1000, 4096, 20000};
+	const int samples[] = {0, 1, 2, 10, 50, 200, 1000, 4096, 20000};
 	for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {
 		uint32_t v = splash_als_to_backlight(samples[i], 1023u);
 		assert(v >= 81u && v <= 1023u);
@@ -77,6 +77,31 @@ static void test_als_curve(void)
 		prev = v;
 	}
 	assert(prev == 1023u);
+	assert(splash_als_to_backlight(1, 1023u) - splash_als_to_backlight(0, 1023u) <= 25u);
+	assert(splash_als_to_backlight(2, 1023u) - splash_als_to_backlight(1, 1023u) <= 25u);
+
+	/* Temporal EMA + hysteresis filter suppresses 1-LSB dim-room flicker completely. */
+	splash_als_filter_t f;
+	memset(&f, 0, sizeof(f));
+	uint32_t out = 0;
+	assert(splash_als_filter_step(&f, splash_als_to_backlight(1, 1023u), 1023u, &out));
+	uint32_t init_b = out;
+	for (int i = 0; i < 40; i++) {
+		int raw = (i % 3 == 0) ? 0 : ((i % 3 == 1) ? 1 : 2);
+		assert(!splash_als_filter_step(&f, splash_als_to_backlight(raw, 1023u), 1023u, &out));
+	}
+	assert(f.last_written == init_b);
+
+	/* Genuine lighting change converges smoothly and stops writing once settled. */
+	uint32_t bright_target = splash_als_to_backlight(1000, 1023u);
+	int writes = 0;
+	for (int i = 0; i < 30; i++) {
+		if (splash_als_filter_step(&f, bright_target, 1023u, &out))
+			writes++;
+	}
+	assert(writes >= 2 && out >= bright_target - 30u);
+	for (int i = 0; i < 10; i++)
+		assert(!splash_als_filter_step(&f, bright_target, 1023u, &out));
 }
 
 int main(void)

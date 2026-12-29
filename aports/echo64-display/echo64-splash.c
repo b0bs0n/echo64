@@ -250,7 +250,7 @@ static uint32_t splash_als_to_backlight(int als_raw, uint32_t max_brightness)
 			def = max_brightness;
 		return (uint32_t)def;
 	}
-	double norm = log1p((double)als_raw) / log1p(4096.0);
+	double norm = log1p((double)als_raw / 8.0) / log1p(4096.0 / 8.0);
 	if (norm < 0.0)
 		norm = 0.0;
 	if (norm > 1.0)
@@ -265,6 +265,49 @@ static uint32_t splash_als_to_backlight(int als_raw, uint32_t max_brightness)
 	if (v > max_brightness)
 		v = max_brightness;
 	return (uint32_t)v;
+}
+
+typedef struct {
+	bool initialized;
+	double ema;
+	uint32_t last_written;
+} splash_als_filter_t;
+
+/*
+ * Temporal EMA + hysteresis filter for ALS backlight control.
+ * Returns true only when sysfs brightness should actually be updated, avoiding
+ * 1-LSB dim-room flicker and redundant DISP_PWM_COMMIT writes.
+ */
+static bool splash_als_filter_step(splash_als_filter_t *f, uint32_t target,
+				   uint32_t max_brightness, uint32_t *out_val)
+{
+	if (!f || max_brightness == 0)
+		return false;
+	if (target > max_brightness)
+		target = max_brightness;
+	if (!f->initialized) {
+		f->initialized = true;
+		f->ema = (double)target;
+		f->last_written = target;
+		if (out_val)
+			*out_val = target;
+		return true;
+	}
+	f->ema = 0.25 * (double)target + 0.75 * f->ema;
+	uint32_t cand = (uint32_t)(f->ema + 0.5);
+	if (cand > max_brightness)
+		cand = max_brightness;
+	uint32_t deadband = max_brightness / 40u; /* ~2.5% hysteresis */
+	if (deadband < 12u)
+		deadband = (max_brightness >= 12u) ? 12u : 1u;
+	uint32_t diff = (cand > f->last_written) ? (cand - f->last_written)
+						 : (f->last_written - cand);
+	if (diff < deadband)
+		return false;
+	f->last_written = cand;
+	if (out_val)
+		*out_val = cand;
+	return true;
 }
 
 typedef struct {
@@ -390,7 +433,7 @@ static int read_als_raw(void)
 	return val;
 }
 
-static void update_backlight_from_als(void)
+static void update_backlight_from_als(splash_als_filter_t *filter)
 {
 	char max_p[128], cur_p[128];
 	snprintf(max_p, sizeof(max_p), "%s/max_brightness", SPLASH_BL_DIR);
@@ -400,7 +443,9 @@ static void update_backlight_from_als(void)
 		return;
 	int als = read_als_raw();
 	uint32_t target = splash_als_to_backlight(als, (uint32_t)max_b);
-	write_uint_file(cur_p, target);
+	uint32_t next_b = 0;
+	if (splash_als_filter_step(filter, target, (uint32_t)max_b, &next_b))
+		write_uint_file(cur_p, next_b);
 }
 
 static void detect_ipv4(char *out, size_t cap)
@@ -642,6 +687,8 @@ int main(int argc, char **argv)
 		inotify_add_watch(ifd, SPLASH_HOLD_DIR, IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM);
 
 	splash_drm_t drm = { .fd = -1 };
+	splash_als_filter_t als_filter;
+	memset(&als_filter, 0, sizeof(als_filter));
 	splash_info_t prev_info;
 	memset(&prev_info, 0, sizeof(prev_info));
 	bool have_drawn = false;
@@ -651,12 +698,12 @@ int main(int argc, char **argv)
 			if (drm.fd >= 0) {
 				drm_close_ctx(&drm);
 				have_drawn = false;
+				memset(&als_filter, 0, sizeof(als_filter));
 			}
 		} else {
 			if (drm.fd < 0)
 				drm_open_any(&drm, card);
 			if (drm.fd >= 0) {
-				update_backlight_from_als();
 				splash_info_t info;
 				collect_info(&info);
 				if (!have_drawn || memcmp(&info, &prev_info, sizeof(info)) != 0) {
@@ -669,6 +716,8 @@ int main(int argc, char **argv)
 						have_drawn = false;
 					}
 				}
+				if (have_drawn)
+					update_backlight_from_als(&als_filter);
 			}
 		}
 
