@@ -1,0 +1,28 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH] drm/mediatek: MT8163: skip atomic shutdown hang on reboot
+SPDX-License-Identifier: GPL-2.0-only
+
+On MT8163, mediatek-drm is registered as a child of mtk-mmsys before its
+display sub-components (ovl, rdma, dsi, mutex, smi, iommu, pwm-backlight)
+are added to devices_kset, so device_shutdown() runs all sub-components
+(including pwm_backlight_shutdown()) before mtk_drm_shutdown(). Calling
+drm_atomic_helper_shutdown() at that point hangs the reboot sequence
+before machine_restart() / mtk_wdt_restart() is ever reached.
+
+Skip drm_atomic_helper_shutdown() in mtk_drm_shutdown() when
+private->data->late_mutex (MT8163) is set so warm reboots proceed cleanly
+to TOPRGU hardware reset.
+
+---
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -1280,6 +1280,9 @@
+ {
+ 	struct mtk_drm_private *private = platform_get_drvdata(pdev);
+ 
++	if (!private || !private->drm || (private->data && private->data->late_mutex))
++		return;
++
+ 	drm_atomic_helper_shutdown(private->drm);
+ }
+ 
