@@ -232,8 +232,8 @@ static const e64_board_t E64_BOARDS[] = {
      "amazon,crown",
      E64_STORAGE_EMMC,
      E64_BOOT_ANDROID,
-     E64_FASTBOOT_VID,
-     0,
+     0x0BB4u,
+     0x0C01u,
      "crown-618-boot.img",
      E64_CROWN_BOOT_LIMIT,
      E64_EMMC_SYSTEM_MAX,
@@ -3018,7 +3018,8 @@ static int fb_cmd(fb_t *f, const char *cmd, char rep[256]) {
 }
 
 static int e64_fastboot_boot(const e64_board_t *b, const uint8_t *img, size_t len, int wait_s,
-                             e64_mock_mode_t mock, char ser[64], char *err, size_t cap) {
+                             bool allow_flash_boot, e64_mock_mode_t mock, char ser[64], char *err,
+                             size_t cap) {
     ser[0] = '\0';
     if (b->boot_fmt == E64_BOOT_ANDROID) {
         if (len < 8 || memcmp(img, ANDROID_BOOT_MAGIC, 8))
@@ -3085,13 +3086,39 @@ static int e64_fastboot_boot(const e64_board_t *b, const uint8_t *img, size_t le
         return e64_err(err, cap, "download ACK failed");
     }
     int brc = fb_cmd(&fb, "boot", rep);
-    fb_close(&fb);
-    if (brc == 0 && !strncmp(rep, "FAIL", 4))
+    if (brc == 0 && !strncmp(rep, "FAIL", 4)) {
+        if (b->storage == E64_STORAGE_EMMC && strstr(rep + 4, "unknown command")) {
+            if (!allow_flash_boot) {
+                fb_close(&fb);
+                return e64_err(
+                    err, cap,
+                    "Fastboot 'boot' not supported by this bootloader (%s); back up stock boot "
+                    "first (e.g. via recovery), then pass --force to boot via 'flash:boot + "
+                    "continue', or boot manually and pass --attach-console <serial>",
+                    rep + 4);
+            }
+            fprintf(stderr,
+                    "[fastboot] Bootloader lacks 'boot'; flashing boot partition and continuing "
+                    "(--force)...\n");
+            if (fb_cmd(&fb, "flash:boot", rep) < 0 || strncmp(rep, "OKAY", 4)) {
+                fb_close(&fb);
+                return e64_err(err, cap, "Fastboot flash:boot failed (%s)", rep);
+            }
+            int crc = fb_cmd(&fb, "continue", rep);
+            fb_close(&fb);
+            if (crc == 0 && !strncmp(rep, "FAIL", 4))
+                return e64_err(err, cap, "Fastboot continue failed (%s)", rep + 4);
+            fprintf(stderr, "[fastboot] Flashed %zu B boot image and continued boot.\n", len);
+            return 0;
+        }
+        fb_close(&fb);
         return e64_err(err, cap,
                        b->storage == E64_STORAGE_EMMC
                            ? "Fastboot boot rejected (%s) -- ensure bootloader is unlocked"
                            : "Fastboot boot rejected (%s)",
                        rep + 4);
+    }
+    fb_close(&fb);
     fprintf(stderr, "[fastboot] Uploaded %zu B boot image and started Linux in RAM.\n", len);
     return 0;
 }
@@ -3198,7 +3225,7 @@ static int start_mock(e64_gadget_t *g, const e64_board_t *b) {
                 cmd, sizeof(cmd),
                 "R='%s'; rm -rf \"$R\" && mkdir -p \"$R/bin\" \"$R/dev/block/by-name\" \"$R/proc/device-tree\" \"$R/mnt/data/techo5-linux\" \"$R/mnt/store\" \"$R/mnt/stock_sys/vendor/firmware\" \"$R/sys/class/block\" && "
                 "printf '%s\\0mediatek,mt8163\\0' > \"$R/proc/device-tree/compatible\" && printf '%s' > \"$R/proc/device-tree/serial-number\" && "
-                "for spec in '1:lk:8' '2:tee1:8' '3:tee2:8' '4:misc:8' '9:boot:128' '10:recovery:16' '11:system:128' '12:userdata:16'; do "
+                "for spec in '1:lk:8' '2:tee1:8' '3:tee2:8' '4:MISC:8' '5:expdb:8' '9:boot:128' '10:recovery:16' '11:system:128' '12:userdata:16'; do "
                 "IFS=: read pn nm sc <<EOF\n$spec\nEOF\n"
                 "bd=\"$R/sys/class/block/mmcblk0p$pn\"; mkdir -p \"$bd\"; printf 'DEVNAME=mmcblk0p%%s\\nPARTNAME=%%s\\n' \"$pn\" \"$nm\" > \"$bd/uevent\"; echo \"$sc\" > \"$bd/size\"; "
                 "dd if=/dev/zero of=\"$R/dev/mmcblk0p$pn\" bs=512 count=\"$sc\" 2>/dev/null; ln -sf \"/dev/mmcblk0p$pn\" \"$R/dev/block/by-name/$nm\"; done && "
@@ -3578,6 +3605,51 @@ static e64_gadget_t *e64_gadget_connect(const char *eport, int wait_s, e64_mock_
 static int e64_gadget_push(e64_gadget_t *g, const char *rp, const uint8_t *data, size_t len,
                            const char *sha, char *err, size_t cap) {
     char nc[9], rdy[32], dnp[32], cmd[768], body[256], rcb[32], rsha[65] = "";
+    if (!g->is_ssh && g->mock == E64_MOCK_NONE && len > 2048u) {
+        char init_cmd[512], init_out[128] = "";
+        int irc = -1;
+        snprintf(init_cmd, sizeof(init_cmd),
+                 "stty raw -echo 2>/dev/null; _p=\"$E64_ROOT%s\"; mkdir -p \"${_p%%/*}\" && : > \"$_p\"",
+                 rp);
+        if (e64_gadget_exec(g, init_cmd, 15, init_out, sizeof(init_out), &irc, err, cap) < 0 ||
+            irc != 0)
+            return e64_err(err, cap, "staging prep failed: %s", rp);
+        const size_t chunk_max = 262144u;
+        size_t next_log = 8u * 1024u * 1024u;
+        for (size_t off = 0; off < len; off += chunk_max) {
+            size_t clen = len - off > chunk_max ? chunk_max : len - off;
+            mk_nonce(nc);
+            snprintf(rdy, sizeof(rdy), "__E64R_%s__\n", nc);
+            snprintf(dnp, sizeof(dnp), "__E64D_%s_", nc);
+            snprintf(
+                cmd, sizeof(cmd),
+                "stty raw -echo 2>/dev/null; _p=\"$E64_ROOT%s\"; printf '__E64%%s_%%s__\\n' R '%s' && head -c %zu >> \"$_p\"; printf '__E64%%s_%%s_%%d__\\n' D '%s' \"$?\"\n",
+                rp, nc, clen, nc);
+            if (gad_write(g, cmd, strlen(cmd)) < 0 || read_until(g, rdy, 15, NULL, 0) < 0)
+                return e64_err(err, cap, "staging chunk init failed: %s", rp);
+            for (size_t o = 0; o < clen; o += 1024u) {
+                if (gad_write(g, data + off + o, clen - o > 1024u ? 1024u : clen - o) < 0)
+                    return e64_err(err, cap, "staging write failed");
+                sleep_ms(1);
+            }
+            if (read_until(g, dnp, 30, body, sizeof(body)) < 0 ||
+                read_until(g, "__", 10, rcb, sizeof(rcb)) < 0 || atoi(rcb))
+                return e64_err(err, cap, "staging chunk failed: %s (at %zu/%zu)", rp, off, len);
+            if (len >= 1024u * 1024u && (off + clen >= next_log || off + clen == len)) {
+                fprintf(stderr, "[push] %s: %.1f/%.1f MiB\n", rp,
+                        (double)(off + clen) / (1024.0 * 1024.0),
+                        (double)len / (1024.0 * 1024.0));
+                next_log += 8u * 1024u * 1024u;
+            }
+        }
+        char vcmd[512];
+        int vrc = -1;
+        snprintf(vcmd, sizeof(vcmd), "sha256sum \"$E64_ROOT%s\" | awk '{print $1}'", rp);
+        if (e64_gadget_exec(g, vcmd, 60, body, sizeof(body), &vrc, err, cap) < 0 || vrc != 0)
+            return e64_err(err, cap, "staging checksum failed: %s", rp);
+        sscanf(body, "%64s", rsha);
+        return !strcmp(rsha, sha) ? 0 : e64_err(err, cap, "staged checksum mismatch: %s", rp);
+    }
     mk_nonce(nc);
     snprintf(rdy, sizeof(rdy), "__E64R_%s__\n", nc);
     snprintf(dnp, sizeof(dnp), "__E64D_%s_", nc);
@@ -3813,7 +3885,7 @@ static const char TARGET_AGENT_SH[] =
     "  _bn=\"${1#/dev/}\"; pn=\"\"\n"
     "  [ -f \"$R/sys/class/block/$_bn/uevent\" ] && pn=\"$(sed -n 's/^PARTNAME=//p' \"$R/sys/class/block/$_bn/uevent\" | head -n1)\"\n"
     "  case \"$pn\" in\n"
-    "    lk|lk2|tee1|tee2|kb|dkb|seccfg|proinfo|nvram|preloader|mmcblk0boot0|mmcblk0boot1)\n"
+    "    lk|lk2|tee1|tee2|expdb|kb|dkb|seccfg|proinfo|nvram|preloader|mmcblk0boot0|mmcblk0boot1)\n"
     "      [ \"$afw\" = 1 ] || { echo \"ERR=refusing firmware partition $pn ($1) without --allow-firmware\"; exit 1; } ;;\n"
     "  esac\n"
     "  [ -r \"$stg\" ] || { echo \"ERR=missing staged $stg\"; exit 1; }\n"
@@ -4245,7 +4317,8 @@ static int agent_probe(e64_gadget_t *g, const e64_board_t *b, const char *fser, 
 
 static e64_gadget_t *boot_and_probe(const char *ws, const e64_board_t *b, const uint8_t *fit,
                                     size_t flen, bool skip_bl2, const char *port, bool ram_only,
-                                    e64_mock_mode_t mock, probe_info_t *pi, char *err, size_t cap) {
+                                    bool allow_flash_boot, e64_mock_mode_t mock, probe_info_t *pi,
+                                    char *err, size_t cap) {
     char fser[64] = "";
     if (!port || !*port) {
         uint8_t *rfit = (uint8_t *)malloc(flen);
@@ -4284,7 +4357,7 @@ static e64_gadget_t *boot_and_probe(const char *ws, const e64_board_t *b, const 
                 return NULL;
             }
         }
-        int frc = e64_fastboot_boot(b, rfit, flen, 30, mock, fser, err, cap);
+        int frc = e64_fastboot_boot(b, rfit, flen, 30, allow_flash_boot, mock, fser, err, cap);
         free(rfit);
         if (frc < 0 || ram_only)
             return NULL;
@@ -4318,7 +4391,8 @@ static int run_backup(const char *ws, const e64_board_t *b, e64_gadget_t *g, con
     snprintf(bdir, 1024, "%s/devices/%s/backups/%s", ws, id, ts);
     e64_mkdirs(bdir);
     static const char *BV_UBI[] = {"uboot_a", "boot_a", "tee1", "tee2", "mcupm_a", "scp_a", NULL};
-    static const char *BV_EMMC[] = {"boot", "recovery", "lk", "tee1", "tee2", "misc", NULL};
+    static const char *BV_EMMC[] = {"boot", "recovery", "lk", "tee1", "tee2", "expdb",
+                                    "misc", "MISC",     NULL};
     const char *const *bv = (b->storage == E64_STORAGE_EMMC) ? BV_EMMC : BV_UBI;
     int ml = snprintf(mf, sizeof(mf), "board=%s\nserial=%s\ncreated=%s\n", b->name, id, ts);
     *ub_ok = false;
@@ -4655,7 +4729,7 @@ static int exec_install(cli_opts_t *o, bool wiz, char *err, size_t cap) {
 
     probe_info_t pi;
     e64_gadget_t *g = boot_and_probe(o->ws_dir, b, fit, fl, o->skip_bl2, o->attach_port, false,
-                                     o->mock, &pi, err, cap);
+                                     o->force, o->mock, &pi, err, cap);
     if (!g)
         goto out;
     if (b->storage == E64_STORAGE_EMMC) {
@@ -4937,7 +5011,7 @@ static int exec_restore(cli_opts_t *o, char *err, size_t cap) {
     }
     probe_info_t pi;
     e64_gadget_t *g = boot_and_probe(o->ws_dir, b, fit, fl, o->skip_bl2, o->attach_port, false,
-                                     o->mock, &pi, err, cap);
+                                     o->force, o->mock, &pi, err, cap);
     free(fit);
     if (!g) {
         free(mt);
@@ -4977,7 +5051,7 @@ static int exec_restore(cli_opts_t *o, char *err, size_t cap) {
                                                              : "boot_a,system_a,uboot_a");
     const char *fw_list =
         b->storage == E64_STORAGE_EMMC
-            ? "lk,lk2,tee1,tee2,kb,dkb,seccfg,proinfo,nvram,preloader,mmcblk0,mmcblk0boot0,"
+            ? "lk,lk2,tee1,tee2,expdb,kb,dkb,seccfg,proinfo,nvram,preloader,mmcblk0,mmcblk0boot0,"
               "mmcblk0boot1"
             : "tee1,tee2,mcupm_a,scp_a";
     for (int i = 0; i < ne; i++) {
@@ -5544,8 +5618,8 @@ int main(int argc, char **argv) {
     }
     probe_info_t pi;
     if (!strcmp(o.cmd, "ramboot")) {
-        (void)boot_and_probe(o.ws_dir, b, fit, fl, o.skip_bl2, NULL, true, o.mock, &pi, err,
-                             sizeof(err));
+        (void)boot_and_probe(o.ws_dir, b, fit, fl, o.skip_bl2, NULL, true, o.force, o.mock, &pi,
+                             err, sizeof(err));
         free(fit);
         if (err[0]) {
             fprintf(stderr, "error: %s\n", err);
@@ -5553,8 +5627,8 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
-    e64_gadget_t *g = boot_and_probe(o.ws_dir, b, fit, fl, o.skip_bl2, o.attach_port, false, o.mock,
-                                     &pi, err, sizeof(err));
+    e64_gadget_t *g = boot_and_probe(o.ws_dir, b, fit, fl, o.skip_bl2, o.attach_port, false,
+                                     o.force, o.mock, &pi, err, sizeof(err));
     free(fit);
     if (!g) {
         fprintf(stderr, "error: %s\n", err);

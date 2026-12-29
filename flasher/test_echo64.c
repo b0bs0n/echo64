@@ -277,8 +277,8 @@ int main(void) {
     /* Crown board definition + Android boot.img v0 validation & 150-char LK cmdline boundary */
     const e64_board_t *crown = e64_find_board("crown");
     ASSERT_TRUE(crown != NULL && crown->storage == E64_STORAGE_EMMC &&
-                crown->boot_fmt == E64_BOOT_ANDROID && crown->fastboot_vid == E64_FASTBOOT_VID &&
-                crown->fastboot_pid == 0 && crown->boot_limit == E64_CROWN_BOOT_LIMIT &&
+                crown->boot_fmt == E64_BOOT_ANDROID && crown->fastboot_vid == 0x0BB4u &&
+                crown->fastboot_pid == 0x0C01u && crown->boot_limit == E64_CROWN_BOOT_LIMIT &&
                 crown->system_max == E64_EMMC_SYSTEM_MAX &&
                 !strcmp(crown->boot_release_file, "crown-618-boot.img"));
     uint8_t aboot[8192], raboot[8192];
@@ -830,7 +830,7 @@ int main(void) {
         ASSERT_TRUE(system(cmd) != 0);
     }
 
-    /* flash_emmc_part safety guards: refuse raw mmcblk0, mmcblk0boot0, and PARTNAME=lk without allow_fw=1 */
+    /* flash_emmc_part safety guards: refuse raw mmcblk0, mmcblk0boot0, and PARTNAME=lk/expdb without allow_fw=1 */
     snprintf(
         cmd, sizeof(cmd),
         "E64_ROOT='%s' sh '%s/ag.sh' flash_emmc_part '/dev/mmcblk0' '/mnt/store/slots/a/boot.img' 6144 00 0 >/dev/null 2>&1",
@@ -844,6 +844,11 @@ int main(void) {
     snprintf(
         cmd, sizeof(cmd),
         "E64_ROOT='%s' sh '%s/ag.sh' flash_emmc_part '/dev/mmcblk0p1' '/mnt/store/slots/a/boot.img' 4096 00 0 >/dev/null 2>&1",
+        cr_mdir, td);
+    ASSERT_TRUE(system(cmd) != 0);
+    snprintf(
+        cmd, sizeof(cmd),
+        "E64_ROOT='%s' sh '%s/ag.sh' flash_emmc_part '/dev/mmcblk0p5' '/mnt/store/slots/a/boot.img' 4096 00 0 >/dev/null 2>&1",
         cr_mdir, td);
     ASSERT_TRUE(system(cmd) != 0);
 
@@ -946,6 +951,11 @@ int main(void) {
     snprintf(
         cmd, sizeof(cmd),
         "./echo64 --dir '%s' --mock restore --board crown --boot '%s' --backup '%s' --volumes lk --yes >/dev/null 2>&1",
+        cr_ws, cr_boot, cr_bp);
+    ASSERT_TRUE(system(cmd) != 0);
+    snprintf(
+        cmd, sizeof(cmd),
+        "./echo64 --dir '%s' --mock restore --board crown --boot '%s' --backup '%s' --volumes expdb --yes >/dev/null 2>&1",
         cr_ws, cr_boot, cr_bp);
     ASSERT_TRUE(system(cmd) != 0);
     snprintf(
