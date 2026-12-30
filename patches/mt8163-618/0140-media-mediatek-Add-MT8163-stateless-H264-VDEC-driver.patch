@@ -1,0 +1,1566 @@
+From: Louis <louis@dnge.de>
+Date: Wed, 30 Dec 2026 22:35:00 +0100
+Subject: [PATCH] media: mediatek: add MT8163 stateless H.264 VDEC driver
+
+Add a clean-room V4L2 stateless H.264 hardware decoder driver for the
+MediaTek MT8163 VDEC block (V4L2_PIX_FMT_H264_SLICE via Media Request
+API -> V4L2_PIX_FMT_MM21 16x32 tiled NV12 capture buffers with zero-copy
+DMA-BUF export support).
+
+Tested bit-exact against FFmpeg software H.264 decoding across Baseline
+CAVLC and High CABAC 1280x800 I+P streams (~2.8 ms/frame at 364 MHz).
+
+Signed-off-by: Louis <louis@dnge.de>
+---
+ drivers/media/platform/mediatek/vcodec/Kconfig           |   11 +
+ drivers/media/platform/mediatek/vcodec/Makefile          |    1 +
+ drivers/media/platform/mediatek/vcodec/mtk_vdec_mt8163.c | 1510 ++++++++++++++++++++
+ 3 files changed, 1522 insertions(+)
+ create mode 100644 drivers/media/platform/mediatek/vcodec/mtk_vdec_mt8163.c
+
+diff --git a/drivers/media/platform/mediatek/vcodec/Kconfig b/drivers/media/platform/mediatek/vcodec/Kconfig
+index 1111111..2222222 100644
+--- a/drivers/media/platform/mediatek/vcodec/Kconfig
++++ b/drivers/media/platform/mediatek/vcodec/Kconfig
+@@ -34,3 +34,14 @@ config VIDEO_MEDIATEK_VCODEC
+ 
+ 	  To compile this driver as modules, choose M here: the
+ 	  modules will be called mtk-vcodec-dec and mtk-vcodec-enc.
++
++config VIDEO_MEDIATEK_MT8163_VDEC
++	tristate "Mediatek MT8163 stateless H.264 VDEC driver"
++	depends on VIDEO_DEV && MEDIA_CONTROLLER
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	select VIDEOBUF2_DMA_CONTIG
++	select V4L2_MEM2MEM_DEV
++	select V4L2_H264
++	help
++	  Clean-room V4L2 stateless H.264 hardware video decoder driver for
++	  MediaTek MT8163 (V4L2_PIX_FMT_H264_SLICE -> V4L2_PIX_FMT_MM21).
+diff --git a/drivers/media/platform/mediatek/vcodec/Makefile b/drivers/media/platform/mediatek/vcodec/Makefile
+index 1111111..2222222 100644
+--- a/drivers/media/platform/mediatek/vcodec/Makefile
++++ b/drivers/media/platform/mediatek/vcodec/Makefile
+@@ -3,3 +3,4 @@
+ obj-y += common/
+ obj-y += encoder/
+ obj-y += decoder/
++obj-$(CONFIG_VIDEO_MEDIATEK_MT8163_VDEC) += mtk_vdec_mt8163.o
+diff --git a/drivers/media/platform/mediatek/vcodec/mtk_vdec_mt8163.c b/drivers/media/platform/mediatek/vcodec/mtk_vdec_mt8163.c
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/drivers/media/platform/mediatek/vcodec/mtk_vdec_mt8163.c
+@@ -0,0 +1,1510 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Clean-room V4L2 stateless H.264 decoder driver for MediaTek MT8163 VDEC.
++ *
++ * Exposes a standard Linux V4L2 mem2mem stateless decoder:
++ *   OUTPUT  : V4L2_PIX_FMT_H264_SLICE (Annex-B slice-based, Request API)
++ *   CAPTURE : V4L2_PIX_FMT_MM21 (single contiguous DMA-contig plane, 16x32 Y / 16x16 UV tiles)
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_device.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++
++#include <media/media-device.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-h264.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++
++#define DRV_NAME "mtk-vdec-mt8163"
++
++/* Sub-block MMIO offsets within vcodec@16020000 (0x16020000..0x16029000) */
++#define VDEC_MISC_OFF     0x0000
++#define VDEC_VLD_OFF      0x1000
++#define VDEC_VLD_TOP_OFF  0x1800
++#define VDEC_MC_OFF       0x2000
++#define VDEC_AVC_VLD_OFF  0x3000
++#define VDEC_AVC_MV_OFF   0x4000
++
++#define MT8163_MIN_W      64U
++#define MT8163_MAX_W      1920U
++#define MT8163_MIN_H      64U
++#define MT8163_MAX_H      1088U
++
++#define MT8163_MAX_DPB    16U
++#define MT8163_BS_BUF_SZ  (2U * 1024U * 1024U)
++#define MT8163_PRED_SZ    0x8000U   /* 32 KiB */
++#define MT8163_VLD_WR_SZ  0xf000U   /* 60 KiB */
++#define MT8163_PP_WR_SZ   0x1e000U  /* 120 KiB */
++#define MT8163_MV_SLOT_SZ 0x100000U /* 1 MiB per DPB slot (covers >1080p) */
++
++struct mt8163_dma_buf {
++	void *cpu;
++	dma_addr_t dma;
++	size_t size;
++};
++
++struct mt8163_vdec_dev {
++	struct device *dev;
++	void __iomem *base;
++	struct regmap *vdecsys;
++	struct clk *clk_vdec;
++	struct clk *clk_larb;
++	int irq;
++
++	struct v4l2_device v4l2_dev;
++	struct video_device vfd;
++	struct media_device mdev;
++	struct v4l2_m2m_dev *m2m_dev;
++	struct mutex dev_mutex;
++	struct workqueue_struct *wq;
++
++	struct completion irq_done;
++	u32 last_irq_status;
++
++	/* Shared HW scratch DMA buffers (serialized by ordered wq) */
++	struct mt8163_dma_buf bs_buf;
++	struct mt8163_dma_buf pred_buf;
++	struct mt8163_dma_buf vld_wrap;
++	struct mt8163_dma_buf pp_wrap;
++};
++
++struct mt8163_vdec_ctx {
++	struct v4l2_fh fh;
++	struct mt8163_vdec_dev *dev;
++	struct v4l2_ctrl_handler ctrl_hdl;
++	struct work_struct job_work;
++
++	struct v4l2_pix_format_mplane src_fmt;
++	struct v4l2_pix_format_mplane dst_fmt;
++
++	/* Per-context DPB MV pool (one slice per capture buffer index) */
++	struct mt8163_dma_buf mv_pool;
++	u32 mv_slot_size;
++	u32 mv_num_slots;
++};
++
++static inline struct mt8163_vdec_ctx *file_to_ctx(struct file *file)
++{
++	return container_of(file->private_data, struct mt8163_vdec_ctx, fh);
++}
++
++static inline u32 vdec_read(struct mt8163_vdec_dev *d, u32 blk, u32 off)
++{
++	return readl(d->base + blk + off);
++}
++
++static inline void vdec_write(struct mt8163_vdec_dev *d, u32 blk, u32 off, u32 val)
++{
++	writel(val, d->base + blk + off);
++}
++
++static int mt8163_dma_alloc(struct device *dev, struct mt8163_dma_buf *b, size_t sz)
++{
++	b->cpu = dma_alloc_coherent(dev, sz, &b->dma, GFP_KERNEL);
++	if (!b->cpu)
++		return -ENOMEM;
++	b->size = sz;
++	memset(b->cpu, 0, sz);
++	return 0;
++}
++
++static void mt8163_dma_free(struct device *dev, struct mt8163_dma_buf *b)
++{
++	if (b->cpu) {
++		dma_free_coherent(dev, b->size, b->cpu, b->dma);
++		b->cpu = NULL;
++		b->dma = 0;
++		b->size = 0;
++	}
++}
++
++/* ---- Minimal RBSP Bitstream Scanner for Exact Slice-Header Bit Offsets ---- */
++struct rbsp_scan {
++	const u8 *ebsp;
++	size_t ebsp_len;
++	size_t byte_pos;
++	u8 cur_byte;
++	int bits_left;
++	int zeros;
++	u32 rbsp_bits_read;
++};
++
++static void rbsp_scan_init(struct rbsp_scan *s, const u8 *nal_after_hdr, size_t len)
++{
++	s->ebsp = nal_after_hdr;
++	s->ebsp_len = len;
++	s->byte_pos = 0;
++	s->cur_byte = 0;
++	s->bits_left = 0;
++	s->zeros = 0;
++	s->rbsp_bits_read = 0;
++}
++
++static u8 rbsp_next_byte(struct rbsp_scan *s)
++{
++	while (s->byte_pos < s->ebsp_len) {
++		u8 b = s->ebsp[s->byte_pos++];
++		if (s->zeros >= 2 && b == 0x03) {
++			s->zeros = 0;
++			continue;
++		}
++		if (b == 0x00)
++			s->zeros++;
++		else
++			s->zeros = 0;
++		return b;
++	}
++	return 0;
++}
++
++static u32 rbsp_u(struct rbsp_scan *s, int n)
++{
++	u32 v = 0;
++	int i;
++
++	for (i = 0; i < n; i++) {
++		if (s->bits_left == 0) {
++			s->cur_byte = rbsp_next_byte(s);
++			s->bits_left = 8;
++		}
++		s->bits_left--;
++		v = (v << 1) | ((s->cur_byte >> s->bits_left) & 1U);
++		s->rbsp_bits_read++;
++	}
++	return v;
++}
++
++static u32 rbsp_ue(struct rbsp_scan *s)
++{
++	int z = 0;
++
++	while (z < 31 && rbsp_u(s, 1) == 0)
++		z++;
++	if (z == 0)
++		return 0;
++	return ((1U << z) - 1U) + rbsp_u(s, z);
++}
++
++static void rbsp_se(struct rbsp_scan *s)
++{
++	(void)rbsp_ue(s);
++}
++
++struct slice_bit_layout {
++	u32 rbsp_header_bits;
++	bool has_pwt;
++	u32 pwt_bit_off;
++	u32 post_pwt_bits;
++};
++
++static void mt8163_scan_slice_header(const u8 *nal_after_hdr, size_t len,
++				     const struct v4l2_ctrl_h264_sps *sps,
++				     const struct v4l2_ctrl_h264_pps *pps,
++				     const struct v4l2_ctrl_h264_decode_params *dec,
++				     struct slice_bit_layout *out)
++{
++	struct rbsp_scan r;
++	u32 raw_st, slice_type, num_l0, num_l1;
++	bool idr = !!(dec->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC);
++	bool field_pic = false;
++	u32 after_pwt = 0;
++	u32 i;
++
++	memset(out, 0, sizeof(*out));
++	rbsp_scan_init(&r, nal_after_hdr, len);
++
++	rbsp_ue(&r); /* first_mb_in_slice */
++	raw_st = rbsp_ue(&r);
++	slice_type = raw_st % 5;
++	rbsp_ue(&r); /* pic_parameter_set_id */
++
++	if (sps->flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE)
++		rbsp_u(&r, 2);
++
++	rbsp_u(&r, sps->log2_max_frame_num_minus4 + 4);
++
++	if (!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY)) {
++		field_pic = rbsp_u(&r, 1) != 0;
++		if (field_pic)
++			rbsp_u(&r, 1); /* bottom_field_flag */
++	}
++
++	if (idr)
++		rbsp_ue(&r); /* idr_pic_id */
++
++	if (sps->pic_order_cnt_type == 0) {
++		rbsp_u(&r, sps->log2_max_pic_order_cnt_lsb_minus4 + 4);
++		if ((pps->flags & V4L2_H264_PPS_FLAG_BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT) &&
++		    !field_pic)
++			rbsp_se(&r);
++	} else if (sps->pic_order_cnt_type == 1 &&
++		   !(sps->flags & V4L2_H264_SPS_FLAG_DELTA_PIC_ORDER_ALWAYS_ZERO)) {
++		rbsp_se(&r);
++		if ((pps->flags & V4L2_H264_PPS_FLAG_BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT) &&
++		    !field_pic)
++			rbsp_se(&r);
++	}
++
++	if (pps->flags & V4L2_H264_PPS_FLAG_REDUNDANT_PIC_CNT_PRESENT)
++		rbsp_ue(&r);
++
++	if (slice_type == V4L2_H264_SLICE_TYPE_B)
++		rbsp_u(&r, 1); /* direct_spatial_mv_pred_flag */
++
++	num_l0 = pps->num_ref_idx_l0_default_active_minus1;
++	num_l1 = pps->num_ref_idx_l1_default_active_minus1;
++	if (slice_type == V4L2_H264_SLICE_TYPE_P ||
++	    slice_type == V4L2_H264_SLICE_TYPE_SP ||
++	    slice_type == V4L2_H264_SLICE_TYPE_B) {
++		if (rbsp_u(&r, 1)) {
++			num_l0 = rbsp_ue(&r);
++			if (slice_type == V4L2_H264_SLICE_TYPE_B)
++				num_l1 = rbsp_ue(&r);
++		}
++	}
++
++	/* ref_pic_list_modification */
++	if (slice_type != V4L2_H264_SLICE_TYPE_I && slice_type != V4L2_H264_SLICE_TYPE_SI) {
++		if (rbsp_u(&r, 1)) {
++			for (i = 0; i < 64; i++) {
++				u32 op = rbsp_ue(&r);
++				if (op == 3)
++					break;
++				rbsp_ue(&r);
++			}
++		}
++	}
++	if (slice_type == V4L2_H264_SLICE_TYPE_B) {
++		if (rbsp_u(&r, 1)) {
++			for (i = 0; i < 64; i++) {
++				u32 op = rbsp_ue(&r);
++				if (op == 3)
++					break;
++				rbsp_ue(&r);
++			}
++		}
++	}
++
++	/* pred_weight_table */
++	if (((pps->flags & V4L2_H264_PPS_FLAG_WEIGHTED_PRED) &&
++	     (slice_type == V4L2_H264_SLICE_TYPE_P || slice_type == V4L2_H264_SLICE_TYPE_SP)) ||
++	    (pps->weighted_bipred_idc == 1 && slice_type == V4L2_H264_SLICE_TYPE_B)) {
++		u32 chroma_array_type = (sps->flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE) ?
++					0 : sps->chroma_format_idc;
++		out->has_pwt = true;
++		out->pwt_bit_off = r.rbsp_bits_read;
++
++		rbsp_ue(&r); /* luma_log2_weight_denom */
++		if (chroma_array_type != 0)
++			rbsp_ue(&r); /* chroma_log2_weight_denom */
++		for (i = 0; i <= num_l0; i++) {
++			if (rbsp_u(&r, 1)) {
++				rbsp_se(&r);
++				rbsp_se(&r);
++			}
++			if (chroma_array_type != 0 && rbsp_u(&r, 1)) {
++				rbsp_se(&r);
++				rbsp_se(&r);
++				rbsp_se(&r);
++				rbsp_se(&r);
++			}
++		}
++		if (slice_type == V4L2_H264_SLICE_TYPE_B) {
++			for (i = 0; i <= num_l1; i++) {
++				if (rbsp_u(&r, 1)) {
++					rbsp_se(&r);
++					rbsp_se(&r);
++				}
++				if (chroma_array_type != 0 && rbsp_u(&r, 1)) {
++					rbsp_se(&r);
++					rbsp_se(&r);
++					rbsp_se(&r);
++					rbsp_se(&r);
++				}
++			}
++		}
++		after_pwt = r.rbsp_bits_read;
++	}
++
++	/* dec_ref_pic_marking */
++	if (dec->nal_ref_idc != 0) {
++		if (idr) {
++			rbsp_u(&r, 2); /* no_output_of_prior_pics + long_term_reference */
++		} else if (rbsp_u(&r, 1)) { /* adaptive_ref_pic_marking_mode_flag */
++			for (i = 0; i < 64; i++) {
++				u32 op = rbsp_ue(&r);
++				if (op == 0)
++					break;
++				if (op == 1 || op == 3)
++					rbsp_ue(&r);
++				if (op == 2)
++					rbsp_ue(&r);
++				if (op == 3 || op == 6)
++					rbsp_ue(&r);
++				if (op == 4)
++					rbsp_ue(&r);
++			}
++		}
++	}
++
++	if ((pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE) &&
++	    slice_type != V4L2_H264_SLICE_TYPE_I &&
++	    slice_type != V4L2_H264_SLICE_TYPE_SI)
++		rbsp_ue(&r); /* cabac_init_idc */
++
++	rbsp_se(&r); /* slice_qp_delta */
++
++	if (slice_type == V4L2_H264_SLICE_TYPE_SP || slice_type == V4L2_H264_SLICE_TYPE_SI) {
++		if (slice_type == V4L2_H264_SLICE_TYPE_SP)
++			rbsp_u(&r, 1); /* sp_for_switch_flag */
++		rbsp_se(&r); /* slice_qs_delta */
++	}
++
++	if (pps->flags & V4L2_H264_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT) {
++		u32 ddf = rbsp_ue(&r);
++		if (ddf != 1) {
++			rbsp_se(&r); /* alpha */
++			rbsp_se(&r); /* beta */
++		}
++	}
++
++	out->rbsp_header_bits = r.rbsp_bits_read;
++	if (out->has_pwt)
++		out->post_pwt_bits = r.rbsp_bits_read - after_pwt;
++}
++
++/* ---- MT8163 Hardware Helpers ---- */
++static void mt8163_wait_vld_nop(struct mt8163_vdec_dev *d)
++{
++	int i;
++
++	if (!(vdec_read(d, VDEC_VLD_OFF, 0xf4) & BIT(15)))
++		return;
++	for (i = 0; i < 50000; i++) {
++		if (vdec_read(d, VDEC_VLD_OFF, 0xf4) & BIT(0))
++			return;
++		cpu_relax();
++	}
++}
++
++static bool mt8163_wait_fetch_ok(struct mt8163_vdec_dev *d)
++{
++	int i;
++
++	for (i = 0; i < 4096; i++) {
++		if (vdec_read(d, VDEC_VLD_OFF, 0xe8) & BIT(0))
++			return true;
++		udelay(1);
++	}
++	return false;
++}
++
++static void mt8163_shift_rbsp_bits(struct mt8163_vdec_dev *d, u32 nbits)
++{
++	while (nbits > 0) {
++		u32 chunk = nbits > 32 ? 32 : nbits;
++		(void)vdec_read(d, VDEC_AVC_VLD_OFF, chunk << 2);
++		nbits -= chunk;
++	}
++}
++
++static void mt8163_write_scaling_list(struct mt8163_vdec_dev *d, u32 idx, const u8 *mat)
++{
++	u32 base = (idx <= 5) ? (idx * 16U) : (idx == 6 ? 0x60U : 0xa0U);
++	u32 sz = (idx <= 5) ? 16U : 64U;
++	u32 off;
++
++	for (off = 0; off < sz; off += 4) {
++		u32 addr = base + off;
++		u32 word = ((u32)mat[off + 0] << 24) |
++			   ((u32)mat[off + 1] << 16) |
++			   ((u32)mat[off + 2] << 8) |
++			   ((u32)mat[off + 3] << 0);
++		vdec_write(d, VDEC_VLD_OFF, 0x260, addr + 0x200U);
++		vdec_write(d, VDEC_VLD_OFF, 0x264, word);
++		vdec_write(d, VDEC_VLD_OFF, 0x260, addr + 0x100U);
++	}
++}
++
++static irqreturn_t mt8163_vdec_irq(int irq, void *priv)
++{
++	struct mt8163_vdec_dev *d = priv;
++	u32 st = vdec_read(d, VDEC_MISC_OFF, 0xa4);
++
++	if (!(st & BIT(16)))
++		return IRQ_NONE;
++
++	d->last_irq_status = st;
++	vdec_write(d, VDEC_MISC_OFF, 0xa4, st | 0x11U);
++	vdec_write(d, VDEC_MISC_OFF, 0xa4, vdec_read(d, VDEC_MISC_OFF, 0xa4) & ~0x10U);
++	vdec_write(d, VDEC_MISC_OFF, 0xc8, 0x000000f7U);
++	vdec_write(d, VDEC_MISC_OFF, 0xcc, 0x13a20100U);
++	complete(&d->irq_done);
++	return IRQ_HANDLED;
++}
++
++static const void *mt8163_find_ctrl_data(struct mt8163_vdec_ctx *ctx, u32 id)
++{
++	struct v4l2_ctrl *ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, id);
++
++	return ctrl ? ctrl->p_cur.p : NULL;
++}
++
++static int mt8163_hw_decode_slice(struct mt8163_vdec_ctx *ctx,
++				  struct vb2_v4l2_buffer *src_buf,
++				  struct vb2_v4l2_buffer *dst_buf)
++{
++	struct mt8163_vdec_dev *d = ctx->dev;
++	const struct v4l2_ctrl_h264_sps *sps;
++	const struct v4l2_ctrl_h264_pps *pps;
++	const struct v4l2_ctrl_h264_scaling_matrix *scale;
++	const struct v4l2_ctrl_h264_decode_params *dec;
++	const struct v4l2_ctrl_h264_slice_params *slice;
++	struct vb2_queue *cap_q;
++	struct slice_bit_layout layout;
++	const u8 *src_vaddr;
++	u8 *bs_cpu = d->bs_buf.cpu;
++	size_t src_len, sc_len;
++	u32 mb_w, mb_h, coded_w, coded_h, stride, aligned_h, y_plane_size, dram_pic_area;
++	u32 bs_iova, wptr_iova, curr_y_iova, curr_mv_iova, mv_guard_s, mv_guard_e;
++	u32 slice_type, max_fn, sps_reg, pps0, pps1, shdr_98, shdr_9c;
++	u32 curr_slot, i, m_val;
++	bool idr, cabac, frame_mbs_only, mbaff, direct_8x8, has_scale;
++	unsigned long rem;
++	int ret = 0;
++
++	sps   = mt8163_find_ctrl_data(ctx, V4L2_CID_STATELESS_H264_SPS);
++	pps   = mt8163_find_ctrl_data(ctx, V4L2_CID_STATELESS_H264_PPS);
++	scale = mt8163_find_ctrl_data(ctx, V4L2_CID_STATELESS_H264_SCALING_MATRIX);
++	dec   = mt8163_find_ctrl_data(ctx, V4L2_CID_STATELESS_H264_DECODE_PARAMS);
++	slice = mt8163_find_ctrl_data(ctx, V4L2_CID_STATELESS_H264_SLICE_PARAMS);
++	if (!sps || !pps || !dec || !slice)
++		return -EINVAL;
++
++	slice_type = slice->slice_type % 5;
++	if (slice_type != V4L2_H264_SLICE_TYPE_I && slice_type != V4L2_H264_SLICE_TYPE_P)
++		return -EINVAL;
++
++	src_vaddr = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
++	src_len = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
++	if (!src_vaddr || src_len < 5 || src_len + 0x200U > d->bs_buf.size)
++		return -EINVAL;
++
++	/* Copy slice bitstream into 16-byte aligned DMA buffer + AUD sentinel + 0x100 zeros */
++	memcpy(bs_cpu, src_vaddr, src_len);
++	bs_cpu[src_len + 0] = 0x00;
++	bs_cpu[src_len + 1] = 0x00;
++	bs_cpu[src_len + 2] = 0x00;
++	bs_cpu[src_len + 3] = 0x01;
++	bs_cpu[src_len + 4] = 0x09;
++	memset(bs_cpu + src_len + 5, 0, 0x100);
++
++	if (bs_cpu[0] == 0 && bs_cpu[1] == 0 && bs_cpu[2] == 0 && bs_cpu[3] == 1)
++		sc_len = 4;
++	else if (bs_cpu[0] == 0 && bs_cpu[1] == 0 && bs_cpu[2] == 1)
++		sc_len = 3;
++	else
++		return -EINVAL;
++
++	mt8163_scan_slice_header(bs_cpu + sc_len + 1, src_len - (sc_len + 1),
++				 sps, pps, dec, &layout);
++
++	mb_w = (u32)sps->pic_width_in_mbs_minus1 + 1U;
++	mb_h = (u32)sps->pic_height_in_map_units_minus1 + 1U;
++	coded_w = mb_w * 16U;
++	coded_h = mb_h * 16U;
++	stride = ALIGN(coded_w, 16U);
++	aligned_h = ALIGN(coded_h, 32U);
++	y_plane_size = stride * aligned_h;
++	dram_pic_area = (((y_plane_size * 3U) >> 2) + 0x1ffU) & 0x7ffffe00U;
++
++	if (vb2_plane_size(&dst_buf->vb2_buf, 0) < (y_plane_size * 3U) / 2U)
++		return -EINVAL;
++
++	curr_y_iova = (u32)vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
++	curr_slot = dst_buf->vb2_buf.index;
++	if (curr_slot >= ctx->mv_num_slots)
++		curr_slot = 0;
++	curr_mv_iova = (u32)(ctx->mv_pool.dma + (dma_addr_t)curr_slot * ctx->mv_slot_size);
++	mv_guard_s = (u32)ctx->mv_pool.dma;
++	mv_guard_e = (u32)(ctx->mv_pool.dma + ctx->mv_pool.size);
++
++	bs_iova = (u32)d->bs_buf.dma;
++	wptr_iova = bs_iova + (u32)src_len + 0x100U;
++
++	idr = !!(dec->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC);
++	cabac = !!(pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE);
++	frame_mbs_only = !!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY);
++	mbaff = !!(sps->flags & V4L2_H264_SPS_FLAG_MB_ADAPTIVE_FRAME_FIELD);
++	direct_8x8 = !!(sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE);
++	has_scale = !!(pps->flags & V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT);
++	max_fn = 1U << ((sps->log2_max_frame_num_minus4 & 0xfU) + 4U);
++
++	ret = pm_runtime_resume_and_get(d->dev);
++	if (ret < 0)
++		return ret;
++
++	/* Phase 1: Hardware Reset & Init */
++	regmap_write(d->vdecsys, 0x00, 1);
++	(void)vdec_read(d, VDEC_MISC_OFF, 0x00);
++	mt8163_wait_vld_nop(d);
++	vdec_write(d, VDEC_VLD_OFF, 0x108, 0x00000101U);
++	vdec_write(d, VDEC_MISC_OFF, 0x84, 0x00000002U);
++	vdec_write(d, VDEC_MISC_OFF, 0x00,
++		   (vdec_read(d, VDEC_MISC_OFF, 0x00) & 0xff400000U) | 0x00801ff0U);
++	(void)vdec_read(d, VDEC_MISC_OFF, 0x00);
++	vdec_write(d, VDEC_MISC_OFF, 0xc8, 0x000001f7U);
++	vdec_write(d, VDEC_MISC_OFF, 0xcc, 0x53e20180U);
++	vdec_write(d, VDEC_MISC_OFF, 0x178, 0x00000060U);
++	vdec_write(d, VDEC_MISC_OFF, 0xf4, 0x00000000U);
++	vdec_write(d, VDEC_MISC_OFF, 0x84, 0x00000002U);
++	vdec_write(d, VDEC_VLD_OFF, 0x108, 0x00000000U);
++	regmap_write(d->vdecsys, 0x18, 1);
++	vdec_write(d, VDEC_MISC_OFF, 0xec, 0x00000001U);
++	vdec_write(d, VDEC_MISC_OFF, 0x04, 0x00000010U);
++	vdec_write(d, VDEC_MISC_OFF, 0x160, 0x0065ff10U);
++
++	/* Phase 2: Bitstream FIFO & Barrel Shifter Init */
++	vdec_write(d, VDEC_VLD_OFF, 0xc0, 0x00040000U);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x84, 0xae00e007U);
++	vdec_write(d, VDEC_VLD_TOP_OFF, 0x54, vdec_read(d, VDEC_VLD_TOP_OFF, 0x54) | 1U);
++	vdec_write(d, VDEC_MC_OFF, 0x24, 0x00000006U);
++	vdec_write(d, VDEC_VLD_OFF, 0xb4, bs_iova >> 6);
++	vdec_write(d, VDEC_VLD_OFF, 0xb8, wptr_iova >> 6);
++	vdec_write(d, VDEC_VLD_TOP_OFF, 0x28, (u32)d->pred_buf.dma);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x28c, 1U);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x28c, 0U);
++
++	mt8163_wait_vld_nop(d);
++	vdec_write(d, VDEC_VLD_OFF, 0x110, vdec_read(d, VDEC_VLD_OFF, 0x110) | 1U);
++	vdec_write(d, VDEC_VLD_OFF, 0xb0, bs_iova);
++	vdec_write(d, VDEC_VLD_OFF, 0xb0, bs_iova);
++	vdec_write(d, VDEC_VLD_OFF, 0x110, wptr_iova);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x28c, 1U);
++	vdec_write(d, VDEC_VLD_OFF, 0x108, 0x100U);
++	vdec_write(d, VDEC_VLD_OFF, 0x108, 0U);
++	vdec_write(d, VDEC_VLD_OFF, 0xcc, 0U);
++	vdec_write(d, VDEC_VLD_OFF, 0x8c, 0x00100000U);
++	if (!mt8163_wait_fetch_ok(d)) {
++		dev_err(d->dev, "VLD fetch timeout\n");
++		ret = -ETIMEDOUT;
++		goto out_pm;
++	}
++	vdec_write(d, VDEC_VLD_OFF, 0x8c, 0x00800000U);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x28c, 0U);
++	(void)vdec_read(d, VDEC_AVC_VLD_OFF, 0x00);
++
++	/* Consume Annex-B start code + NAL header byte */
++	mt8163_shift_rbsp_bits(d, (u32)(sc_len + 1) * 8U);
++
++	/* Phase 3: Reference Lists, POC, Scaling Lists, SPS/PPS/Slice */
++	vdec_write(d, VDEC_MC_OFF, 0x564, 0U);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x228, 1U);
++	for (i = 0; i < 4096; i++) {
++		if (!(vdec_read(d, VDEC_AVC_VLD_OFF, 0x228) & 1U))
++			break;
++		udelay(1);
++	}
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0xa0, max_fn);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0xa4, dec->frame_num);
++
++	for (i = 0; i < 32; i++) {
++		vdec_write(d, VDEC_MC_OFF, 0x3dc + 4U * i, curr_y_iova);
++		vdec_write(d, VDEC_AVC_MV_OFF, 0x180 + 4U * i, curr_mv_iova >> 4);
++	}
++
++	if (slice_type == V4L2_H264_SLICE_TYPE_P) {
++		u32 num_l0 = min_t(u32, (u32)slice->num_ref_idx_l0_active_minus1 + 1U, 32U);
++		cap_q = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++
++		for (i = 0; i < num_l0; i++) {
++			u8 dpb_idx = slice->ref_pic_list0[i].index;
++			const struct v4l2_h264_dpb_entry *dpb;
++			struct vb2_buffer *ref_vb = NULL;
++			u32 ref_y = curr_y_iova;
++			u32 ref_slot = curr_slot;
++			u32 is_lt = 0, top_le_bot = 1, mv_common;
++			s32 pic_num = 0;
++
++			if (dpb_idx < V4L2_H264_NUM_DPB_ENTRIES) {
++				dpb = &dec->dpb[dpb_idx];
++				if (dpb->flags & V4L2_H264_DPB_ENTRY_FLAG_VALID) {
++					ref_vb = vb2_find_buffer(cap_q, dpb->reference_ts);
++					if (ref_vb) {
++						ref_y = (u32)vb2_dma_contig_plane_dma_addr(ref_vb, 0);
++						ref_slot = ref_vb->index;
++					}
++					is_lt = !!(dpb->flags & V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM);
++					if (is_lt) {
++						pic_num = (s32)dpb->pic_num;
++					} else {
++						pic_num = (s32)dpb->frame_num;
++						if (dpb->frame_num > dec->frame_num)
++							pic_num -= (s32)max_fn;
++					}
++					top_le_bot = (dpb->top_field_order_cnt <=
++						      dpb->bottom_field_order_cnt) ? 1U : 0U;
++				}
++			}
++
++			mv_common = ((ref_slot & 0x1fU) << 23) |
++				    (top_le_bot << 21) |
++				    (is_lt << 20) |
++				    ((u32)mbaff << 18);
++
++			vdec_write(d, VDEC_MC_OFF, 0x3dc + 4U * i, ref_y);
++			vdec_write(d, VDEC_AVC_VLD_OFF, 0xa8 + 4U * i,
++				   ((u32)pic_num & 0x7ffffU) | (is_lt << 19));
++			vdec_write(d, VDEC_AVC_MV_OFF, 0x00 + 8U * i, mv_common);
++			vdec_write(d, VDEC_AVC_MV_OFF, 0x04 + 8U * i, mv_common | BIT(22));
++		}
++	}
++
++	vdec_write(d, VDEC_AVC_MV_OFF, 0x204, (u32)dec->top_field_order_cnt & 0x3ffffU);
++	vdec_write(d, VDEC_AVC_MV_OFF, 0x208, (u32)dec->bottom_field_order_cnt & 0x3ffffU);
++	vdec_write(d, VDEC_AVC_MV_OFF, 0x200,
++		   (u32)min(dec->top_field_order_cnt, dec->bottom_field_order_cnt) & 0x3ffffU);
++
++	if (has_scale && scale) {
++		for (i = 0; i < 6; i++)
++			mt8163_write_scaling_list(d, i, scale->scaling_list_4x4[i]);
++		mt8163_write_scaling_list(d, 6, scale->scaling_list_8x8[0]);
++		mt8163_write_scaling_list(d, 7, scale->scaling_list_8x8[1]);
++	}
++
++	sps_reg = (sps->chroma_format_idc & 0x3U) |
++		  ((sps->log2_max_frame_num_minus4 & 0xfU) << 2) |
++		  ((sps->pic_order_cnt_type & 0x3U) << 6) |
++		  ((sps->log2_max_pic_order_cnt_lsb_minus4 & 0xfU) << 8) |
++		  ((!!(sps->flags & V4L2_H264_SPS_FLAG_DELTA_PIC_ORDER_ALWAYS_ZERO)) << 12) |
++		  ((sps->max_num_ref_frames & 0x1fU) << 13) |
++		  ((u32)frame_mbs_only << 18) |
++		  ((u32)mbaff << 19) |
++		  ((u32)direct_8x8 << 20) |
++		  0x00200000U;
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x88, sps_reg);
++	vdec_write(d, VDEC_VLD_TOP_OFF, 0x68,
++		   ((mb_w - 1U) & 0xffffU) | (((mb_h - 1U) & 0xffffU) << 16));
++	vdec_write(d, VDEC_VLD_TOP_OFF, 0x100, 0U);
++
++	pps0 = ((u32)cabac << 0) |
++	       ((!!(pps->flags & V4L2_H264_PPS_FLAG_BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT)) << 1) |
++	       ((!!(pps->flags & V4L2_H264_PPS_FLAG_WEIGHTED_PRED)) << 2) |
++	       ((pps->weighted_bipred_idc & 0x3U) << 3) |
++	       (((u32)(s32)pps->pic_init_qp_minus26 & 0x3fU) << 5) |
++	       (((u32)(s32)pps->chroma_qp_index_offset & 0x1fU) << 11) |
++	       ((!!(pps->flags & V4L2_H264_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT)) << 16) |
++	       ((!!(pps->flags & V4L2_H264_PPS_FLAG_CONSTRAINED_INTRA_PRED)) << 17) |
++	       ((!!(pps->flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE)) << 18) |
++	       (((u32)(s32)pps->second_chroma_qp_index_offset & 0x1fU) << 19);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x90, pps0);
++
++	pps1 = (pps->num_ref_idx_l0_default_active_minus1 & 0x1fU) |
++	       ((pps->num_ref_idx_l1_default_active_minus1 & 0x1fU) << 5) |
++	       (has_scale ? 0x0007fc00U : 0U);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x94, pps1);
++
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x8c,
++		   (vdec_read(d, VDEC_AVC_VLD_OFF, 0x8c) & ~0x0001ffffU) |
++		   (slice->first_mb_in_slice & 0x1fffU));
++
++	shdr_98 = (vdec_read(d, VDEC_AVC_VLD_OFF, 0x98) & 0x1fffU) |
++		  ((slice_type & 0xfU) << 13) |
++		  ((slice->num_ref_idx_l0_active_minus1 & 0x1fU) << 20) |
++		  ((slice->num_ref_idx_l1_active_minus1 & 0x1fU) << 25);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x98, shdr_98);
++
++	/* Position barrel shifter to slice_data(), running HW pred_weight_table if active */
++	if (layout.has_pwt) {
++		mt8163_shift_rbsp_bits(d, layout.pwt_bit_off);
++		m_val = vdec_read(d, VDEC_MISC_OFF, 0xf0);
++		vdec_write(d, VDEC_MISC_OFF, 0xf0, m_val | 1U);
++		vdec_write(d, VDEC_AVC_VLD_OFF, 0x230, 1U);
++		for (i = 0; i < 4096; i++) {
++			if (vdec_read(d, VDEC_AVC_VLD_OFF, 0x230) != 0)
++				break;
++			udelay(1);
++		}
++		vdec_write(d, VDEC_AVC_VLD_OFF, 0xf0, m_val & ~1U);
++		mt8163_shift_rbsp_bits(d, layout.post_pwt_bits);
++	} else {
++		mt8163_shift_rbsp_bits(d, layout.rbsp_header_bits);
++	}
++
++	/* Phase 4: Decode Trigger */
++	if (direct_8x8)
++		vdec_write(d, VDEC_AVC_MV_OFF, 0x220,
++			   vdec_read(d, VDEC_AVC_MV_OFF, 0x220) | 0x20U);
++
++	vdec_write(d, VDEC_MISC_OFF, 0x04, 0x00000003U);
++	vdec_write(d, VDEC_MC_OFF, 0x90, 0x00000004U);
++	vdec_write(d, VDEC_VLD_TOP_OFF, 0x58, 0xffffffffU);
++	vdec_write(d, VDEC_MC_OFF, 0x208, coded_w);
++	vdec_write(d, VDEC_MC_OFF, 0x20c, coded_h);
++	vdec_write(d, VDEC_MISC_OFF, 0x04, 0x00000010U);
++	vdec_write(d, VDEC_VLD_TOP_OFF, 0x70, (coded_w & 0xffffU) | (coded_h << 16));
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x280, 0xbfdfb0f7U);
++
++	vdec_write(d, VDEC_MC_OFF, 0x220, 1U);
++	vdec_write(d, VDEC_MC_OFF, 0x224, curr_y_iova >> 9);
++	vdec_write(d, VDEC_MC_OFF, 0x228, (curr_y_iova + y_plane_size) >> 8);
++	vdec_write(d, VDEC_MC_OFF, 0x250, 1U);
++	vdec_write(d, VDEC_MC_OFF, 0x238, 3U);
++	vdec_write(d, VDEC_MC_OFF, 0x260, mb_w - 1U);
++	vdec_write(d, VDEC_MC_OFF, 0x264, mb_h - 1U);
++	vdec_write(d, VDEC_MC_OFF, 0x22c, mb_w);
++	vdec_write(d, VDEC_MC_OFF, 0x850, (curr_y_iova + (y_plane_size * 3U) / 2U) >> 4);
++	vdec_write(d, VDEC_MC_OFF, 0x854, curr_y_iova >> 4);
++	vdec_write(d, VDEC_MC_OFF, 0x858, 1U);
++	vdec_write(d, VDEC_MC_OFF, 0x5e4, 0x00020000U);
++	vdec_write(d, VDEC_MC_OFF, 0x560, curr_y_iova);
++	vdec_write(d, VDEC_MC_OFF, 0x55c, y_plane_size);
++	vdec_write(d, VDEC_MC_OFF, 0x980, mb_w);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x2c8, 0xf9040039U);
++	vdec_write(d, VDEC_AVC_MV_OFF, 0x20c, curr_mv_iova >> 4);
++
++	shdr_9c = ((u32)(s32)slice->slice_qp_delta & 0x7fU) |
++		  ((slice->disable_deblocking_filter_idc & 0x3U) << 7) |
++		  (((u32)(s32)slice->slice_alpha_c0_offset_div2 & 0xfU) << 9) |
++		  (((u32)(s32)slice->slice_beta_offset_div2 & 0xfU) << 13) |
++		  ((dec->nal_ref_idc & 0x3U) << 17) |
++		  ((u32)idr << 19) |
++		  ((slice->cabac_init_idc & 0x3U) << 20);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x9c, shdr_9c);
++
++	if (cabac)
++		vdec_write(d, VDEC_AVC_VLD_OFF, 0x234, 1U);
++	for (i = 0; i < 4096; i++) {
++		if (!(vdec_read(d, VDEC_AVC_VLD_OFF, 0x25c) & BIT(25)))
++			break;
++		udelay(1);
++	}
++
++	vdec_write(d, VDEC_MC_OFF, 0x5e4, vdec_read(d, VDEC_MC_OFF, 0x5e4) | 0x1000U);
++	vdec_write(d, VDEC_MC_OFF, 0x920, vdec_read(d, VDEC_MC_OFF, 0x920) | BIT(24));
++	vdec_write(d, VDEC_MC_OFF, 0x768, (vdec_read(d, VDEC_MC_OFF, 0x768) & ~7U) | 4U);
++	vdec_write(d, VDEC_MISC_OFF, 0xf0, vdec_read(d, VDEC_MISC_OFF, 0xf0) | 1U);
++	vdec_write(d, VDEC_VLD_TOP_OFF, 0x6c, mb_w * mb_h);
++	vdec_write(d, VDEC_VLD_TOP_OFF, 0x50, 0xffffffffU);
++	vdec_write(d, VDEC_MC_OFF, 0xa20, (u32)d->vld_wrap.dma);
++	vdec_write(d, VDEC_MC_OFF, 0xa24, (u32)d->pp_wrap.dma);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x2d0, 0x00000101U);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x2d4, 0x0000c210U);
++	(void)vdec_read(d, VDEC_AVC_VLD_OFF, 0x00);
++
++	vdec_write(d, VDEC_MISC_OFF, 0x28, vdec_read(d, VDEC_MISC_OFF, 0x28) | 1U);
++	vdec_write(d, VDEC_MISC_OFF, 0x3c, curr_y_iova);
++	vdec_write(d, VDEC_MISC_OFF, 0x40, curr_y_iova + dram_pic_area);
++	vdec_write(d, VDEC_MISC_OFF, 0x54, mv_guard_s);
++	vdec_write(d, VDEC_MISC_OFF, 0x58, mv_guard_e);
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x84, 0xae80e007U);
++
++	reinit_completion(&d->irq_done);
++	d->last_irq_status = 0;
++	vdec_write(d, VDEC_AVC_VLD_OFF, 0x238, 1U);
++
++	rem = wait_for_completion_timeout(&d->irq_done, msecs_to_jiffies(250));
++	if (rem == 0) {
++		dev_warn(d->dev, "decode timeout (mb=%u,%u fin=%#x err=%#x)\n",
++			 vdec_read(d, VDEC_MC_OFF, 0x28),
++			 vdec_read(d, VDEC_MC_OFF, 0x2c),
++			 vdec_read(d, VDEC_AVC_VLD_OFF, 0x274),
++			 vdec_read(d, VDEC_AVC_VLD_OFF, 0x278));
++		vdec_write(d, VDEC_MISC_OFF, 0x100, vdec_read(d, VDEC_MISC_OFF, 0x100) | 1U);
++		for (i = 0; i < 4096; i++) {
++			if ((vdec_read(d, VDEC_MISC_OFF, 0x104) & 0x11U) == 0x11U)
++				break;
++			udelay(1);
++		}
++		vdec_write(d, VDEC_VLD_OFF, 0x108, 0x00000101U);
++		vdec_write(d, VDEC_VLD_OFF, 0x108, 0U);
++		ret = -ETIMEDOUT;
++	} else {
++		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, (y_plane_size * 3U) / 2U);
++	}
++
++out_pm:
++	pm_runtime_put_autosuspend(d->dev);
++	return ret;
++}
++
++/* ---- V4L2 Mem2Mem Job Execution ---- */
++static void mt8163_job_work(struct work_struct *work)
++{
++	struct mt8163_vdec_ctx *ctx = container_of(work, struct mt8163_vdec_ctx, job_work);
++	struct mt8163_vdec_dev *d = ctx->dev;
++	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++	struct media_request *src_req;
++	int ret;
++
++	src_buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
++	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++	if (!src_buf || !dst_buf) {
++		v4l2_m2m_job_finish(d->m2m_dev, ctx->fh.m2m_ctx);
++		return;
++	}
++
++	src_req = src_buf->vb2_buf.req_obj.req;
++	if (src_req)
++		v4l2_ctrl_request_setup(src_req, &ctx->ctrl_hdl);
++
++	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf, true);
++
++	ret = mt8163_hw_decode_slice(ctx, src_buf, dst_buf);
++
++	if (src_req)
++		v4l2_ctrl_request_complete(src_req, &ctx->ctrl_hdl);
++
++	if (ret == 0 && (src_buf->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF)) {
++		v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
++		v4l2_m2m_job_finish(d->m2m_dev, ctx->fh.m2m_ctx);
++	} else {
++		v4l2_m2m_buf_done_and_job_finish(d->m2m_dev, ctx->fh.m2m_ctx,
++						 ret == 0 ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
++	}
++}
++
++static void mt8163_device_run(void *priv)
++{
++	struct mt8163_vdec_ctx *ctx = priv;
++
++	queue_work(ctx->dev->wq, &ctx->job_work);
++}
++
++static const struct v4l2_m2m_ops mt8163_m2m_ops = {
++	.device_run = mt8163_device_run,
++};
++
++/* ---- V4L2 Format & IOCTL Helpers ---- */
++static void mt8163_fill_src_fmt(struct v4l2_pix_format_mplane *f, u32 w, u32 h)
++{
++	w = clamp(ALIGN(w, 16U), MT8163_MIN_W, MT8163_MAX_W);
++	h = clamp(ALIGN(h, 16U), MT8163_MIN_H, MT8163_MAX_H);
++	f->pixelformat = V4L2_PIX_FMT_H264_SLICE;
++	f->width = w;
++	f->height = h;
++	f->field = V4L2_FIELD_NONE;
++	f->num_planes = 1;
++	f->plane_fmt[0].bytesperline = 0;
++	if (f->plane_fmt[0].sizeimage < 256U * 1024U)
++		f->plane_fmt[0].sizeimage = 1024U * 1024U;
++	if (f->plane_fmt[0].sizeimage > MT8163_BS_BUF_SZ - 0x200U)
++		f->plane_fmt[0].sizeimage = MT8163_BS_BUF_SZ - 0x200U;
++}
++
++static void mt8163_fill_dst_fmt(struct v4l2_pix_format_mplane *f, u32 w, u32 h)
++{
++	u32 stride, aligned_h, y_sz;
++
++	w = clamp(ALIGN(w, 16U), MT8163_MIN_W, MT8163_MAX_W);
++	h = clamp(ALIGN(h, 32U), MT8163_MIN_H, MT8163_MAX_H);
++	stride = ALIGN(w, 16U);
++	aligned_h = ALIGN(h, 32U);
++	y_sz = stride * aligned_h;
++
++	f->pixelformat = V4L2_PIX_FMT_MM21;
++	f->width = w;
++	f->height = h;
++	f->field = V4L2_FIELD_NONE;
++	f->num_planes = 1;
++	f->plane_fmt[0].bytesperline = stride;
++	f->plane_fmt[0].sizeimage = (y_sz * 3U) / 2U;
++}
++
++static int mt8163_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, DRV_NAME, sizeof(cap->driver));
++	strscpy(cap->card, "MT8163 Stateless H.264 VDEC", sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", DRV_NAME);
++	return 0;
++}
++
++static int mt8163_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	if (f->index != 0)
++		return -EINVAL;
++	f->pixelformat = V4L2_PIX_FMT_H264_SLICE;
++	return 0;
++}
++
++static int mt8163_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	if (f->index != 0)
++		return -EINVAL;
++	f->pixelformat = V4L2_PIX_FMT_MM21;
++	return 0;
++}
++
++static int mt8163_g_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct mt8163_vdec_ctx *ctx = file_to_ctx(file);
++
++	f->fmt.pix_mp = ctx->src_fmt;
++	return 0;
++}
++
++static int mt8163_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct mt8163_vdec_ctx *ctx = file_to_ctx(file);
++
++	f->fmt.pix_mp = ctx->dst_fmt;
++	return 0;
++}
++
++static int mt8163_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	mt8163_fill_src_fmt(&f->fmt.pix_mp, f->fmt.pix_mp.width, f->fmt.pix_mp.height);
++	return 0;
++}
++
++static int mt8163_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	mt8163_fill_dst_fmt(&f->fmt.pix_mp, f->fmt.pix_mp.width, f->fmt.pix_mp.height);
++	return 0;
++}
++
++static int mt8163_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct mt8163_vdec_ctx *ctx = file_to_ctx(file);
++	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	mt8163_fill_src_fmt(&f->fmt.pix_mp, f->fmt.pix_mp.width, f->fmt.pix_mp.height);
++	ctx->src_fmt = f->fmt.pix_mp;
++	mt8163_fill_dst_fmt(&ctx->dst_fmt, ctx->src_fmt.width, ctx->src_fmt.height);
++	return 0;
++}
++
++static int mt8163_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct mt8163_vdec_ctx *ctx = file_to_ctx(file);
++	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	mt8163_fill_dst_fmt(&f->fmt.pix_mp, f->fmt.pix_mp.width, f->fmt.pix_mp.height);
++	ctx->dst_fmt = f->fmt.pix_mp;
++	return 0;
++}
++
++static int mt8163_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fsize)
++{
++	if (fsize->index != 0)
++		return -EINVAL;
++	if (fsize->pixel_format != V4L2_PIX_FMT_H264_SLICE &&
++	    fsize->pixel_format != V4L2_PIX_FMT_MM21)
++		return -EINVAL;
++
++	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
++	fsize->stepwise.min_width = MT8163_MIN_W;
++	fsize->stepwise.max_width = MT8163_MAX_W;
++	fsize->stepwise.step_width = 16;
++	fsize->stepwise.min_height = MT8163_MIN_H;
++	fsize->stepwise.max_height = MT8163_MAX_H;
++	fsize->stepwise.step_height = 16;
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops mt8163_ioctl_ops = {
++	.vidioc_querycap          = mt8163_querycap,
++	.vidioc_enum_fmt_vid_out  = mt8163_enum_fmt_out,
++	.vidioc_enum_fmt_vid_cap  = mt8163_enum_fmt_cap,
++	.vidioc_g_fmt_vid_out_mplane   = mt8163_g_fmt_out,
++	.vidioc_g_fmt_vid_cap_mplane   = mt8163_g_fmt_cap,
++	.vidioc_try_fmt_vid_out_mplane = mt8163_try_fmt_out,
++	.vidioc_try_fmt_vid_cap_mplane = mt8163_try_fmt_cap,
++	.vidioc_s_fmt_vid_out_mplane   = mt8163_s_fmt_out,
++	.vidioc_s_fmt_vid_cap_mplane   = mt8163_s_fmt_cap,
++	.vidioc_enum_framesizes   = mt8163_enum_framesizes,
++
++	.vidioc_reqbufs           = v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf          = v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf              = v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf             = v4l2_m2m_ioctl_dqbuf,
++	.vidioc_prepare_buf       = v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_create_bufs       = v4l2_m2m_ioctl_create_bufs,
++	.vidioc_expbuf            = v4l2_m2m_ioctl_expbuf,
++	.vidioc_streamon          = v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff         = v4l2_m2m_ioctl_streamoff,
++	.vidioc_subscribe_event   = v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
++};
++
++/* ---- VB2 Queue Ops ---- */
++static int mt8163_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
++			      unsigned int *nplanes, unsigned int sizes[],
++			      struct device *alloc_devs[])
++{
++	struct mt8163_vdec_ctx *ctx = vb2_get_drv_priv(vq);
++	const struct v4l2_pix_format_mplane *fmt =
++		V4L2_TYPE_IS_OUTPUT(vq->type) ? &ctx->src_fmt : &ctx->dst_fmt;
++
++	if (*nplanes) {
++		if (*nplanes != 1 || sizes[0] < fmt->plane_fmt[0].sizeimage)
++			return -EINVAL;
++		return 0;
++	}
++	*nplanes = 1;
++	sizes[0] = fmt->plane_fmt[0].sizeimage;
++	if (!V4L2_TYPE_IS_OUTPUT(vq->type) && *nbuffers > MT8163_MAX_DPB)
++		*nbuffers = MT8163_MAX_DPB;
++	return 0;
++}
++
++static int mt8163_buf_out_validate(struct vb2_buffer *vb)
++{
++	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
++
++	vbuf->field = V4L2_FIELD_NONE;
++	return 0;
++}
++
++static int mt8163_buf_prepare(struct vb2_buffer *vb)
++{
++	struct mt8163_vdec_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	const struct v4l2_pix_format_mplane *fmt =
++		V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ? &ctx->src_fmt : &ctx->dst_fmt;
++
++	if (vb2_plane_size(vb, 0) < fmt->plane_fmt[0].sizeimage)
++		return -EINVAL;
++	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
++		vb2_set_plane_payload(vb, 0, fmt->plane_fmt[0].sizeimage);
++	return 0;
++}
++
++static void mt8163_buf_queue(struct vb2_buffer *vb)
++{
++	struct mt8163_vdec_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
++}
++
++static void mt8163_buf_request_complete(struct vb2_buffer *vb)
++{
++	struct mt8163_vdec_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_ctrl_request_complete(vb->req_obj.req, &ctx->ctrl_hdl);
++}
++
++static int mt8163_start_streaming(struct vb2_queue *vq, unsigned int count)
++{
++	struct mt8163_vdec_ctx *ctx = vb2_get_drv_priv(vq);
++
++	if (!V4L2_TYPE_IS_OUTPUT(vq->type)) {
++		u32 mb_w = ALIGN(ctx->dst_fmt.width, 16U) >> 4;
++		u32 mb_h = ALIGN(ctx->dst_fmt.height, 32U) >> 4;
++		u32 slot_sz = ALIGN(mb_w * mb_h * 64U + 0x200U, 4096U);
++		u32 nslots = clamp_t(u32, vb2_get_num_buffers(vq), 1U, MT8163_MAX_DPB);
++		size_t total = (size_t)slot_sz * nslots;
++
++		if (!ctx->mv_pool.cpu || ctx->mv_pool.size < total) {
++			mt8163_dma_free(ctx->dev->dev, &ctx->mv_pool);
++			if (mt8163_dma_alloc(ctx->dev->dev, &ctx->mv_pool, total) < 0)
++				return -ENOMEM;
++		}
++		ctx->mv_slot_size = slot_sz;
++		ctx->mv_num_slots = nslots;
++	}
++	return 0;
++}
++
++static void mt8163_stop_streaming(struct vb2_queue *vq)
++{
++	struct mt8163_vdec_ctx *ctx = vb2_get_drv_priv(vq);
++	struct vb2_v4l2_buffer *vbuf;
++
++	flush_work(&ctx->job_work);
++
++	for (;;) {
++		if (V4L2_TYPE_IS_OUTPUT(vq->type))
++			vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++		else
++			vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++		if (!vbuf)
++			break;
++		if (V4L2_TYPE_IS_OUTPUT(vq->type) && vbuf->vb2_buf.req_obj.req)
++			v4l2_ctrl_request_complete(vbuf->vb2_buf.req_obj.req, &ctx->ctrl_hdl);
++		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++	}
++}
++
++static const struct vb2_ops mt8163_vb2_ops = {
++	.queue_setup          = mt8163_queue_setup,
++	.buf_out_validate     = mt8163_buf_out_validate,
++	.buf_prepare          = mt8163_buf_prepare,
++	.buf_queue            = mt8163_buf_queue,
++	.buf_request_complete = mt8163_buf_request_complete,
++	.start_streaming      = mt8163_start_streaming,
++	.stop_streaming       = mt8163_stop_streaming,
++	.wait_prepare         = vb2_ops_wait_prepare,
++	.wait_finish          = vb2_ops_wait_finish,
++};
++
++static int mt8163_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_vq)
++{
++	struct mt8163_vdec_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src_vq->ops = &mt8163_vb2_ops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->dev->dev_mutex;
++	src_vq->dev = ctx->dev->dev;
++	src_vq->supports_requests = true;
++	src_vq->requires_requests = true;
++	src_vq->subsystem_flags |= VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	dst_vq->ops = &mt8163_vb2_ops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->dev->dev_mutex;
++	dst_vq->dev = ctx->dev->dev;
++	dst_vq->allow_cache_hints = 1;
++	return vb2_queue_init(dst_vq);
++}
++
++/* ---- V4L2 Stateless H.264 Controls ---- */
++static const struct v4l2_ctrl_config mt8163_ctrls[] = {
++	{
++		.id = V4L2_CID_STATELESS_H264_DECODE_MODE,
++		.min = V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED,
++		.max = V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED,
++		.def = V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED,
++	},
++	{
++		.id = V4L2_CID_STATELESS_H264_START_CODE,
++		.min = V4L2_STATELESS_H264_START_CODE_ANNEX_B,
++		.max = V4L2_STATELESS_H264_START_CODE_ANNEX_B,
++		.def = V4L2_STATELESS_H264_START_CODE_ANNEX_B,
++	},
++	{ .id = V4L2_CID_STATELESS_H264_SPS },
++	{ .id = V4L2_CID_STATELESS_H264_PPS },
++	{ .id = V4L2_CID_STATELESS_H264_SCALING_MATRIX },
++	{ .id = V4L2_CID_STATELESS_H264_PRED_WEIGHTS },
++	{ .id = V4L2_CID_STATELESS_H264_SLICE_PARAMS },
++	{ .id = V4L2_CID_STATELESS_H264_DECODE_PARAMS },
++	{
++		.id = V4L2_CID_MPEG_VIDEO_H264_PROFILE,
++		.min = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
++		.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
++		.def = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
++		.menu_skip_mask = BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
++	},
++	{
++		.id = V4L2_CID_MPEG_VIDEO_H264_LEVEL,
++		.min = V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
++		.max = V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
++		.def = V4L2_MPEG_VIDEO_H264_LEVEL_4_1,
++	},
++};
++
++static int mt8163_open(struct file *file)
++{
++	struct mt8163_vdec_dev *d = video_drvdata(file);
++	struct mt8163_vdec_ctx *ctx;
++	unsigned int i;
++	int ret;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->dev = d;
++	INIT_WORK(&ctx->job_work, mt8163_job_work);
++
++	mt8163_fill_src_fmt(&ctx->src_fmt, 1280, 800);
++	mt8163_fill_dst_fmt(&ctx->dst_fmt, 1280, 800);
++
++	v4l2_fh_init(&ctx->fh, &d->vfd);
++	file->private_data = &ctx->fh;
++
++	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, ARRAY_SIZE(mt8163_ctrls) + 1);
++	for (i = 0; i < ARRAY_SIZE(mt8163_ctrls); i++)
++		v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &mt8163_ctrls[i], NULL);
++	v4l2_ctrl_new_std(&ctx->ctrl_hdl, NULL, V4L2_CID_MIN_BUFFERS_FOR_CAPTURE,
++			  2, MT8163_MAX_DPB, 1, 6);
++	if (ctx->ctrl_hdl.error) {
++		ret = ctx->ctrl_hdl.error;
++		goto err_ctrl;
++	}
++	v4l2_ctrl_handler_setup(&ctx->ctrl_hdl);
++	ctx->fh.ctrl_handler = &ctx->ctrl_hdl;
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(d->m2m_dev, ctx, mt8163_queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_ctrl;
++	}
++
++	v4l2_fh_add(&ctx->fh, file);
++	return 0;
++
++err_ctrl:
++	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx);
++	return ret;
++}
++
++static int mt8163_release(struct file *file)
++{
++	struct mt8163_vdec_ctx *ctx = file_to_ctx(file);
++
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	flush_work(&ctx->job_work);
++	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
++	mt8163_dma_free(ctx->dev->dev, &ctx->mv_pool);
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx);
++	return 0;
++}
++
++static const struct v4l2_file_operations mt8163_fops = {
++	.owner          = THIS_MODULE,
++	.open           = mt8163_open,
++	.release        = mt8163_release,
++	.poll           = v4l2_m2m_fop_poll,
++	.unlocked_ioctl = video_ioctl2,
++	.mmap           = v4l2_m2m_fop_mmap,
++};
++
++static const struct media_device_ops mt8163_mdev_ops = {
++	.req_validate = vb2_request_validate,
++	.req_queue    = v4l2_m2m_request_queue,
++};
++
++/* ---- Runtime PM ---- */
++static int __maybe_unused mt8163_runtime_resume(struct device *dev)
++{
++	struct mt8163_vdec_dev *d = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_prepare_enable(d->clk_larb);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(d->clk_vdec);
++	if (ret) {
++		clk_disable_unprepare(d->clk_larb);
++		return ret;
++	}
++	return 0;
++}
++
++static int __maybe_unused mt8163_runtime_suspend(struct device *dev)
++{
++	struct mt8163_vdec_dev *d = dev_get_drvdata(dev);
++
++	clk_disable_unprepare(d->clk_vdec);
++	clk_disable_unprepare(d->clk_larb);
++	return 0;
++}
++
++static const struct dev_pm_ops mt8163_pm_ops = {
++	SET_RUNTIME_PM_OPS(mt8163_runtime_suspend, mt8163_runtime_resume, NULL)
++};
++
++/* ---- Platform Driver Probe / Remove ---- */
++static int mt8163_vdec_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt8163_vdec_dev *d;
++	struct resource *res;
++	int ret;
++
++	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
++	if (!d)
++		return -ENOMEM;
++
++	d->dev = dev;
++	mutex_init(&d->dev_mutex);
++	init_completion(&d->irq_done);
++	platform_set_drvdata(pdev, d);
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	d->base = devm_ioremap_resource(dev, res);
++	if (IS_ERR(d->base))
++		return PTR_ERR(d->base);
++
++	d->vdecsys = syscon_regmap_lookup_by_compatible("mediatek,mt8163-vdecsys");
++	if (IS_ERR(d->vdecsys))
++		return dev_err_probe(dev, PTR_ERR(d->vdecsys), "vdecsys syscon lookup failed\n");
++
++	d->clk_vdec = devm_clk_get(dev, "vdec");
++	if (IS_ERR(d->clk_vdec))
++		return dev_err_probe(dev, PTR_ERR(d->clk_vdec), "failed to get vdec clk\n");
++
++	d->clk_larb = devm_clk_get_optional(dev, "larb");
++	if (IS_ERR(d->clk_larb))
++		return dev_err_probe(dev, PTR_ERR(d->clk_larb), "failed to get larb clk\n");
++
++	d->irq = platform_get_irq(pdev, 0);
++	if (d->irq < 0)
++		return d->irq;
++
++	ret = devm_request_irq(dev, d->irq, mt8163_vdec_irq, 0, DRV_NAME, d);
++	if (ret)
++		return ret;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	ret = mt8163_dma_alloc(dev, &d->bs_buf, MT8163_BS_BUF_SZ);
++	if (ret)
++		goto err_dma;
++	ret = mt8163_dma_alloc(dev, &d->pred_buf, MT8163_PRED_SZ);
++	if (ret)
++		goto err_dma;
++	ret = mt8163_dma_alloc(dev, &d->vld_wrap, MT8163_VLD_WR_SZ);
++	if (ret)
++		goto err_dma;
++	ret = mt8163_dma_alloc(dev, &d->pp_wrap, MT8163_PP_WR_SZ);
++	if (ret)
++		goto err_dma;
++
++	d->wq = alloc_workqueue(DRV_NAME, WQ_UNBOUND | WQ_HIGHPRI, 1);
++	if (!d->wq) {
++		ret = -ENOMEM;
++		goto err_dma;
++	}
++
++	d->mdev.dev = dev;
++	strscpy(d->mdev.model, "mt8163-vdec", sizeof(d->mdev.model));
++	d->mdev.ops = &mt8163_mdev_ops;
++	media_device_init(&d->mdev);
++
++	d->v4l2_dev.mdev = &d->mdev;
++	ret = v4l2_device_register(dev, &d->v4l2_dev);
++	if (ret)
++		goto err_mdev;
++
++	d->m2m_dev = v4l2_m2m_init(&mt8163_m2m_ops);
++	if (IS_ERR(d->m2m_dev)) {
++		ret = PTR_ERR(d->m2m_dev);
++		goto err_v4l2;
++	}
++
++	d->vfd.v4l2_dev = &d->v4l2_dev;
++	d->vfd.fops = &mt8163_fops;
++	d->vfd.ioctl_ops = &mt8163_ioctl_ops;
++	d->vfd.release = video_device_release_empty;
++	d->vfd.lock = &d->dev_mutex;
++	d->vfd.vfl_dir = VFL_DIR_M2M;
++	d->vfd.device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
++	strscpy(d->vfd.name, DRV_NAME, sizeof(d->vfd.name));
++	video_set_drvdata(&d->vfd, d);
++
++	ret = video_register_device(&d->vfd, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_m2m;
++
++	ret = v4l2_m2m_register_media_controller(d->m2m_dev, &d->vfd,
++						 MEDIA_ENT_F_PROC_VIDEO_DECODER);
++	if (ret)
++		goto err_vreg;
++
++	ret = media_device_register(&d->mdev);
++	if (ret)
++		goto err_mc;
++
++	pm_runtime_set_autosuspend_delay(dev, 500);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_enable(dev);
++
++	dev_info(dev, "MT8163 V4L2 stateless H.264 decoder registered (/dev/%s, vdec_clk=%lu Hz)\n",
++		 video_device_node_name(&d->vfd), clk_get_rate(d->clk_vdec));
++	return 0;
++
++err_mc:
++	v4l2_m2m_unregister_media_controller(d->m2m_dev);
++err_vreg:
++	video_unregister_device(&d->vfd);
++err_m2m:
++	v4l2_m2m_release(d->m2m_dev);
++err_v4l2:
++	v4l2_device_unregister(&d->v4l2_dev);
++err_mdev:
++	media_device_cleanup(&d->mdev);
++	destroy_workqueue(d->wq);
++err_dma:
++	mt8163_dma_free(dev, &d->pp_wrap);
++	mt8163_dma_free(dev, &d->vld_wrap);
++	mt8163_dma_free(dev, &d->pred_buf);
++	mt8163_dma_free(dev, &d->bs_buf);
++	return ret;
++}
++
++static void mt8163_vdec_remove(struct platform_device *pdev)
++{
++	struct mt8163_vdec_dev *d = platform_get_drvdata(pdev);
++
++	pm_runtime_dont_use_autosuspend(d->dev);
++	pm_runtime_disable(d->dev);
++	media_device_unregister(&d->mdev);
++	v4l2_m2m_unregister_media_controller(d->m2m_dev);
++	video_unregister_device(&d->vfd);
++	v4l2_m2m_release(d->m2m_dev);
++	v4l2_device_unregister(&d->v4l2_dev);
++	media_device_cleanup(&d->mdev);
++	destroy_workqueue(d->wq);
++	mt8163_dma_free(d->dev, &d->pp_wrap);
++	mt8163_dma_free(d->dev, &d->vld_wrap);
++	mt8163_dma_free(d->dev, &d->pred_buf);
++	mt8163_dma_free(d->dev, &d->bs_buf);
++}
++
++static const struct of_device_id mt8163_vdec_of_match[] = {
++	{ .compatible = "mediatek,mt8163-vcodec-legacy" },
++	{ .compatible = "mediatek,mt8163-vcodec-dec" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, mt8163_vdec_of_match);
++
++static struct platform_driver mt8163_vdec_driver = {
++	.probe  = mt8163_vdec_probe,
++	.remove = mt8163_vdec_remove,
++	.driver = {
++		.name           = DRV_NAME,
++		.of_match_table = mt8163_vdec_of_match,
++		.pm             = &mt8163_pm_ops,
++	},
++};
++module_platform_driver(mt8163_vdec_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("Louis <louis@dnge.de>");
++MODULE_DESCRIPTION("Clean-room V4L2 stateless H.264 decoder for MediaTek MT8163");
+-- 
+2.47.0

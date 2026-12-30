@@ -1,0 +1,35 @@
+From: Louis <louis@dnge.de>
+Date: Wed, 30 Dec 2026 22:30:00 +0100
+Subject: [PATCH] drm/panel: jadard-jd9365da-h3: target exact 60 Hz refresh for crown
+
+Deriving mode->clock directly from v->pll_clock yields ~61.5 Hz on the
+crown 800x1280 MIPI-DSI panel, causing regular frame-cadence beat drops
+when mirroring 60.00 Hz video streams. Compute mode->clock from
+htotal * vtotal * 60 so the panel runs at 60.00 Hz.
+
+Signed-off-by: Louis <louis@dnge.de>
+---
+ drivers/gpu/drm/panel/panel-jadard-jd9365da-h3.c | 8 ++------
+ 1 file changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-jadard-jd9365da-h3.c b/drivers/gpu/drm/panel/panel-jadard-jd9365da-h3.c
+index 1111111..2222222 100644
+--- a/drivers/gpu/drm/panel/panel-jadard-jd9365da-h3.c
++++ b/drivers/gpu/drm/panel/panel-jadard-jd9365da-h3.c
+@@ -3580,12 +3580,8 @@ static void jadard_amz_fill_mode(struct drm_display_mode *mode,
+ 	mode->vsync_end = JADARD_CROWN_VDISPLAY + v->vfp + v->vsa;
+ 	mode->vtotal = vtotal;
+ 
+-	/*
+-	 * Vendor MT8163 LCM sets MIPI D-PHY PLL_CLOCK in MHz (DDR lane rate =
+-	 * 2 * PLL_CLOCK Mbps/lane across 4 24-bpp RGB888 lanes), giving pixel
+-	 * clock = (2 * PLL_CLOCK * 4) / 24 MHz.
+-	 */
+-	mode->clock = DIV_ROUND_CLOSEST((u32)v->pll_clock * 2 * 4 * 1000, 24);
++	/* Target exact 60.00 Hz refresh to match standard 60 fps video streams. */
++	mode->clock = DIV_ROUND_CLOSEST(htotal * vtotal * 60, 1000);
+ 	mode->width_mm = JADARD_CROWN_WIDTH_MM;
+ 	mode->height_mm = JADARD_CROWN_HEIGHT_MM;
+ 	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+-- 
+2.47.0

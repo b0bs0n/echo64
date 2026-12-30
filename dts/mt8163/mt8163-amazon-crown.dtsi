@@ -252,6 +252,18 @@
 	status = "okay";
 };
 
+&vdecsys {
+	status = "okay";
+};
+
+&larb1 {
+	status = "okay";
+};
+
+&vcodec {
+	status = "okay";
+};
+
 &larb2 {
 	status = "okay";
 };
