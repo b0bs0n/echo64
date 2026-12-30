@@ -12,6 +12,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
 #include <linux/input.h>
 #include <poll.h>
 #include <signal.h>
@@ -135,10 +137,48 @@ static void set_dsp_headphone(bool plugged)
 	close(fd);
 }
 
+/*
+ * On crown, the external stereo Class-D amplifier's shutdown/enable pin is
+ * wired to RT5616 GPIO1 (RT5616_GPIO_CTRL2, reg 0xc1):
+ *   bit 2 (0x0004): GP1_DR_OUT  (1 = output)
+ *   bit 1 (0x0002): GP1_OUT_HI  (1 = amp enabled, 0 = shutdown)
+ *   bit 0 (0x0001): GP1_P_NOR   (0 = normal polarity)
+ * Configure via /dev/i2c-2 so playback works even on kernels whose rt5616
+ * codec driver leaves reg 0xc1 at its 0x0000 POR default.
+ */
+static void set_rt5616_amp_gpio1(bool enable)
+{
+	int fd = open("/dev/i2c-2", O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return;
+
+	uint8_t reg = 0xc1;
+	uint8_t rd[2] = { 0, 0 };
+	struct i2c_msg rmsgs[2] = {
+		{ .addr = 0x1b, .flags = 0,        .len = 1, .buf = &reg },
+		{ .addr = 0x1b, .flags = I2C_M_RD, .len = 2, .buf = rd   },
+	};
+	struct i2c_rdwr_ioctl_data rdata = { .msgs = rmsgs, .nmsgs = 2 };
+	uint16_t val = 0;
+	if (ioctl(fd, I2C_RDWR, &rdata) >= 0)
+		val = ((uint16_t)rd[0] << 8) | rd[1];
+
+	val = (uint16_t)((val & ~0x0007u) | (enable ? 0x0006u : 0x0004u));
+
+	uint8_t wr[3] = { reg, (uint8_t)(val >> 8), (uint8_t)(val & 0xffu) };
+	struct i2c_msg wmsg = { .addr = 0x1b, .flags = 0, .len = 3, .buf = wr };
+	struct i2c_rdwr_ioctl_data wdata = { .msgs = &wmsg, .nmsgs = 1 };
+	if (ioctl(fd, I2C_RDWR, &wdata) < 0) {
+		fprintf(stderr, "echo-jackd: RT5616 GPIO1 write failed: %s\n", strerror(errno));
+	}
+	close(fd);
+}
+
 static void apply_route(bool plugged)
 {
 	if (plugged) {
 		run_amixer("Ext_Speaker_Amp_Switch", "On");
+		set_rt5616_amp_gpio1(false);
 		run_amixer("LOUT MIX OUTVOL L Switch", "off");
 		run_amixer("LOUT MIX OUTVOL R Switch", "off");
 		set_dsp_headphone(true);
@@ -152,6 +192,7 @@ static void apply_route(bool plugged)
 		run_amixer("LOUT MIX OUTVOL L Switch", "on");
 		run_amixer("LOUT MIX OUTVOL R Switch", "on");
 		sleep_ms(250);
+		set_rt5616_amp_gpio1(true);
 		run_amixer("Ext_Speaker_Amp_Switch", "Off");
 		fprintf(stderr, "echo-jackd: headphones unplugged -> HP muted, speaker unmuted, DSP speaker mode\n");
 	}

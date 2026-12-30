@@ -423,6 +423,7 @@
 		reg = <0x1b>;
 		clocks = <&show_mclk_24m576>;
 		clock-names = "mclk";
+		realtek,amp-control;
 	};
 
 	/*

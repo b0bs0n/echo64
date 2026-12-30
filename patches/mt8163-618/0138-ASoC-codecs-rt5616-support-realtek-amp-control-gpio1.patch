@@ -1,0 +1,94 @@
+From: Louis <louis@dnge.de>
+Date: Wed, 30 Dec 2026 17:00:00 +0100
+Subject: [PATCH] ASoC: codecs: rt5616: support realtek,amp-control on GPIO1
+
+On boards that gate their external Class-D speaker amplifier with RT5616
+GPIO1 (RT5616_GPIO_CTRL2, register 0xc1), the mainline codec driver leaves
+register 0xc1 at its 0x0000 reset default, holding the amplifier in
+shutdown during LOUT playback.
+
+Add optional Device Tree property "realtek,amp-control" to configure GPIO1
+as a normal-polarity output at probe (driven low while idle) and drive it
+high on LOUT amp POST_PMU and low on PRE_PMD.
+
+Signed-off-by: Louis <louis@dnge.de>
+---
+ sound/soc/codecs/rt5616.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/sound/soc/codecs/rt5616.c b/sound/soc/codecs/rt5616.c
+index 1111111..2222222 100644
+--- a/sound/soc/codecs/rt5616.c
++++ b/sound/soc/codecs/rt5616.c
+@@ -12,6 +12,7 @@
+ #include <linux/delay.h>
+ #include <linux/pm.h>
+ #include <linux/i2c.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/spi/spi.h>
+ #include <sound/core.h>
+@@ -154,6 +155,7 @@ struct rt5616_priv {
+ 	int pll_in;
+ 	int pll_out;
+ 
++	bool amp_control;
+ };
+ 
+ static bool rt5616_volatile_register(struct device *dev, unsigned int reg)
+@@ -624,6 +626,7 @@ static int rt5616_lout_event(struct snd_soc_dapm_widget *w,
+ 			     struct snd_kcontrol *kcontrol, int event)
+ {
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
++	struct rt5616_priv *rt5616 = snd_soc_component_get_drvdata(component);
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+@@ -631,9 +634,19 @@ static int rt5616_lout_event(struct snd_soc_dapm_widget *w,
+ 				    RT5616_PWR_LM, RT5616_PWR_LM);
+ 		snd_soc_component_update_bits(component, RT5616_LOUT_CTRL1,
+ 				    RT5616_L_MUTE | RT5616_R_MUTE, 0);
++		if (rt5616->amp_control)
++			snd_soc_component_update_bits(component,
++				RT5616_GPIO_CTRL2,
++				RT5616_GP1_DR_MASK | RT5616_GP1_OUT_MASK,
++				RT5616_GP1_DR_OUT | RT5616_GP1_OUT_HI);
+ 		break;
+ 
+ 	case SND_SOC_DAPM_PRE_PMD:
++		if (rt5616->amp_control)
++			snd_soc_component_update_bits(component,
++				RT5616_GPIO_CTRL2,
++				RT5616_GP1_DR_MASK | RT5616_GP1_OUT_MASK,
++				RT5616_GP1_DR_OUT | RT5616_GP1_OUT_LO);
+ 		snd_soc_component_update_bits(component, RT5616_LOUT_CTRL1,
+ 				    RT5616_L_MUTE | RT5616_R_MUTE,
+ 				    RT5616_L_MUTE | RT5616_R_MUTE);
+@@ -1344,6 +1357,8 @@ static int rt5616_i2c_probe(struct i2c_client *i2c)
+ 	if (!rt5616)
+ 		return -ENOMEM;
+ 
++	rt5616->amp_control = of_property_read_bool(i2c->dev.of_node,
++						    "realtek,amp-control");
+ 	i2c_set_clientdata(i2c, rt5616);
+ 
+ 	rt5616->regmap = devm_regmap_init_i2c(i2c, &rt5616_regmap);
+@@ -1379,6 +1394,16 @@ static int rt5616_i2c_probe(struct i2c_client *i2c)
+ 	regmap_update_bits(rt5616->regmap, RT5616_PWR_ANLG1,
+ 			   RT5616_PWR_LDO_DVO_MASK, RT5616_PWR_LDO_DVO_1_2V);
+ 
++	if (rt5616->amp_control) {
++		regmap_update_bits(rt5616->regmap, RT5616_GPIO_CTRL1,
++				   RT5616_GP1_PIN_MASK, RT5616_GP1_PIN_GPIO1);
++		regmap_update_bits(rt5616->regmap, RT5616_GPIO_CTRL2,
++				   RT5616_GP1_DR_MASK | RT5616_GP1_OUT_MASK |
++				   RT5616_GP1_P_MASK,
++				   RT5616_GP1_DR_OUT | RT5616_GP1_OUT_LO |
++				   RT5616_GP1_P_NOR);
++	}
++
+ 	return devm_snd_soc_register_component(&i2c->dev,
+ 				      &soc_component_dev_rt5616,
+ 				      rt5616_dai, ARRAY_SIZE(rt5616_dai));
+-- 
+2.47.0
