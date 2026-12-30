@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * echo_mic_flushlock.h — Single-threaded, state-free synchronous FlushLock voice isolation &
+ * echo_mic_flushlock.h — Synchronous FlushLock voice isolation &
  *                        wake engine for echo-micd.
  *
  * Processes 20 ms (320-sample @ 16 kHz) 3-mic + mono-ref blocks in two exact 10 ms (160-sample)
- * steps with zero worker threads, mutexes, FIFO remainder queues, or discrete lock state machines:
+ * steps. Optional FL_WAKE_HELPERS parallelize only independent model steps within one chunk.
  *   - Multi-channel Kalman PBFDAF + volume-invariant physical Hammerstein NL-AEC (N=512, B=160)
  *   - 4x COLA zero-padded STFT (W=640, N=1024, H=160; 30 ms algorithmic latency)
  *   - Shared WNG-bounded 6x6 2-tap (40 ms lag) WPD MVDR scan/target beamformers

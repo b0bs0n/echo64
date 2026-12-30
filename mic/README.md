@@ -49,6 +49,16 @@ Just as `dsp/` provides a single shared playback sink for every Linux audio clie
 
 MT8519 playback (`hw:0,1`, `DL2`) runs through the `dsp/` ALSA `extplug` before reaching the AFE interconnect (`I40`/`I41`). `echo-micd` routes `O30 I40 Switch=1` and `O31 I41 Switch=1` into `UL9` channels 4–5 on the same `APLL2` clock domain as the microphones, delivering a sample-locked, post-EQ, post-limiter acoustic echo reference (`~4.4 ms` speaker-to-mic delay on `churro`).
 
+### Dot 5 capture without a bearing
+
+When a client starts capture from a button there may be no direction
+estimate. On `cannoli`, the unfocused part of the speech target then
+preserves the in-phase signal common to all three capsules. The directional
+part still follows a confident bearing. A new wake without a reliable
+direction clears the previous bearing. During playback and its AEC tail
+the unfocused part retains the single-microphone target for echo rejection.
+The wake scan beams are independent of this speech target.
+
 ### Supported Microphone SKUs
 
 `echo_mic_hw.c` auto-detects the board from `/proc/device-tree/compatible` and the fitted ADC SKU from sysfs/ALSA controls, clearing stale `O26..O29` crossbar routes before programming canonical channel order:
@@ -123,6 +133,34 @@ echo-mic-ctl slot <0..3> [--enable 0|1] [--threshold F]       # toggle slot enab
 Up to 4 independent `.lkww` wake-word models (`ECHO_MIC_WAKE_SLOTS = 4`) can be loaded concurrently: slot 0 is the primary wake word, and slots 1–3 can hold command words (such as "Stop") that can be kept disabled via `echo-mic-ctl slot <1..3> --enable 0` when idle (zero extra CPU) and toggled on during alarms or playback. All slots start enabled by default so freshly loaded models work immediately.
 
 All active slots share a single STFT SNR-selected wake stream synthesized from the 8 post-RES WPD MVDR scan beams (blending smoothly with the reference omni mic in quiet rooms) and a dedicated leveler AGC. On every 80 ms chunk, each active slot evaluates its quantized Conformer (FP32, FP16 NEON, or W8A8 ARMv8.2-A SDOT) plus a phase-locked playback reference veto stream. A reference hit suppresses that slot for 650 ms; accepted wakes enforce a 1.5 s cooldown with half-threshold hysteresis re-arming, report `wake_slot` in `clean.ring` and `/run/echo-mic/state`, and run Whitened Capon DOA to steer post-wake ASR capture.
+
+### Optional parallel model evaluation
+
+Four active models during playback can require 20 Conformer steps in
+one 80 ms chunk (four beams and one reference per slot). A slow processing
+thread can fall behind the raw ring even with zero ALSA XRUNs. Check
+`ECHO_MIC_CLN_DISCONT` in the clean ring and compare the raw and clean
+block counts over time. Both streams should sustain 50 blocks per second.
+
+The default build still uses one synchronous DSP thread. On a multicore
+target with sustained backlog, try one or two additional workers. Model
+preparation, score fusion, the playback veto and slot selection stay on
+their existing threads. The processing thread finishes the entire batch
+before consuming scores in slot order. No work carries over to the next
+chunk. If a helper cannot start, the remaining threads share the batch.
+
+```sh
+# Host check with two helpers and generated models
+make -C mic test-wake-parallel
+
+# Native AArch64 release build with two helpers
+make -C mic release WAKE_HELPERS=2
+```
+
+Each helper reserves a 512 KiB stack and a separate inference scratch
+buffer. Check thermal load, capture continuity and playback on the actual
+target. Build `make -C mic release` without the option to return to the
+serial version. Neither command installs the binaries.
 
 ---
 
