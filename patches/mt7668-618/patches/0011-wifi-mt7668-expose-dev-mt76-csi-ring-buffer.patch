@@ -1,0 +1,678 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH 11/11] wifi: mt7668: expose /dev/mt76_csi ring buffer for hardware CSI
+SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+
+The MT7668S SDIO firmware handles CMD_ID_CSI_CONTROL (0x4c) using a
+4-byte control payload ([mode, cfg_item, val1, val2]) and emits
+unsolicited TLV-encoded EVENT_ID_CSI_DATA (0x3c) events containing
+256-subcarrier complex I/Q samples alongside BW, RSSI, SNR, band,
+chain, RX mode, and transmitter MAC.
+
+Register /dev/mt76_csi with the same 1072-byte binary frame layout,
+256-frame ring buffer, poll/read/write control interface, and
+/sys/class/misc/mt76_csi/status attribute as the mainline mt7663s
+gen4m CSI driver so userspace presence pipelines work unchanged.
+
+---
+diff --git a/Makefile b/Makefile
+index 58a7567..11352e8 100644
+--- a/Makefile
++++ b/Makefile
+@@ -431,6 +431,7 @@ NIC_OBJS := $(NIC_DIR)nic.o \
+ 			$(NIC_DIR)nic_umac.o
+ 
+ OS_OBJS :=	$(OS_DIR)gl_init.o \
++			$(OS_DIR)gl_csi.o \
+ 			$(OS_DIR)gl_cfg80211_compat.o \
+ 			$(OS_DIR)gl_kal.o  \
+ 			$(OS_DIR)gl_bow.o \
+diff --git a/nic/nic_cmd_event.c b/nic/nic_cmd_event.c
+index d095256..615614f 100644
+--- a/nic/nic_cmd_event.c
++++ b/nic/nic_cmd_event.c
+@@ -1,3 +1,4 @@
++#include "gl_csi.h"
+ /******************************************************************************
+  *
+  * This file is provided under a dual license.  When you use or
+@@ -3925,6 +3926,8 @@ VOID nicEventWakeUpReason(IN P_ADAPTER_T prAdapter, IN P_WIFI_EVENT_T prEvent, I
+ 
+ VOID nicEventCSIData(IN P_ADAPTER_T prAdapter, IN P_WIFI_EVENT_T prEvent, IN UINT_32 u4EventBufLen)
+ {
++	mt7668_csi_rx_event(prAdapter, prEvent, u4EventBufLen);
++	return;
+ 	struct EVENT_CSI_DATA_T *prCsiData;
+ 
+ 	DBGLOG(NIC, INFO, "nicEventCSIData\n");
+diff --git a/os/linux/gl_init.c b/os/linux/gl_init.c
+index 95cdd42..553d210 100644
+--- a/os/linux/gl_init.c
++++ b/os/linux/gl_init.c
+@@ -1,3 +1,4 @@
++#include "gl_csi.h"
+ /******************************************************************************
+  *
+  * This file is provided under a dual license.  When you use or
+@@ -2959,6 +2960,7 @@ static INT_32 wlanProbe(PVOID pvData, PVOID pvDriverData)
+ 		wlanLogWiphyChannels("wlanProbe");
+ 		DBGLOG(INIT, STATE, "wlanProbe: probe success\n");
+ 		set_bit(GLUE_FLAG_ADAPT_RDY_BIT, &prGlueInfo->ulFlag);
++		mt7668_csi_init(prGlueInfo);
+ 
+ #ifdef CONFIG_PM_SLEEP
+ 		/* Only register pm notifier when probe success. */
+@@ -3018,6 +3020,7 @@ VOID wlanRemove(VOID)
+ 	static u_int8_t waitForResetCompInit = 0;
+ 
+ 	DBGLOG(INIT, STATE, "Remove wlan!\n");
++	mt7668_csi_exit(NULL);
+ 
+ 	prWaitForResetComp = &rWaitForResetComp;
+ 	if(waitForResetCompInit) {
+diff --git a/os/linux/gl_csi.c b/os/linux/gl_csi.c
+new file mode 100644
+index 0000000..562478a
+--- /dev/null
++++ b/os/linux/gl_csi.c
+@@ -0,0 +1,583 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++/*
++ * MT7668S CSI capture and /dev/mt76_csi ring buffer.
++ *
++ * Exposes the same 1072-byte binary frame ABI and control surface as the
++ * mainline mt7663s gen4m CSI driver so userspace presence pipelines work
++ * without device-specific branches.
++ */
++
++#include <linux/build_bug.h>
++#include <linux/capability.h>
++#include <linux/etherdevice.h>
++#include <linux/fs.h>
++#include <linux/ktime.h>
++#include <linux/miscdevice.h>
++#include <linux/mutex.h>
++#include <linux/poll.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++#include <linux/vmalloc.h>
++#include <linux/wait.h>
++
++#include "gl_csi.h"
++
++#define MT76_CSI_MAGIC		0x4953434du /* "MCSI" */
++#define MT76_CSI_VERSION	1
++#define MT76_CSI_MAX_TONES	256
++#define MT76_CSI_RING_SIZE	256 /* power of 2 (~274 KiB) */
++
++enum {
++	MT7668_CSI_MODE_STOP = 0,
++	MT7668_CSI_MODE_START = 1,
++	MT7668_CSI_MODE_CFG = 2,
++};
++
++enum {
++	MT7668_CSI_CFG_BAND = 0,
++	MT7668_CSI_CFG_RX = 1,
++	MT7668_CSI_CFG_MODE = 2,
++	MT7668_CSI_CFG_FRAME_TYPE = 3,
++	MT7668_CSI_CFG_CHAIN = 4,
++	MT7668_CSI_CFG_ALT = 6,
++};
++
++enum {
++	CSI_TLV_BW = 1,
++	CSI_TLV_RSSI = 2,
++	CSI_TLV_SNR = 3,
++	CSI_TLV_BAND = 4,
++	CSI_TLV_NUM_TONES = 5,
++	CSI_TLV_DATA_I = 6,
++	CSI_TLV_DATA_Q = 7,
++	CSI_TLV_RX_MODE = 9,
++	CSI_TLV_TA = 10,
++	CSI_TLV_CHAIN = 12,
++	CSI_TLV_FW_TS = 17,
++};
++
++struct mt76_csi_frame {
++	__le32 magic;
++	__le16 version;
++	__le16 header_len;
++	__le64 ktime_ns;
++	__le32 seq;
++	__le32 dropped;
++	__le32 fw_ts;
++	__s16 rssi;
++	__s16 snr;
++	u8 bw;
++	u8 rx_mode;
++	u8 chain;
++	u8 band;
++	u8 ta[6];
++	__le16 n_tones;
++	__le32 flags;
++	__le16 i[MT76_CSI_MAX_TONES];
++	__le16 q[MT76_CSI_MAX_TONES];
++} __packed;
++
++struct mt7668_csi_cmd {
++	u8 mode;
++	u8 cfg_item;
++	u8 val1;
++	u8 val2;
++	u8 reserved[4];
++} __packed;
++
++struct mt7668_csi_state {
++	struct miscdevice miscdev;
++	struct mutex ctrl_lock;
++	spinlock_t lock;
++	wait_queue_head_t waitq;
++
++	P_GLUE_INFO_T glue;
++	struct mt76_csi_frame *ring;
++	u64 write_seq;
++
++	bool registered;
++	bool closing;
++	bool enabled;
++	bool ta_filter;
++	bool promisc;
++	u8 frame_fc;
++	u8 band;
++	u8 rx_enable;
++	u8 chain_cfg;
++	u8 alt_cfg;
++};
++
++struct mt7668_csi_reader {
++	struct mt7668_csi_state *csi;
++	u64 read_seq;
++};
++
++static struct mt7668_csi_state g_csi;
++
++static int mt7668_csi_send_cmd(P_GLUE_INFO_T glue, u8 mode, u8 cfg_item,
++			       u8 val1, u8 val2)
++{
++	struct mt7668_csi_cmd cmd = {
++		.mode = mode,
++		.cfg_item = cfg_item,
++		.val1 = val1,
++		.val2 = val2,
++	};
++	UINT_32 buf_len = 0;
++	WLAN_STATUS st;
++
++	if (!glue || !glue->prAdapter ||
++	    !test_bit(GLUE_FLAG_ADAPT_RDY_BIT, &glue->ulFlag))
++		return -ENODEV;
++
++	st = kalIoctl(glue, wlanoidSetCSIControl, &cmd, sizeof(cmd),
++		      TRUE, TRUE, TRUE, &buf_len);
++	return (st == WLAN_STATUS_SUCCESS) ? 0 : -EIO;
++}
++
++static int mt7668_csi_apply_locked(struct mt7668_csi_state *csi)
++{
++	int ret;
++
++	if (csi->closing || !csi->glue)
++		return -ENODEV;
++
++	ret = mt7668_csi_send_cmd(csi->glue, MT7668_CSI_MODE_STOP, 0, 0, 0);
++	if (ret)
++		return ret;
++
++	if (!csi->enabled)
++		return 0;
++
++	ret = mt7668_csi_send_cmd(csi->glue, MT7668_CSI_MODE_CFG,
++				  MT7668_CSI_CFG_BAND, csi->band, 0);
++	if (ret)
++		return ret;
++
++	ret = mt7668_csi_send_cmd(csi->glue, MT7668_CSI_MODE_CFG,
++				  MT7668_CSI_CFG_RX, csi->rx_enable, 0);
++	if (ret)
++		return ret;
++
++	ret = mt7668_csi_send_cmd(csi->glue, MT7668_CSI_MODE_CFG,
++				  MT7668_CSI_CFG_MODE, 1, 0);
++	if (ret)
++		return ret;
++
++	ret = mt7668_csi_send_cmd(csi->glue, MT7668_CSI_MODE_CFG,
++				  MT7668_CSI_CFG_FRAME_TYPE, 0, csi->frame_fc);
++	if (ret)
++		return ret;
++
++	ret = mt7668_csi_send_cmd(csi->glue, MT7668_CSI_MODE_CFG,
++				  MT7668_CSI_CFG_CHAIN, csi->chain_cfg, 0);
++	if (ret)
++		return ret;
++
++	ret = mt7668_csi_send_cmd(csi->glue, MT7668_CSI_MODE_CFG,
++				  MT7668_CSI_CFG_ALT, csi->alt_cfg, 0);
++	if (ret)
++		return ret;
++
++	return mt7668_csi_send_cmd(csi->glue, MT7668_CSI_MODE_START, 0, 0, 0);
++}
++
++void mt7668_csi_rx_event(P_ADAPTER_T prAdapter, P_WIFI_EVENT_T prEvent,
++			 UINT_32 u4EventBufLen)
++{
++	struct mt7668_csi_state *csi = &g_csi;
++	struct mt76_csi_frame *frame;
++	const u8 *buf;
++	unsigned long flags;
++	u32 pos = 0;
++	bool filter_ta;
++	u8 bssid[ETH_ALEN];
++	bool has_bssid = false;
++
++	BUILD_BUG_ON(sizeof(struct mt76_csi_frame) != 1072);
++
++	if (!prEvent || !READ_ONCE(csi->registered) || u4EventBufLen < 12)
++		return;
++
++	filter_ta = READ_ONCE(csi->ta_filter) && !READ_ONCE(csi->promisc);
++	if (filter_ta && prAdapter && prAdapter->prAisBssInfo &&
++	    prAdapter->prAisBssInfo->eConnectionState == PARAM_MEDIA_STATE_CONNECTED) {
++		memcpy(bssid, prAdapter->prAisBssInfo->aucBSSID, ETH_ALEN);
++		has_bssid = true;
++	}
++
++	buf = prEvent->aucBuffer;
++
++	spin_lock_irqsave(&csi->lock, flags);
++	if (csi->closing || !csi->ring) {
++		spin_unlock_irqrestore(&csi->lock, flags);
++		return;
++	}
++
++	frame = &csi->ring[csi->write_seq & (MT76_CSI_RING_SIZE - 1)];
++	memset(frame, 0, sizeof(*frame));
++	frame->magic = cpu_to_le32(MT76_CSI_MAGIC);
++	frame->version = cpu_to_le16(MT76_CSI_VERSION);
++	frame->header_len = cpu_to_le16(offsetof(struct mt76_csi_frame, i));
++	frame->ktime_ns = cpu_to_le64(ktime_get_ns());
++	frame->seq = cpu_to_le32((u32)csi->write_seq);
++
++	while (pos + 8 <= u4EventBufLen) {
++		u32 tag = get_unaligned_le32(buf + pos);
++		u32 len = get_unaligned_le32(buf + pos + 4);
++		const u8 *val;
++
++		pos += 8;
++		if (!len || pos + len > u4EventBufLen)
++			break;
++		val = buf + pos;
++		pos += len;
++
++		switch (tag) {
++		case CSI_TLV_BW:
++			if (len >= 4)
++				frame->bw = get_unaligned_le32(val);
++			break;
++		case CSI_TLV_RSSI:
++			if (len >= 4)
++				frame->rssi = cpu_to_le16((s16)(s32)get_unaligned_le32(val));
++			break;
++		case CSI_TLV_SNR:
++			if (len >= 4)
++				frame->snr = cpu_to_le16((s16)(s32)get_unaligned_le32(val));
++			break;
++		case CSI_TLV_BAND:
++			if (len >= 4)
++				frame->band = get_unaligned_le32(val);
++			break;
++		case CSI_TLV_NUM_TONES:
++			if (len >= 4) {
++				u32 nt = min_t(u32, get_unaligned_le32(val),
++					       MT76_CSI_MAX_TONES);
++				frame->n_tones = cpu_to_le16((u16)nt);
++			}
++			break;
++		case CSI_TLV_DATA_I:
++			memcpy(frame->i, val, min_t(u32, len, sizeof(frame->i)));
++			break;
++		case CSI_TLV_DATA_Q:
++			memcpy(frame->q, val, min_t(u32, len, sizeof(frame->q)));
++			break;
++		case CSI_TLV_RX_MODE:
++			if (len >= 4)
++				frame->rx_mode = get_unaligned_le32(val);
++			break;
++		case CSI_TLV_TA:
++			if (len >= ETH_ALEN)
++				memcpy(frame->ta, val, ETH_ALEN);
++			break;
++		case CSI_TLV_CHAIN:
++			if (len >= 4)
++				frame->chain = get_unaligned_le32(val);
++			break;
++		case CSI_TLV_FW_TS:
++			if (len >= 4)
++				frame->fw_ts = cpu_to_le32(get_unaligned_le32(val));
++			break;
++		default:
++			break;
++		}
++	}
++
++	if (has_bssid && !ether_addr_equal(frame->ta, bssid)) {
++		spin_unlock_irqrestore(&csi->lock, flags);
++		return;
++	}
++
++	csi->write_seq++;
++	spin_unlock_irqrestore(&csi->lock, flags);
++	wake_up_interruptible(&csi->waitq);
++}
++
++static int mt7668_csi_open(struct inode *inode, struct file *file)
++{
++	struct mt7668_csi_state *csi = &g_csi;
++	struct mt7668_csi_reader *rd;
++	unsigned long flags;
++
++	rd = kzalloc(sizeof(*rd), GFP_KERNEL);
++	if (!rd)
++		return -ENOMEM;
++
++	rd->csi = csi;
++	spin_lock_irqsave(&csi->lock, flags);
++	rd->read_seq = csi->write_seq;
++	spin_unlock_irqrestore(&csi->lock, flags);
++
++	file->private_data = rd;
++	return 0;
++}
++
++static int mt7668_csi_release(struct inode *inode, struct file *file)
++{
++	kfree(file->private_data);
++	return 0;
++}
++
++static __poll_t mt7668_csi_poll(struct file *file, poll_table *wait)
++{
++	struct mt7668_csi_reader *rd = file->private_data;
++	struct mt7668_csi_state *csi = rd->csi;
++	unsigned long flags;
++	__poll_t mask = 0;
++
++	poll_wait(file, &csi->waitq, wait);
++
++	spin_lock_irqsave(&csi->lock, flags);
++	if (csi->closing || !csi->ring)
++		mask |= EPOLLHUP;
++	else if (rd->read_seq < csi->write_seq)
++		mask |= EPOLLIN | EPOLLRDNORM;
++	spin_unlock_irqrestore(&csi->lock, flags);
++
++	return mask;
++}
++
++static ssize_t mt7668_csi_read(struct file *file, char __user *ubuf,
++			       size_t count, loff_t *ppos)
++{
++	struct mt7668_csi_reader *rd = file->private_data;
++	struct mt7668_csi_state *csi = rd->csi;
++	struct mt76_csi_frame *tmp;
++	size_t copied = 0;
++	int ret = 0;
++
++	if (count < sizeof(*tmp))
++		return -EINVAL;
++
++	tmp = kmalloc(sizeof(*tmp), GFP_KERNEL);
++	if (!tmp)
++		return -ENOMEM;
++
++	while (copied + sizeof(*tmp) <= count) {
++		unsigned long flags;
++		u64 avail, dropped = 0;
++
++		spin_lock_irqsave(&csi->lock, flags);
++		if (csi->closing || !csi->ring) {
++			spin_unlock_irqrestore(&csi->lock, flags);
++			break;
++		}
++		if (rd->read_seq >= csi->write_seq) {
++			spin_unlock_irqrestore(&csi->lock, flags);
++			if (copied > 0)
++				break;
++			if (file->f_flags & O_NONBLOCK) {
++				ret = -EAGAIN;
++				break;
++			}
++			ret = wait_event_interruptible(csi->waitq,
++				READ_ONCE(csi->closing) ||
++				READ_ONCE(rd->read_seq) < READ_ONCE(csi->write_seq));
++			if (ret)
++				break;
++			continue;
++		}
++
++		avail = csi->write_seq - rd->read_seq;
++		if (avail > MT76_CSI_RING_SIZE) {
++			dropped = avail - MT76_CSI_RING_SIZE;
++			rd->read_seq = csi->write_seq - MT76_CSI_RING_SIZE;
++		}
++
++		*tmp = csi->ring[rd->read_seq & (MT76_CSI_RING_SIZE - 1)];
++		rd->read_seq++;
++		spin_unlock_irqrestore(&csi->lock, flags);
++
++		tmp->dropped = cpu_to_le32((u32)min_t(u64, dropped, U32_MAX));
++		if (copy_to_user(ubuf + copied, tmp, sizeof(*tmp))) {
++			ret = -EFAULT;
++			break;
++		}
++		copied += sizeof(*tmp);
++	}
++
++	kfree(tmp);
++	return copied ? copied : ret;
++}
++
++static ssize_t mt7668_csi_write(struct file *file, const char __user *ubuf,
++				size_t count, loff_t *ppos)
++{
++	struct mt7668_csi_reader *rd = file->private_data;
++	struct mt7668_csi_state *csi = rd->csi;
++	char buf[160], *p, *tok;
++	size_t len = min(count, sizeof(buf) - 1);
++	int ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = 0;
++
++	mutex_lock(&csi->ctrl_lock);
++
++	p = strim(buf);
++	while ((tok = strsep(&p, " \t\r\n")) != NULL) {
++		u32 v;
++
++		if (!*tok)
++			continue;
++		if (!strcmp(tok, "start")) {
++			csi->enabled = true;
++		} else if (!strcmp(tok, "stop")) {
++			csi->enabled = false;
++		} else if (!strncmp(tok, "enable=", 7)) {
++			if (!kstrtou32(tok + 7, 0, &v))
++				csi->enabled = !!v;
++		} else if (!strncmp(tok, "fc=", 3)) {
++			const char *arg = tok + 3;
++
++			if (!strcmp(arg, "beacon"))
++				csi->frame_fc = 0x20;
++			else if (!strcmp(arg, "data"))
++				csi->frame_fc = 0x22;
++			else if (!strcmp(arg, "plain_data"))
++				csi->frame_fc = 0x02;
++			else if (!strcmp(arg, "probe_req"))
++				csi->frame_fc = 0x10;
++			else if (!kstrtou32(arg, 0, &v))
++				csi->frame_fc = (u8)v;
++		} else if (!strncmp(tok, "ta_filter=", 10)) {
++			if (!kstrtou32(tok + 10, 0, &v))
++				WRITE_ONCE(csi->ta_filter, !!v);
++		} else if (!strncmp(tok, "promisc=", 8)) {
++			if (!kstrtou32(tok + 8, 0, &v))
++				WRITE_ONCE(csi->promisc, !!v);
++		} else if (!strncmp(tok, "rx=", 3)) {
++			if (!kstrtou32(tok + 3, 0, &v) && v <= 2)
++				csi->rx_enable = (u8)v;
++		} else if (!strncmp(tok, "chain=", 6)) {
++			if (!kstrtou32(tok + 6, 0, &v) && v <= 3)
++				csi->chain_cfg = (u8)v;
++		} else if (!strncmp(tok, "band=", 5)) {
++			if (!kstrtou32(tok + 5, 0, &v) && v <= 1)
++				csi->band = (u8)v;
++		} else if (!strncmp(tok, "cfg6=", 5)) {
++			if (!kstrtou32(tok + 5, 0, &v) && v <= 1)
++				csi->alt_cfg = (u8)v;
++		}
++		/* Accept tx= and omac= tokens silently for mt7663s parity. */
++	}
++
++	ret = mt7668_csi_apply_locked(csi);
++	mutex_unlock(&csi->ctrl_lock);
++
++	return ret ? ret : count;
++}
++
++static ssize_t status_show(struct device *d, struct device_attribute *attr,
++			   char *buf)
++{
++	struct mt7668_csi_state *csi = &g_csi;
++
++	return sysfs_emit(buf,
++			  "enabled=%d fc=0x%02x ta_filter=%d promisc=%d rx=%u chain=%u band=%u cfg6=%u frames=%llu\n",
++			  csi->enabled, csi->frame_fc, READ_ONCE(csi->ta_filter),
++			  READ_ONCE(csi->promisc), csi->rx_enable, csi->chain_cfg,
++			  csi->band, csi->alt_cfg, READ_ONCE(csi->write_seq));
++}
++static DEVICE_ATTR_RO(status);
++
++static struct attribute *mt7668_csi_attrs[] = {
++	&dev_attr_status.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(mt7668_csi);
++
++static const struct file_operations mt7668_csi_fops = {
++	.owner = THIS_MODULE,
++	.open = mt7668_csi_open,
++	.release = mt7668_csi_release,
++	.read = mt7668_csi_read,
++	.write = mt7668_csi_write,
++	.poll = mt7668_csi_poll,
++};
++
++int mt7668_csi_init(P_GLUE_INFO_T prGlueInfo)
++{
++	struct mt7668_csi_state *csi = &g_csi;
++	int ret;
++
++	if (csi->registered) {
++		mutex_lock(&csi->ctrl_lock);
++		csi->glue = prGlueInfo;
++		csi->closing = false;
++		mutex_unlock(&csi->ctrl_lock);
++		return 0;
++	}
++
++	memset(csi, 0, sizeof(*csi));
++	mutex_init(&csi->ctrl_lock);
++	spin_lock_init(&csi->lock);
++	init_waitqueue_head(&csi->waitq);
++
++	csi->ring = vzalloc(sizeof(*csi->ring) * MT76_CSI_RING_SIZE);
++	if (!csi->ring)
++		return -ENOMEM;
++
++	csi->glue = prGlueInfo;
++	csi->frame_fc = 0x20; /* Beacon by default */
++	csi->ta_filter = true;
++	csi->promisc = false;
++	csi->band = 0;
++	csi->rx_enable = 1;
++	csi->chain_cfg = 1;
++	csi->alt_cfg = 0;
++
++	csi->miscdev.minor = MISC_DYNAMIC_MINOR;
++	csi->miscdev.name = "mt76_csi";
++	csi->miscdev.fops = &mt7668_csi_fops;
++	csi->miscdev.groups = mt7668_csi_groups;
++
++	ret = misc_register(&csi->miscdev);
++	if (ret) {
++		pr_err("mt7668_csi: failed to register /dev/mt76_csi: %d\n", ret);
++		vfree(csi->ring);
++		csi->ring = NULL;
++		return ret;
++	}
++
++	WRITE_ONCE(csi->registered, true);
++	pr_info("mt7668_csi: registered /dev/mt76_csi (%u-frame ring, %zu B/frame)\n",
++		MT76_CSI_RING_SIZE, sizeof(*csi->ring));
++	return 0;
++}
++
++void mt7668_csi_exit(P_GLUE_INFO_T prGlueInfo)
++{
++	struct mt7668_csi_state *csi = &g_csi;
++	struct mt76_csi_frame *old_ring;
++	unsigned long flags;
++
++	if (!csi->registered)
++		return;
++
++	mutex_lock(&csi->ctrl_lock);
++	if (csi->enabled && csi->glue)
++		mt7668_csi_send_cmd(csi->glue, MT7668_CSI_MODE_STOP, 0, 0, 0);
++	csi->enabled = false;
++	csi->glue = NULL;
++	WRITE_ONCE(csi->registered, false);
++
++	spin_lock_irqsave(&csi->lock, flags);
++	csi->closing = true;
++	old_ring = csi->ring;
++	csi->ring = NULL;
++	spin_unlock_irqrestore(&csi->lock, flags);
++	wake_up_interruptible_all(&csi->waitq);
++	mutex_unlock(&csi->ctrl_lock);
++
++	misc_deregister(&csi->miscdev);
++	vfree(old_ring);
++}
+diff --git a/os/linux/include/gl_csi.h b/os/linux/include/gl_csi.h
+new file mode 100644
+index 0000000..64afb29
+--- /dev/null
++++ b/os/linux/include/gl_csi.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
++#ifndef _GL_CSI_H
++#define _GL_CSI_H
++
++#include "precomp.h"
++
++int mt7668_csi_init(P_GLUE_INFO_T prGlueInfo);
++void mt7668_csi_exit(P_GLUE_INFO_T prGlueInfo);
++void mt7668_csi_rx_event(P_ADAPTER_T prAdapter, P_WIFI_EVENT_T prEvent,
++			 UINT_32 u4EventBufLen);
++
++#endif /* _GL_CSI_H */
