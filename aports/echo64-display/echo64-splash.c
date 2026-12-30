@@ -237,7 +237,43 @@ static void splash_draw_text(const splash_fb_t *fb, uint32_t x, uint32_t y,
 	}
 }
 
-/* Map raw ALS intensity (0..65535) to smooth perceptually-scaled backlight (min 8% .. 100%). */
+/*
+ * Map behind-bezel ambient lux to perceptual brightness [0.32..1.0],
+ * then apply gamma 2.0 to produce linear PWM duty (3% floor .. 100%).
+ */
+static double splash_lux_to_perceptual(double lux)
+{
+	if (lux <= 0.0)
+		return 0.32;
+	double norm = log1p(lux / 0.22) / log1p(80.0 / 0.22);
+	if (norm < 0.0)
+		norm = 0.0;
+	if (norm > 1.0)
+		norm = 1.0;
+	return 0.32 + 0.68 * norm;
+}
+
+static uint32_t splash_perceptual_to_pwm(double p, uint32_t max_brightness)
+{
+	if (max_brightness == 0)
+		return 0;
+	if (p < 0.0)
+		p = 0.0;
+	if (p > 1.0)
+		p = 1.0;
+	double frac = 0.03 + 0.97 * p * p;
+	uint64_t v = (uint64_t)(frac * (double)max_brightness + 0.5);
+	uint64_t floor_v = ((uint64_t)max_brightness * 3u + 50u) / 100u;
+	if (floor_v < 1u)
+		floor_v = 1u;
+	if (v < floor_v)
+		v = floor_v;
+	if (v > max_brightness)
+		v = max_brightness;
+	return (uint32_t)v;
+}
+
+/* Map raw ALS intensity (0..65535) to perceptually-scaled backlight (min 4% .. 100%). */
 static uint32_t splash_als_to_backlight(int als_raw, uint32_t max_brightness)
 {
 	if (max_brightness == 0)
@@ -250,59 +286,93 @@ static uint32_t splash_als_to_backlight(int als_raw, uint32_t max_brightness)
 			def = max_brightness;
 		return (uint32_t)def;
 	}
-	double norm = log1p((double)als_raw / 8.0) / log1p(4096.0 / 8.0);
-	if (norm < 0.0)
-		norm = 0.0;
-	if (norm > 1.0)
-		norm = 1.0;
-	double frac = 0.08 + 0.92 * norm;
-	uint64_t v = (uint64_t)(frac * (double)max_brightness + 0.5);
-	uint64_t floor_v = ((uint64_t)max_brightness * 8u) / 100u;
-	if (floor_v < 1u)
-		floor_v = 1u;
-	if (v < floor_v)
-		v = floor_v;
-	if (v > max_brightness)
-		v = max_brightness;
-	return (uint32_t)v;
+	return splash_perceptual_to_pwm(splash_lux_to_perceptual((double)als_raw * 0.5),
+					max_brightness);
 }
 
 typedef struct {
 	bool initialized;
-	double ema;
+	bool gliding;
+	double lux_ema;
+	double p_goal;
+	double p_cur;
 	uint32_t last_written;
 } splash_als_filter_t;
 
 /*
- * Temporal EMA + hysteresis filter for ALS backlight control.
- * Returns true only when sysfs brightness should actually be updated, avoiding
- * 1-LSB dim-room flicker and redundant DISP_PWM_COMMIT writes.
+ * Two-stage ALS filter:
+ *   1. Sample ambient lux (~4 Hz) with slow EMA + Schmitt hysteresis on perceptual goal.
+ *   2. Glide perceptual brightness smoothly at ~30 Hz (1 PWM count at a time in dim light).
  */
-static bool splash_als_filter_step(splash_als_filter_t *f, uint32_t target,
-				   uint32_t max_brightness, uint32_t *out_val)
+static void splash_als_feed_lux(splash_als_filter_t *f, double lux, uint32_t max_brightness)
 {
 	if (!f || max_brightness == 0)
-		return false;
-	if (target > max_brightness)
-		target = max_brightness;
+		return;
+	if (lux < 0.0)
+		lux = 0.0;
 	if (!f->initialized) {
 		f->initialized = true;
-		f->ema = (double)target;
-		f->last_written = target;
+		f->lux_ema = lux;
+		f->p_goal = splash_lux_to_perceptual(lux);
+		f->p_cur = f->p_goal;
+		f->gliding = true;
+		f->last_written = UINT32_MAX;
+		return;
+	}
+	f->lux_ema = 0.20 * lux + 0.80 * f->lux_ema;
+	double p_tgt = splash_lux_to_perceptual(f->lux_ema);
+	double err = fabs(p_tgt - f->p_goal);
+	if (!f->gliding) {
+		if (err >= 0.045) {
+			f->p_goal = p_tgt;
+			f->gliding = true;
+		}
+	} else {
+		f->p_goal = p_tgt;
+	}
+}
+
+static bool splash_als_glide_tick(splash_als_filter_t *f, uint32_t max_brightness,
+				  double dt_s, uint32_t *out_val)
+{
+	if (!f || !f->initialized || max_brightness == 0)
+		return false;
+	if (f->last_written == UINT32_MAX) {
+		uint32_t v = splash_perceptual_to_pwm(f->p_cur, max_brightness);
+		f->last_written = v;
+		f->gliding = false;
 		if (out_val)
-			*out_val = target;
+			*out_val = v;
 		return true;
 	}
-	f->ema = 0.25 * (double)target + 0.75 * f->ema;
-	uint32_t cand = (uint32_t)(f->ema + 0.5);
-	if (cand > max_brightness)
-		cand = max_brightness;
-	uint32_t deadband = max_brightness / 40u; /* ~2.5% hysteresis */
-	if (deadband < 12u)
-		deadband = (max_brightness >= 12u) ? 12u : 1u;
-	uint32_t diff = (cand > f->last_written) ? (cand - f->last_written)
-						 : (f->last_written - cand);
-	if (diff < deadband)
+	if (!f->gliding)
+		return false;
+
+	double diff = f->p_goal - f->p_cur;
+	if (fabs(diff) < 0.0012) {
+		f->p_cur = f->p_goal;
+		f->gliding = false;
+	} else {
+		/* Exponential ease with gentle speed cap (~0.45 perceptual units/sec) */
+		double alpha = 1.0 - exp(-dt_s * 3.0);
+		double step = diff * alpha;
+		double max_step = 0.45 * dt_s;
+		double min_step = 0.025 * dt_s;
+		if (step > max_step)
+			step = max_step;
+		else if (step < -max_step)
+			step = -max_step;
+		else if (fabs(step) < min_step)
+			step = (diff > 0.0) ? min_step : -min_step;
+		if (fabs(step) >= fabs(diff)) {
+			f->p_cur = f->p_goal;
+			f->gliding = false;
+		} else {
+			f->p_cur += step;
+		}
+	}
+	uint32_t cand = splash_perceptual_to_pwm(f->p_cur, max_brightness);
+	if (cand == f->last_written)
 		return false;
 	f->last_written = cand;
 	if (out_val)
@@ -409,31 +479,87 @@ static void write_uint_file(const char *path, uint32_t v)
 	close(fd);
 }
 
-static int read_als_raw(void)
+static double read_double_file(const char *path, double fallback)
 {
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return fallback;
+	double v = fallback;
+	if (fscanf(f, "%lf", &v) != 1)
+		v = fallback;
+	fclose(f);
+	return v;
+}
+
+static void write_str_file(const char *path, const char *s)
+{
+	int fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return;
+	ssize_t wr = write(fd, s, strlen(s));
+	(void)wr;
+	close(fd);
+}
+
+/* Auto-ranging ALS reader: selects finer jsa1212 scales in dim rooms for 16x smoother lux. */
+static bool read_als_lux(double *out_lux)
+{
+	static const double k_scales[5] = { 0.03125, 0.0625, 0.125, 0.25, 0.5 };
+	static const char *k_scale_str[5] = { "0.031250", "0.062500", "0.125000", "0.250000", "0.500000" };
+	static bool skip_next = false;
+
 	DIR *d = opendir("/sys/bus/iio/devices");
 	if (!d)
-		return -1;
-	int val = -1;
+		return false;
+	bool found = false;
 	struct dirent *ent;
 	while ((ent = readdir(d)) != NULL) {
 		if (strncmp(ent->d_name, "iio:device", 10) != 0)
 			continue;
-		char p[256];
-		snprintf(p, sizeof(p), "/sys/bus/iio/devices/%s/in_illuminance_raw", ent->d_name);
-		val = read_int_file(p, -1);
-		if (val >= 0)
+		char raw_p[256], scale_p[256];
+		snprintf(raw_p, sizeof(raw_p), "/sys/bus/iio/devices/%s/in_illuminance_raw", ent->d_name);
+		int raw = read_int_file(raw_p, -1);
+		if (raw < 0) {
+			snprintf(raw_p, sizeof(raw_p), "/sys/bus/iio/devices/%s/in_intensity0_raw", ent->d_name);
+			raw = read_int_file(raw_p, -1);
+			if (raw < 0)
+				continue;
+			*out_lux = (double)raw * 0.5;
+			found = true;
 			break;
-		snprintf(p, sizeof(p), "/sys/bus/iio/devices/%s/in_intensity0_raw", ent->d_name);
-		val = read_int_file(p, -1);
-		if (val >= 0)
-			break;
+		}
+		snprintf(scale_p, sizeof(scale_p), "/sys/bus/iio/devices/%s/in_illuminance_scale", ent->d_name);
+		double scale = read_double_file(scale_p, 0.5);
+		int si = 4;
+		for (int i = 0; i < 5; i++) {
+			if (fabs(scale - k_scales[i]) < 0.005) {
+				si = i;
+				break;
+			}
+		}
+		if (skip_next) {
+			skip_next = false;
+			closedir(d);
+			return false;
+		}
+		int next_si = si;
+		if (raw < 400 && si > 0)
+			next_si = si - 1;
+		else if (raw > 3400 && si < 4)
+			next_si = si + 1;
+		if (next_si != si) {
+			write_str_file(scale_p, k_scale_str[next_si]);
+			skip_next = true;
+		}
+		*out_lux = (double)raw * scale;
+		found = true;
+		break;
 	}
 	closedir(d);
-	return val;
+	return found;
 }
 
-static void update_backlight_from_als(splash_als_filter_t *filter)
+static void update_backlight_from_als(splash_als_filter_t *filter, bool sample_now, double dt_s)
 {
 	char max_p[128], cur_p[128];
 	snprintf(max_p, sizeof(max_p), "%s/max_brightness", SPLASH_BL_DIR);
@@ -441,10 +567,13 @@ static void update_backlight_from_als(splash_als_filter_t *filter)
 	int max_b = read_int_file(max_p, 0);
 	if (max_b <= 0)
 		return;
-	int als = read_als_raw();
-	uint32_t target = splash_als_to_backlight(als, (uint32_t)max_b);
+	if (sample_now) {
+		double lux = 0.0;
+		if (read_als_lux(&lux))
+			splash_als_feed_lux(filter, lux, (uint32_t)max_b);
+	}
 	uint32_t next_b = 0;
-	if (splash_als_filter_step(filter, target, (uint32_t)max_b, &next_b))
+	if (splash_als_glide_tick(filter, (uint32_t)max_b, dt_s, &next_b))
 		write_uint_file(cur_p, next_b);
 }
 
@@ -692,8 +821,23 @@ int main(int argc, char **argv)
 	splash_info_t prev_info;
 	memset(&prev_info, 0, sizeof(prev_info));
 	bool have_drawn = false;
+	struct timespec last_tick = {0}, last_als = {0}, last_info = {0};
+	clock_gettime(CLOCK_MONOTONIC, &last_tick);
 
 	while (!g_stop) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		double dt_s = (double)(now.tv_sec - last_tick.tv_sec) +
+			      (double)(now.tv_nsec - last_tick.tv_nsec) / 1e9;
+		if (dt_s <= 0.0 || dt_s > 1.0)
+			dt_s = 0.033;
+		last_tick = now;
+
+		double since_als = (double)(now.tv_sec - last_als.tv_sec) +
+				   (double)(now.tv_nsec - last_als.tv_nsec) / 1e9;
+		double since_info = (double)(now.tv_sec - last_info.tv_sec) +
+				    (double)(now.tv_nsec - last_info.tv_nsec) / 1e9;
+
 		if (access(SPLASH_HOLD_PATH, F_OK) == 0) {
 			if (drm.fd >= 0) {
 				drm_close_ctx(&drm);
@@ -704,29 +848,37 @@ int main(int argc, char **argv)
 			if (drm.fd < 0)
 				drm_open_any(&drm, card);
 			if (drm.fd >= 0) {
-				splash_info_t info;
-				collect_info(&info);
-				if (!have_drawn || memcmp(&info, &prev_info, sizeof(info)) != 0) {
-					int eff_rot = (drm.height > drm.width || rotate == 180) ? rotate : 0;
-					if (drm_present(&drm, &info, eff_rot)) {
-						prev_info = info;
-						have_drawn = true;
-					} else {
-						drm_close_ctx(&drm);
-						have_drawn = false;
+				if (!have_drawn || since_info >= 2.0) {
+					last_info = now;
+					splash_info_t info;
+					collect_info(&info);
+					if (!have_drawn || memcmp(&info, &prev_info, sizeof(info)) != 0) {
+						int eff_rot = (drm.height > drm.width || rotate == 180) ? rotate : 0;
+						if (drm_present(&drm, &info, eff_rot)) {
+							prev_info = info;
+							have_drawn = true;
+						} else {
+							drm_close_ctx(&drm);
+							have_drawn = false;
+						}
 					}
 				}
-				if (have_drawn)
-					update_backlight_from_als(&als_filter);
+				if (have_drawn) {
+					bool sample_als = (!als_filter.initialized || since_als >= 0.25);
+					if (sample_als)
+						last_als = now;
+					update_backlight_from_als(&als_filter, sample_als, dt_s);
+				}
 			}
 		}
 
+		int wait_ms = (have_drawn && als_filter.gliding) ? 33 : 250;
 		if (ifd >= 0) {
 			struct pollfd pfd = { .fd = ifd, .events = POLLIN };
-			if (poll(&pfd, 1, 2000) > 0)
+			if (poll(&pfd, 1, wait_ms) > 0)
 				drain_inotify(ifd);
 		} else {
-			struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000000L };
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)wait_ms * 1000000L };
 			nanosleep(&ts, NULL);
 		}
 	}
