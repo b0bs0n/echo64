@@ -439,8 +439,12 @@
 		reset-gpios = <&pio 123 GPIO_ACTIVE_LOW>;
 		vcc-supply = <&mt6323_vgp1_reg>;
 		iovcc-supply = <&mt6323_vio18_reg>;
-		touchscreen-size-x = <800>;
-		touchscreen-size-y = <1280>;
+		/*
+		 * FocalTech FT5426 firmware on crown already reports native landscape
+		 * coordinates (0..1279, 0..799) matching the physical 270 deg panel mount.
+		 */
+		touchscreen-size-x = <1280>;
+		touchscreen-size-y = <800>;
 	};
 
 	tmp103_0: tmp103@71 {
