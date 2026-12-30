@@ -541,6 +541,9 @@ typedef struct {
     int seed_cnt;
     double seed_y;
     double seed_x;
+    real_t p_max;
+    real_t p_rollback;
+    int diverge_cnt;
     int64_t blk_cnt;
     int silent_blks;
 } FLAEC;
@@ -593,6 +596,9 @@ static void fl_aec_reset(FLAEC *a) {
     a->seed_cnt = 0;
     a->seed_y = 0.0;
     a->seed_x = 0.0;
+    a->p_max = 1.0f;
+    a->p_rollback = 1e-3f;
+    a->diverge_cnt = 0;
     a->blk_cnt = 0;
     a->silent_blks = FL_AEC_PLIN + 4;
 }
@@ -701,9 +707,17 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
             a->seed_x += m_r2;
             a->seed_cnt++;
             if (a->seed_cnt >= 5) {
-                double g2 = clamp_d(a->seed_y / (a->seed_x + 1e-12), 5e-4, 0.15);
-                double p0_lin = clamp_d(8.0 * g2, 0.006, 0.50);
+                double raw_g2 = a->seed_y / (a->seed_x + 1e-12);
+                /* Allow scale-invariant headroom when speaker-to-mic coupling exceeds -8 dB
+                 * (e.g. Show 8 with hot MICPGA relative to render tap) while preserving
+                 * identical normal-coupling bounds for Dot 5 and Pop. */
+                bool high_cpl = (raw_g2 > 0.15);
+                double g2 = clamp_d(raw_g2, 5e-4, high_cpl ? 16.0 : 0.15);
+                double p0_lin =
+                    high_cpl ? clamp_d(8.0 * g2, 0.50, 64.0) : clamp_d(8.0 * g2, 0.006, 0.50);
                 double p0_nl = p0_lin * 0.16;
+                a->p_max = high_cpl ? (real_t)clamp_d(4.0 * p0_lin, 1.0, 256.0) : 1.0f;
+                a->p_rollback = high_cpl ? (real_t)clamp_d(0.02 * g2, 1e-3, 0.32) : 1e-3f;
                 for (int m = 0; m < M; m++) {
                     for (int p = 0; p < FL_AEC_PLIN; p++) {
                         real_t v = (real_t)(p0_lin * pow(0.70, (double)p));
@@ -727,7 +741,7 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
 
     double e_sh[MAX_MICS][FL_HOP], e_mn[MAX_MICS][FL_HOP];
     double d_sh[MAX_MICS][FL_HOP], d_mn[MAX_MICS][FL_HOP];
-    double tot_em = 0.0, tot_es = 0.0;
+    double tot_em = 0.0, tot_es = 0.0, tot_y = 0.0;
 
     for (int m = 0; m < M; m++) {
         c64 D_s[FL_AEC_K], D_m[FL_AEC_K];
@@ -784,6 +798,7 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
         y_b /= (double)FL_HOP;
         tot_es += es_b;
         tot_em += em_b;
+        tot_y += y_b;
 
         if (freeze_adapt)
             continue;
@@ -830,7 +845,7 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
                 if (sh > 1.0f)
                     sh = 1.0f;
                 real_t pn = sh * Pp[k];
-                Pc[k] = pn < 1e-9f ? 1e-9f : (pn > 1.0f ? 1.0f : pn);
+                Pc[k] = pn < 1e-9f ? 1e-9f : (pn > a->p_max ? a->p_max : pn);
             }
             if (do_con) {
                 real_t h_td[FL_AEC_N];
@@ -862,8 +877,8 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
                 a->e_shad_pwr[m] = a->e_main_pwr[m];
                 for (int p = 0; p < FL_AEC_PTOT; p++)
                     for (int k = 0; k < FL_AEC_K; k++)
-                        if (a->P_cov[m][p][k] > 1e-3f)
-                            a->P_cov[m][p][k] = 1e-3f;
+                        if (a->P_cov[m][p][k] > a->p_rollback)
+                            a->P_cov[m][p][k] = a->p_rollback;
             }
         }
     }
@@ -871,6 +886,23 @@ static void fl_aec_step(FLAEC *a, const double *mics, const double *ref, bool fr
         a->use_shad = true;
     else if (tot_em <= 0.98 * tot_es)
         a->use_shad = false;
+
+    /* Guard against echo-path or timing jumps where a stale filter adds energy.
+     * Pass through raw mics on excess power; reset after 6 consecutive nontrivial
+     * adapting hops (60 ms) while never resetting on frozen double-talk or quiet pauses. */
+    double tot_out = a->use_shad ? tot_es : tot_em;
+    if (tot_out > 1.25 * tot_y + 1e-8) {
+        memcpy(err_out, mics, (size_t)(FL_HOP * M) * sizeof(double));
+        memset(echo_out, 0, (size_t)(FL_HOP * M) * sizeof(double));
+        if (!freeze_adapt && ref_rms >= 1e-4 && tot_out > (double)M * 2.5e-7) {
+            if (++a->diverge_cnt >= 6)
+                fl_aec_reset(a);
+        } else {
+            a->diverge_cnt = 0;
+        }
+        return;
+    }
+    a->diverge_cnt = 0;
 
     for (int i = 0; i < FL_HOP; i++) {
         for (int m = 0; m < M; m++) {
@@ -1403,12 +1435,13 @@ static void fl_das_fallback(int K, int M, int n_beams, const c64 (*D_in)[MAX_MIC
     }
 }
 
-/* An unfocused target on the small Dot array should preserve speech shared
- * by all three capsules. A one-hot vector lets the solver cancel that speech
- * against the other two mics. Keep the existing echo rejection while a
- * playback reference or its acoustic tail is present. */
+/* An unfocused target on compact/linear arrays (Dot 5 and Show 8) should preserve
+ * in-phase speech shared across all capsules rather than letting a one-hot vector
+ * cancel it against the other mics. Keep the single-mic target during playback
+ * and its acoustic tail for echo rejection. */
 static bool fl_common_target(const FLEngine *e) {
-    return e->board_id == ECHO_MIC_BOARD_CANNOLI && e->aec.silent_blks > FL_AEC_PLIN + 3;
+    return (e->board_id == ECHO_MIC_BOARD_CANNOLI || e->board_id == ECHO_MIC_BOARD_CROWN) &&
+           e->aec.silent_blks > FL_AEC_PLIN + 3;
 }
 
 static void fl_build_tar_sv(const FLEngine *e, double rho, int f, c64 d_eff[MAX_MICS]) {
@@ -1425,7 +1458,8 @@ static void fl_update_weights(FLEngine *e, bool do_scan) {
     const int K = e->wpd_dim, M = e->n_mics;
     double f_mag = hypot(e->focus_x, e->focus_y);
     double rho = clamp_d(e->wake_hold > f_mag ? e->wake_hold : f_mag, 0.0, 1.0);
-    if (e->board_id == ECHO_MIC_BOARD_CANNOLI && !e->has_doa)
+    if ((e->board_id == ECHO_MIC_BOARD_CANNOLI || e->board_id == ECHO_MIC_BOARD_CROWN) &&
+        !e->has_doa)
         rho = 0.0;
     for (int f = 0; f < FL_BINS; f++) {
         c64 d_eff[MAX_MICS];
@@ -1948,7 +1982,7 @@ int echo_mic_fl_init(uint32_t board_id) {
         g_fl.tar_gain_sm[f] = 1.0;
     }
     fl_aec_init(&g_fl.aec, M, is_churro);
-    fl_set_geom_focus(&g_fl, 0.0);
+    fl_set_geom_focus(&g_fl, is_crown ? 90.0 : 0.0);
     fl_update_all_weights(&g_fl);
 
     fl_hpf_init(&g_fl.hp_mics, 80.0, M);
@@ -2613,7 +2647,8 @@ static bool fl_step_160(FLEngine *e, const double *mics_in,
                 }
                 if (conf >= 0.14) {
                     fl_apply_doa(e, az);
-                } else if (e->board_id == ECHO_MIC_BOARD_CANNOLI) {
+                } else if (e->board_id == ECHO_MIC_BOARD_CANNOLI ||
+                           e->board_id == ECHO_MIC_BOARD_CROWN) {
                     /* A fresh wake with no bearing must not inherit the previous talker. */
                     e->focus_x = e->focus_y = 0.0;
                     e->has_doa = false;

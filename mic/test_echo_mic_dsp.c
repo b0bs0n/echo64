@@ -306,16 +306,17 @@ static void test_mute_sysfs(void)
 
 /* With the action button there need not be a wake or a bearing. After
  * adapting to coherent room noise, preserve low-band speech at the array. */
-static void test_cannoli_undirected_speech(void)
+static void test_undirected_speech(uint32_t board_id, const char *name)
 {
-	double mics[ECHO_MIC_CLEAN_BLOCK * 3], ref[ECHO_MIC_CLEAN_BLOCK] = { 0 };
+	const uint32_t n_mics = echo_mic_board_mics(board_id);
+	double mics[ECHO_MIC_CLEAN_BLOCK * ECHO_MIC_RAW_MAX_MICS], ref[ECHO_MIC_CLEAN_BLOCK] = { 0 };
 	int16_t out_s16[ECHO_MIC_CLEAN_BLOCK];
 	echo_mic_fl_out_t meta;
 	echo_mic_fl_ctrl_t ctrl;
 	uint32_t rng = 0x2468aceu;
 	double in = 0.0, out = 0.0, lp = 0.0, bp = 0.0, room = 0.0;
 
-	assert(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0);
+	assert(echo_mic_fl_init(board_id) == 0);
 	memset(&ctrl, 0, sizeof(ctrl));
 	ctrl.mic_gain_db = 20;
 	for (int blk = 0; blk < 400; blk++) {
@@ -323,17 +324,17 @@ static void test_cannoli_undirected_speech(void)
 		 * noise is common to all mics, which is what made the old beam cancel speech. */
 		int talk = blk >= 250 && blk % 20 < 10;
 		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
-			double v[5];
-			for (int k = 0; k < 5; k++) {
+			double v[6];
+			for (int k = 0; k < 6; k++) {
 				rng = rng * 1664525u + 1013904223u;
 				v[k] = (double)(int32_t)rng / 2147483648.0;
 			}
-			lp += 0.30 * (v[3] - lp);       /* below about 900 Hz */
+			lp += 0.30 * (v[4] - lp);       /* below about 900 Hz */
 			bp += 0.08 * (lp - bp);         /* minus rumble below 200 Hz */
-			room += 0.30 * (v[4] - room);
+			room += 0.30 * (v[5] - room);
 			double s = talk ? 0.02 * (lp - bp) : 0.0;
-			for (int m = 0; m < 3; m++)
-				mics[i * 3 + m] = s + 3e-4 * room + 2e-5 * v[m];
+			for (uint32_t m = 0; m < n_mics; m++)
+				mics[i * n_mics + m] = s + 3e-4 * room + 2e-5 * v[m];
 			if (talk)
 				in += s * s;
 		}
@@ -344,8 +345,142 @@ static void test_cannoli_undirected_speech(void)
 				out += (out_s16[i] / 32767.0) * (out_s16[i] / 32767.0);
 	}
 	double kept = 10.0 * log10((out + 1e-12) / (in + 1e-12));
-	printf("Undirected speech (cannoli): %.2f dB\n", kept);
+	printf("Undirected speech (%s): %.2f dB\n", name, kept);
 	assert(kept > -3.0 && kept < 3.0);
+	echo_mic_fl_deinit();
+}
+
+/* Strong speaker-to-mic coupling (> 1x gain) and sudden echo-path polarity reversal
+ * on crown: must converge without P_cov saturation, bypass excess energy while frozen,
+ * and relearn cleanly when adapting. */
+static void test_crown_high_coupling_and_path_change(void)
+{
+	const uint32_t M = 4u;
+	double mics[ECHO_MIC_CLEAN_BLOCK * 4], ref[ECHO_MIC_CLEAN_BLOCK];
+	int16_t out_s16[ECHO_MIC_CLEAN_BLOCK];
+	echo_mic_fl_out_t meta;
+	echo_mic_fl_ctrl_t ctrl;
+	double hist[2048] = { 0 };
+	uint32_t hpos = 0, rng = 0x13579bdfu;
+
+	assert(echo_mic_fl_init(ECHO_MIC_BOARD_CROWN) == 0);
+	memset(&ctrl, 0, sizeof(ctrl));
+	ctrl.aec_adapt = 1;
+	ctrl.mic_gain_db = 20;
+
+	/* Phase 1: converge on strong 1.8x direct + 0.35x reflected coupling. */
+	double mic_sq = 0.0, res_sq = 0.0;
+	for (int blk = 0; blk < 120; blk++) {
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+			rng = rng * 1664525u + 1013904223u;
+			double r = 0.12 * ((double)(int32_t)rng / 2147483648.0);
+			ref[i] = r;
+			hist[hpos] = r;
+			for (uint32_t m = 0; m < M; m++) {
+				double d1 = hist[(hpos + 2048u - (72u + m)) & 2047u];
+				double d2 = hist[(hpos + 2048u - (410u + m)) & 2047u];
+				mics[i * M + m] = 1.8 * d1 + 0.35 * d2;
+			}
+			hpos = (hpos + 1u) & 2047u;
+		}
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out_s16, &meta);
+		if (blk >= 80) {
+			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+				double m0 = mics[i * M];
+				double o = (double)out_s16[i] / 32767.0;
+				mic_sq += m0 * m0;
+				res_sq += o * o;
+			}
+		}
+	}
+	double erle_hi = 10.0 * log10((mic_sq + 1e-12) / (res_sq + 1e-12));
+
+	/* Phase 2: frozen polarity reversal must bypass excess energy without wiping the path. */
+	ctrl.aec_adapt = 0;
+	double rev_in = 0.0, rev_out = 0.0;
+	for (int blk = 0; blk < 6; blk++) {
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+			rng = rng * 1664525u + 1013904223u;
+			double r = 0.12 * ((double)(int32_t)rng / 2147483648.0);
+			ref[i] = r;
+			hist[hpos] = r;
+			for (uint32_t m = 0; m < M; m++) {
+				double d1 = hist[(hpos + 2048u - (72u + m)) & 2047u];
+				double d2 = hist[(hpos + 2048u - (410u + m)) & 2047u];
+				mics[i * M + m] = -(1.8 * d1 + 0.35 * d2);
+			}
+			hpos = (hpos + 1u) & 2047u;
+		}
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out_s16, &meta);
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+			double m0 = mics[i * M];
+			double o = (double)out_s16[i] / 32767.0;
+			rev_in += m0 * m0;
+			rev_out += o * o;
+		}
+	}
+	/* Bypass keeps output bounded near input power rather than 4x (+6 dB) echo doubling. */
+	assert(rev_out < 1.5 * rev_in);
+
+	/* Return to original polarity while still frozen: learned path must still cancel strongly. */
+	double ret_in = 0.0, ret_out = 0.0;
+	for (int blk = 0; blk < 10; blk++) {
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+			rng = rng * 1664525u + 1013904223u;
+			double r = 0.12 * ((double)(int32_t)rng / 2147483648.0);
+			ref[i] = r;
+			hist[hpos] = r;
+			for (uint32_t m = 0; m < M; m++) {
+				double d1 = hist[(hpos + 2048u - (72u + m)) & 2047u];
+				double d2 = hist[(hpos + 2048u - (410u + m)) & 2047u];
+				mics[i * M + m] = 1.8 * d1 + 0.35 * d2;
+			}
+			hpos = (hpos + 1u) & 2047u;
+		}
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out_s16, &meta);
+		if (blk >= 2) {
+			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+				double m0 = mics[i * M];
+				double o = (double)out_s16[i] / 32767.0;
+				ret_in += m0 * m0;
+				ret_out += o * o;
+			}
+		}
+	}
+	double erle_kept = 10.0 * log10((ret_in + 1e-12) / (ret_out + 1e-12));
+
+	/* Phase 3: sustained reversed polarity while adapting must reset and re-converge. */
+	ctrl.aec_adapt = 1;
+	double re_in = 0.0, re_out = 0.0;
+	for (int blk = 0; blk < 100; blk++) {
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+			rng = rng * 1664525u + 1013904223u;
+			double r = 0.12 * ((double)(int32_t)rng / 2147483648.0);
+			ref[i] = r;
+			hist[hpos] = r;
+			for (uint32_t m = 0; m < M; m++) {
+				double d1 = hist[(hpos + 2048u - (72u + m)) & 2047u];
+				double d2 = hist[(hpos + 2048u - (410u + m)) & 2047u];
+				mics[i * M + m] = -(1.8 * d1 + 0.35 * d2);
+			}
+			hpos = (hpos + 1u) & 2047u;
+		}
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out_s16, &meta);
+		if (blk >= 60) {
+			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+				double m0 = mics[i * M];
+				double o = (double)out_s16[i] / 32767.0;
+				re_in += m0 * m0;
+				re_out += o * o;
+			}
+		}
+	}
+	double erle_re = 10.0 * log10((re_in + 1e-12) / (re_out + 1e-12));
+	printf("High-coupling & path change (crown): initial=%.2f dB, frozen-kept=%.2f dB, relearn=%.2f dB\n",
+	       erle_hi, erle_kept, erle_re);
+	assert(erle_hi > 25.0);
+	assert(erle_kept > 25.0);
+	assert(erle_re > 25.0);
 	echo_mic_fl_deinit();
 }
 
@@ -359,7 +494,9 @@ int main(void)
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CANNOLI, "cannoli with reflections", 1);
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CHURRO, "churro with reflections", 1);
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CROWN, "crown with reflections", 1);
-	test_cannoli_undirected_speech();
+	test_undirected_speech(ECHO_MIC_BOARD_CANNOLI, "cannoli");
+	test_undirected_speech(ECHO_MIC_BOARD_CROWN, "crown");
+	test_crown_high_coupling_and_path_change();
 	printf("test_echo_mic_dsp: ALL PASSED\n");
 	return 0;
 }
