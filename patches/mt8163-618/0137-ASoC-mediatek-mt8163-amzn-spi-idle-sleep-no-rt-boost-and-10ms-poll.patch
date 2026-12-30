@@ -1,0 +1,69 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH] ASoC: mediatek: mt8163-amzn-spi: use idle sleep, 10 ms poll, and spi_device_id
+
+The FPGA SPI capture worker runs on a WQ_HIGHPRI workqueue (nice -20) reading
+a 256-frame (16 ms at 16 kHz) hardware FIFO:
+
+- Drop sched_set_fifo(current): promoting this periodic kworker to SCHED_FIFO
+  forced schedutil to boost all CPUs to 1300 MHz / 1.30 V on every wakeup,
+  preventing idle frequency scaling down to 600 MHz.
+- Use usleep_range_idle() instead of usleep_range() so the capture loop does
+  not sleep in TASK_UNINTERRUPTIBLE and permanently inflate load average by 1.0.
+- Poll at 9.5-10.5 ms (160 frames of the 256-frame FIFO, 6 ms margin) instead
+  of 6-7 ms, cutting SPI DMA transfers and interrupts by ~30% while aligning
+  2:1 with 20 ms userspace capture blocks.
+- Add an explicit spi_device_id table to silence the SPI modalias boot warning.
+
+Signed-off-by: Louis <louis@dnge.de>
+---
+--- a/sound/soc/mediatek/mt8163-amzn-spi/amzn-mt-spi-pcm.c
++++ b/sound/soc/mediatek/mt8163-amzn-spi/amzn-mt-spi-pcm.c
+@@ -38,8 +38,8 @@
+ #define FIRMWARE_MAX_BYTES		(64 * 1024)
+ #define SPI_DEFAULT_SPEED_HZ		50000000
+ #define SPI_SETUP_BUF_SIZE		32
+-#define SPI_READ_WAIT_MIN_US		6000
+-#define SPI_READ_WAIT_MAX_US		7000
++#define SPI_READ_WAIT_MIN_US		9500
++#define SPI_READ_WAIT_MAX_US		10500
+ #define MARGIN_US			500
+ #define FPGA_RESET_DELAY_MS		100
+ #define PINCTRL_SETTLE_MS		100
+@@ -512,7 +512,6 @@
+ 	if (!tx_pkt || !rx_pkt || !timestamp_pkt)
+ 		goto out;
+ 
+-	sched_set_fifo(current);
+ 	current_time = ktime_get_raw();
+ 	previous_time = current_time;
+ 
+@@ -605,8 +604,8 @@
+ 		current_time = ktime_get_raw();
+ 		elapsed_us = amzn_spi_ktime_diff_us(current_time, previous_time);
+ 		if (elapsed_us < SPI_READ_WAIT_MIN_US - MARGIN_US && !overrun) {
+-			usleep_range(SPI_READ_WAIT_MIN_US - elapsed_us,
+-				     SPI_READ_WAIT_MAX_US - elapsed_us);
++			usleep_range_idle(SPI_READ_WAIT_MIN_US - elapsed_us,
++					  SPI_READ_WAIT_MAX_US - elapsed_us);
+ 			previous_time = ktime_get_raw();
+ 		} else {
+ 			previous_time = current_time;
+@@ -990,11 +989,18 @@
+ };
+ MODULE_DEVICE_TABLE(of, amzn_mt_spi_of_match);
+ 
++static const struct spi_device_id amzn_mt_spi_id_table[] = {
++	{ "spi-audio-pltfm", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, amzn_mt_spi_id_table);
++
+ static struct spi_driver amzn_mt_spi_driver = {
+ 	.driver = {
+ 		.name		= "amzn-mt8163-spi-audio",
+ 		.of_match_table	= amzn_mt_spi_of_match,
+ 	},
++	.id_table = amzn_mt_spi_id_table,
+ 	.probe	= amzn_spi_pcm_probe,
+ 	.remove	= amzn_spi_pcm_remove,
+ };

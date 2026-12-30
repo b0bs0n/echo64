@@ -1,0 +1,99 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH] cpufreq: mediatek: set transition_latency and skip no-op Vproc I2C writes
+
+mediatek-cpufreq never populated policy->cpuinfo.transition_latency, leaving
+it at 0 and forcing schedutil rate_limit_us down to 1 ms. On boards with an
+I2C-controlled Vproc regulator (SYM827 on MT8163), every OPP step also
+called mtk_cpufreq_set_voltage() even when pre_vproc == target_vproc because
+mtk_cpufreq_set_target() compared pre_vproc <= target_vproc.
+
+Populate policy->cpuinfo.transition_latency from the OPP table (falling back
+to CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS), add 7 ms clock-latency-ns to the
+MT8163 CPU OPP table (~10.5 ms schedutil rate limit), and skip redundant
+scale-up regulator writes once pre_vproc is initialized and equals target_vproc.
+
+Signed-off-by: Louis <louis@dnge.de>
+---
+--- a/arch/arm64/boot/dts/mediatek/mt8163.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt8163.dtsi
+@@ -57,41 +57,49 @@
+ 		opp-600000000 {
+ 			opp-hz = /bits/ 64 <600000000>;
+ 			opp-microvolt = <1150000>;
++			clock-latency-ns = <7000000>;
+ 		};
+ 
+ 		opp-624000000 {
+ 			opp-hz = /bits/ 64 <624000000>;
+ 			opp-microvolt = <1150000>;
++			clock-latency-ns = <7000000>;
+ 		};
+ 
+ 		opp-741000000 {
+ 			opp-hz = /bits/ 64 <741000000>;
+ 			opp-microvolt = <1150000>;
++			clock-latency-ns = <7000000>;
+ 		};
+ 
+ 		opp-871000000 {
+ 			opp-hz = /bits/ 64 <871000000>;
+ 			opp-microvolt = <1150000>;
++			clock-latency-ns = <7000000>;
+ 		};
+ 
+ 		opp-1050000000 {
+ 			opp-hz = /bits/ 64 <1050000000>;
+ 			opp-microvolt = <1150000>;
++			clock-latency-ns = <7000000>;
+ 		};
+ 
+ 		opp-1133000000 {
+ 			opp-hz = /bits/ 64 <1133000000>;
+ 			opp-microvolt = <1200000>;
++			clock-latency-ns = <7000000>;
+ 		};
+ 
+ 		opp-1216000000 {
+ 			opp-hz = /bits/ 64 <1216000000>;
+ 			opp-microvolt = <1250000>;
++			clock-latency-ns = <7000000>;
+ 		};
+ 
+ 		opp-1300000000 {
+ 			opp-hz = /bits/ 64 <1300000000>;
+ 			opp-microvolt = <1300000>;
++			clock-latency-ns = <7000000>;
+ 		};
+ 	};
+ 
+--- a/drivers/cpufreq/mediatek-cpufreq.c
++++ b/drivers/cpufreq/mediatek-cpufreq.c
+@@ -251,7 +251,7 @@
+ 	 * current voltage, scale up voltage first.
+ 	 */
+ 	target_vproc = max(inter_vproc, vproc);
+-	if (pre_vproc <= target_vproc) {
++	if (pre_vproc < target_vproc || info->pre_vproc <= 0) {
+ 		ret = mtk_cpufreq_set_voltage(info, target_vproc);
+ 		if (ret) {
+ 			dev_err(cpu_dev,
+@@ -582,6 +582,7 @@
+ {
+ 	struct mtk_cpu_dvfs_info *info;
+ 	struct cpufreq_frequency_table *freq_table;
++	unsigned int transition_latency;
+ 	int ret;
+ 
+ 	info = mtk_cpu_dvfs_info_lookup(policy->cpu);
+@@ -604,6 +605,11 @@
+ 	policy->driver_data = info;
+ 	policy->clk = info->cpu_clk;
+ 
++	transition_latency = dev_pm_opp_get_max_transition_latency(info->cpu_dev);
++	if (!transition_latency)
++		transition_latency = CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS;
++	policy->cpuinfo.transition_latency = transition_latency;
++
+ 	return 0;
+ }
+ 
