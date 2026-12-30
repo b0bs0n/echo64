@@ -759,6 +759,51 @@ static void test_lk_beam_selector(void) {
     echo_mic_fl_deinit();
 }
 
+#if FL_WAKE_HELPERS
+/* The synthetic model has a fixed score. Compare the entire evolving
+ * stream state too, using distinct PCM for every job in a full batch. */
+static void test_wake_batch(void) {
+    enum { JOBS = ECHO_MIC_WAKE_SLOTS * (FL_WAKE_BEAMS + 1) };
+    CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "init wake batch");
+    CHECK(g_pool.threads == FL_WAKE_HELPERS, "expected %d helpers, got %d",
+          FL_WAKE_HELPERS, g_pool.threads);
+    size_t len = 0;
+    uint8_t *buf = make_synth_lkww(1.0f, 0.5f, &len);
+    echo_mic_fl_load_model(0u, 1u, buf, (uint32_t)len);
+    const LKModel *model = g_fl.slots[0].model;
+    LKCoreState *serial = calloc(JOBS, sizeof(*serial));
+    LKCoreState *actual = calloc(JOBS, sizeof(*actual));
+    CHECK(model && serial && actual, "wake batch setup");
+    if (model && serial && actual) {
+        static float pcm[JOBS][LK_CHUNK];
+        float want[JOBS], got[JOBS];
+        FLWakeJob jobs[JOBS];
+        for (int i = 0; i < JOBS; i++) {
+            lk_state_reset_warm(model, &serial[i]);
+            actual[i] = serial[i];
+            jobs[i] = (FLWakeJob){model, &actual[i], pcm[i], &got[i]};
+        }
+        const int counts[] = {JOBS, 1, 4, 0, 5, JOBS, JOBS};
+        for (size_t r = 0; r < sizeof(counts) / sizeof(counts[0]); r++) {
+            for (int i = 0; i < counts[r]; i++) {
+                for (int n = 0; n < LK_CHUNK; n++)
+                    pcm[i][n] = (float)rng_unit();
+                got[i] = -1;
+                want[i] = lk_conformer_step(model, &serial[i], &g_fl.lk_scratch, pcm[i]);
+            }
+            fl_wake_run(jobs, counts[r], &g_fl.lk_scratch);
+            for (int i = 0; i < counts[r]; i++)
+                CHECK(got[i] == want[i], "batch %zu score %d", r, i);
+            CHECK(memcmp(actual, serial, JOBS * sizeof(*actual)) == 0, "batch %zu states", r);
+        }
+    }
+    free(actual);
+    free(serial);
+    echo_mic_fl_deinit();
+    CHECK(g_pool.threads == 0, "helpers survived deinit");
+}
+#endif
+
 int main(void) {
     printf("sizeof: FLEngine=%zu LKModel=%zu LKCoreState=%zu LKScratch=%zu\n", sizeof(FLEngine),
            sizeof(LKModel), sizeof(LKCoreState), sizeof(LKScratch));
@@ -768,6 +813,9 @@ int main(void) {
     test_playback_and_focus_decay();
     test_echo_bg_huber_clamp();
     test_lkww_fuzz_and_multislot();
+#if FL_WAKE_HELPERS
+    test_wake_batch();
+#endif
     if (g_fail) {
         printf("test_w1_safety: FAILED\n");
         return 1;

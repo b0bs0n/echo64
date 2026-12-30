@@ -134,6 +134,34 @@ Up to 4 independent `.lkww` wake-word models (`ECHO_MIC_WAKE_SLOTS = 4`) can be 
 
 All active slots share a single STFT SNR-selected wake stream synthesized from the 8 post-RES WPD MVDR scan beams (blending smoothly with the reference omni mic in quiet rooms) and a dedicated leveler AGC. On every 80 ms chunk, each active slot evaluates its quantized Conformer (FP32, FP16 NEON, or W8A8 ARMv8.2-A SDOT) plus a phase-locked playback reference veto stream. A reference hit suppresses that slot for 650 ms; accepted wakes enforce a 1.5 s cooldown with half-threshold hysteresis re-arming, report `wake_slot` in `clean.ring` and `/run/echo-mic/state`, and run Whitened Capon DOA to steer post-wake ASR capture.
 
+### Optional parallel model evaluation
+
+Four active models during playback can require 20 Conformer steps in
+one 80 ms chunk (four beams and one reference per slot). A slow processing
+thread can fall behind the raw ring even with zero ALSA XRUNs. Check
+`ECHO_MIC_CLN_DISCONT` in the clean ring and compare the raw and clean
+block counts over time. Both streams should sustain 50 blocks per second.
+
+The default build still uses one synchronous DSP thread. On a multicore
+target with sustained backlog, try one or two additional workers. Model
+preparation, score fusion, the playback veto and slot selection stay on
+their existing threads. The processing thread finishes the entire batch
+before consuming scores in slot order. No work carries over to the next
+chunk. If a helper cannot start, the remaining threads share the batch.
+
+```sh
+# Host check with two helpers and generated models
+make -C mic test-wake-parallel
+
+# Native AArch64 release build with two helpers
+make -C mic release WAKE_HELPERS=2
+```
+
+Each helper reserves a 512 KiB stack and a separate inference scratch
+buffer. Check thermal load, capture continuity and playback on the actual
+target. Build `make -C mic release` without the option to return to the
+serial version. Neither command installs the binaries.
+
 ---
 
 ## Building & Testing

@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * echo_mic_flushlock.c — Single-threaded, state-free synchronous FlushLock engine.
+ * echo_mic_flushlock.c — Synchronous FlushLock engine (single-threaded by default).
  *
  * Replaces the multi-threaded async pipeline and 15+ discrete lock/reboot/idle state machines
  * with a deterministic 10 ms (160-sample) synchronous loop:
  *   1. Exact 160-sample (10 ms) hop (2 steps per 20 ms daemon block):
- *      - Zero worker threads, mutexes, condvars, or lock-payload double buffers.
+ *      - Default build has no DSP workers, mutexes or condition variables.
  *      - Zero 320<->256 FIFO queues and zero PCM remainder buffers.
  *   2. 4x COLA zero-padded STFT (W=640, N=1024, H=160): 30 ms algorithmic latency,
  *      15.625 Hz bin spacing, and 24 ms linear-convolution guard band.
@@ -925,6 +925,8 @@ typedef struct {
 
 static FLEngine g_fl;
 
+#include "flushlock/wake_batch.c"
+
 static inline void fl_inv_lower3(const c64 L[9], c64 Li[9]) {
     real_t d0 = 1.0f / L[0].r, d1 = 1.0f / L[4].r, d2 = 1.0f / L[8].r;
     memset(Li, 0, sizeof(c64) * 9);
@@ -1778,6 +1780,9 @@ int echo_mic_fl_init(uint32_t board_id) {
         g_fl.slots[s].last_trig_sample = -(int64_t)10 * FL_SR;
         g_fl.slots[s].last_ref_wake_sample = -(int64_t)10 * FL_SR;
     }
+#if FL_WAKE_HELPERS
+    fl_pool_start();
+#endif
     g_fl.initialized = true;
     return 0;
 }
@@ -1785,6 +1790,9 @@ int echo_mic_fl_init(uint32_t board_id) {
 void echo_mic_fl_deinit(void) {
     if (!g_fl.initialized)
         return;
+#if FL_WAKE_HELPERS
+    fl_pool_stop();
+#endif
     fl_free_all_models(&g_fl);
     g_fl.initialized = false;
 }
@@ -2323,6 +2331,25 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
             uint32_t win_slot = 0u;
             float win_score = -1.0f;
 
+            /* Run all streams of this chunk first, then decide in slot order as before. */
+            float ref_score[ECHO_MIC_WAKE_SLOTS] = {0.0f};
+            float beam_score[ECHO_MIC_WAKE_SLOTS][FL_WAKE_BEAMS] = {{0.0f}};
+            FLWakeJob jobs[ECHO_MIC_WAKE_SLOTS * (FL_WAKE_BEAMS + 1)];
+            int n_jobs = 0;
+            for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
+                if ((slot_active_mask & (1u << s)) == 0u)
+                    continue;
+                FLWakeSlot *sl = &e->slots[s];
+                if (e->lk_ref_tail_hops > 0)
+                    jobs[n_jobs++] =
+                        (FLWakeJob){sl->model, sl->ref_state, e->lk_ref_pcm, &ref_score[s]};
+                int streams = (chunk_quiet && sl->states_synced) ? 1 : FL_WAKE_BEAMS;
+                for (int k = 0; k < streams; k++)
+                    jobs[n_jobs++] =
+                        (FLWakeJob){sl->model, sl->states[k], e->lk_pcm4[k], &beam_score[s][k]};
+            }
+            fl_wake_run(jobs, n_jobs, &e->lk_scratch);
+
             for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
                 if ((slot_active_mask & (1u << s)) == 0u)
                     continue;
@@ -2332,8 +2359,7 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                                     : (double)sl->model->default_threshold;
 
                 if (e->lk_ref_tail_hops > 0) {
-                    float rsc = lk_conformer_step(sl->model, sl->ref_state, &e->lk_scratch,
-                                                  e->lk_ref_pcm);
+                    float rsc = ref_score[s];
                     /* Decoupled causal ref veto (~raw z >= 3.8 on T=2.0 calibrated models). */
                     if ((double)rsc >= fmin(eff_th, 0.29))
                         sl->last_ref_wake_sample = sample_cursor;
@@ -2341,15 +2367,13 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
 
                 float score;
                 if (chunk_quiet && sl->states_synced) {
-                    score = lk_conformer_step(sl->model, sl->states[0], &e->lk_scratch,
-                                              e->lk_pcm4[0]);
+                    score = beam_score[s][0];
                     for (int k = 1; k < FL_WAKE_BEAMS; k++)
                         memcpy(sl->states[k], sl->states[0], sizeof(LKCoreState));
                 } else {
                     float u1 = -1e9f, u2 = -1e9f;
                     for (int k = 0; k < FL_WAKE_BEAMS; k++) {
-                        float pk = lk_conformer_step(sl->model, sl->states[k], &e->lk_scratch,
-                                                     e->lk_pcm4[k]);
+                        float pk = beam_score[s][k];
                         float pc = pk < 1e-6f ? 1e-6f : (pk > 1.0f - 1e-6f ? (1.0f - 1e-6f) : pk);
                         float uk = logf(pc / (1.0f - pc));
                         if (uk > u1) {

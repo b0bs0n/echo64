@@ -27,6 +27,7 @@ MIXER_SHIM_INC += -I$(TB)/host_shim
 MIXER_SHIM_DEPS += $(TB)/host_shim/linux/input.h
 endif
 
+FL_DEPS += flushlock/wake_batch.c
 FL_REPLAY_SRC = tools/fl_replay.c echo_mic_dsp.c echo_mic_flushlock.c
 FL_REPLAY_ARGS ?= $(if $(ECHO_MIC_MODEL),--model $(ECHO_MIC_MODEL))
 
@@ -34,11 +35,13 @@ FL_REPLAY_ARGS ?= $(if $(ECHO_MIC_MODEL),--model $(ECHO_MIC_MODEL))
 
 all: echo-micd echo-mic-ctl
 
+# Only the explicit release opt-in enables extra worker threads in the daemon.
+WAKE_HELPERS ?= 0
 release:
 	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) -static -Wl,--gc-sections -Wl,-s \
 		echo_mic_ctl.c -lm -o echo-mic-ctl
 	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(MIC_FAST_MATH) -DECHO_MIC_USE_ALSA -DMAX_MICS=3 \
-		-Wl,--gc-sections -Wl,-s \
+		-DFL_WAKE_HELPERS=$(WAKE_HELPERS) -Wl,--gc-sections -Wl,-s \
 		echo_micd.c echo_mic_hw.c echo_mic_dsp.c echo_mic_flushlock.c \
 		-lasound -lm -lpthread -o echo-micd
 	$(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) -fPIC -DPIC -fvisibility=hidden -shared \
@@ -93,6 +96,14 @@ $(TB)/test_echo_mic_dsp_fast: test_echo_mic_dsp.c echo_mic_dsp.c echo_mic_dsp.h 
 $(TB)/test_w1_safety: tests/test_w1_safety.c $(FL_DEPS) echo_mic_abi.h | $(TB)
 	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -fno-sanitize-recover=all -DMAX_MICS=3 \
 		tests/test_w1_safety.c -lm -lpthread -o $@
+
+$(TB)/test_wake_parallel: tests/test_w1_safety.c $(FL_DEPS) echo_mic_abi.h | $(TB)
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(SAN) -fno-sanitize-recover=all -DMAX_MICS=3 \
+		-DFL_WAKE_HELPERS=2 $< -lm -lpthread -o $@
+
+.PHONY: test-wake-parallel
+test-wake-parallel: $(TB)/test_wake_parallel
+	./$(TB)/test_wake_parallel
 
 $(TB)/test_lk_conformer: tests/test_lk_conformer.c flushlock/lk_conformer.c flushlock/fft.c flushlock/common.h | $(TB)
 	$(CC) $(BASE_CFLAGS) -Wno-unused-function $(CFLAGS) $(SAN) -fno-sanitize-recover=all \
