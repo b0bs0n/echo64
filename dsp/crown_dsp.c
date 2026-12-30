@@ -3,11 +3,13 @@
  *
  * Clean-room board profile on top of edsp_core for dual 2" full-range stereo
  * drivers fed via MT8163 AFE -> RT5616 (S24_LE stereo). Chain:
- *   Volume (5 ms exponential ramp) -> UserEQ + SpeechCut
- *   -> VolEQ (loudness shelves + sliding HPF, 20 ms glide)
- *   -> 6-section DriverEQ (conservative initial baseline pending acoustic measurement)
- *   -> 4-band stereo-linked MBLimiter (80/220/4000 Hz)
- *   -> Stereo-linked Fullband Limiter DriverFBL_LR (-0.5 dBFS)
+ *   Volume (5 ms exponential ramp; separate speaker & headphone curves)
+ *   -> UserEQ + SpeechCut
+ *   -> 4-band stereo-linked MBCompressor (80/220/4000 Hz)
+ *   -> VolEQ (loudness shelves + single sliding LR4 HPF 35..60 Hz, 20 ms glide)
+ *   -> 4-section DriverEQ (baffle-step, warmth, presence, air shelf)
+ *   -> 4-band stereo-linked MBLimiter (80/220/4000 Hz, 160/140/60/30 ms release)
+ *   -> Stereo-linked Fullband Limiter DriverFBL_LR (-1.0 dBFS, 40 ms release)
  *   -> Independent stereo L/R clamp.
  */
 #include "crown_dsp.h"
@@ -16,22 +18,45 @@
 
 #define N CROWN_DSP_FRAME
 
+/* 1/e time-constant decay base (0.37) for the per-frame MBC detector. */
+#define DECAY_BASE 0.37
+
 /* Limiter ceilings (dBFS) and absolute thermal caps (tiers 0..3). */
-#define FBL_DEFAULT_DB (-0.5)
-static const double band_lim_db[EDSP_BANDS] = { -6.0, -4.0, -1.5, -2.5 };
-static const double thermal_cap_db[4]       = {  0.0, -2.0, -4.0, -8.0 };
+#define FBL_DEFAULT_DB (-1.0)
+static const double band_lim_db[EDSP_BANDS] = { -8.0, -6.0, -2.0, -3.0 };
+static const double thermal_cap_db[4]       = {  0.0, -3.0, -6.0, -12.0 };
 
 /* VolEQ staircase breakpoints in 1/30 dial steps. */
 static const double voleq_bp[EDSP_VOLEQ_STEPS] = { 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 13.0, 16.0, 20.0 };
 
-/* ---------- Continuous perceptual volume curve ---------- */
+/* ---------- Continuous perceptual volume curves ---------- */
 
 static const double VOL_X1 = 1.0 / 30.0;
 
-static double main_vol_db(double x)
+/* Calibrated speaker curve (~-32.5 dB @ 1/30, -14.7 dB @ 10/30, -8.3 dB @ 15/30, 0 dB @ 30/30). */
+static double spk_vol_db(double x)
 {
 	double u = 1.0 - x;
-	return -12.0 * u - 32.0 * u * u;
+	return -4.0 * u - 19.0 * u * u - 12.0 * u * u * u;
+}
+
+static double spk_vol_slope(double x)
+{
+	double u = 1.0 - x;
+	return 4.0 + 38.0 * u + 36.0 * u * u;
+}
+
+/* Linear-in-dB headphone curve (~-39.1 dB @ 1/30, -19.6 dB @ 15/30, 0 dB @ 30/30). */
+static double hp_vol_db(double x)
+{
+	double u = 1.0 - x;
+	return -38.0 * u - 2.5 * u * u;
+}
+
+static double hp_vol_slope(double x)
+{
+	double u = 1.0 - x;
+	return 38.0 + 5.0 * u;
 }
 
 double crown_volume_db(float xf)
@@ -40,11 +65,22 @@ double crown_volume_db(float xf)
 	if (!isfinite(x) || !(x > 0.0))
 		return -INFINITY;
 	if (x >= VOL_X1)
-		return main_vol_db(x > 1.0 ? 1.0 : x);
+		return spk_vol_db(x > 1.0 ? 1.0 : x);
 	/* C1 power-law join below 1/30 reaching -inf smoothly at 0. */
-	double d1    = main_vol_db(VOL_X1);
-	double slope = 12.0 + 64.0 * (1.0 - VOL_X1);
-	double n     = slope * VOL_X1 * M_LN10 / 20.0;
+	double d1 = spk_vol_db(VOL_X1);
+	double n  = spk_vol_slope(VOL_X1) * VOL_X1 * M_LN10 / 20.0;
+	return d1 + 20.0 * n * log10(x / VOL_X1);
+}
+
+double crown_headphone_volume_db(float xf)
+{
+	double x = (double)xf;
+	if (!isfinite(x) || !(x > 0.0))
+		return -INFINITY;
+	if (x >= VOL_X1)
+		return hp_vol_db(x > 1.0 ? 1.0 : x);
+	double d1 = hp_vol_db(VOL_X1);
+	double n  = hp_vol_slope(VOL_X1) * VOL_X1 * M_LN10 / 20.0;
 	return d1 + 20.0 * n * log10(x / VOL_X1);
 }
 
@@ -63,6 +99,69 @@ double crown_voleq_eff_level(float x)
 	return edsp_voleq_level(x, voleq_bp);
 }
 
+/* ---------- 4-band stereo-linked MBCompressor (80 / 220 / 4000 Hz) ---------- */
+
+static void mbcomp_init(crown_mbcomp_t *m, double fs)
+{
+	static const double fc[3]  = { 80.0, 220.0, 4000.0 };
+	static const double att[4] = { 80.0, 80.0, 200.0, 200.0 };
+	static const double rel[4] = { 600.0, 600.0, 800.0, 800.0 };
+
+	edsp_xover4_init(&m->xover, fc, fs);
+
+	const double frame_ms = (double)N * 1000.0 / fs;
+	for (int b = 0; b < EDSP_BANDS; b++) {
+		m->band[b].thresh_db  = -6.0;
+		m->band[b].thresh_pow = pow(10.0, -6.0 / 10.0);
+		m->band[b].slope      = 0.05 * (1.0 - 1.0 / 2.0); /* 2:1 RMS ratio */
+		m->band[b].att_co     = 1.0 - pow(DECAY_BASE, frame_ms / att[b]);
+		m->band[b].rel_co     = 1.0 - pow(DECAY_BASE, frame_ms / rel[b]);
+		m->band[b].power      = 0.0;
+		m->band[b].prev_gain  = 1.0;
+	}
+}
+
+static void mbcomp_reset(crown_mbcomp_t *m)
+{
+	edsp_xover4_reset(&m->xover);
+	for (int b = 0; b < EDSP_BANDS; b++) {
+		m->band[b].power     = 0.0;
+		m->band[b].prev_gain = 1.0;
+	}
+}
+
+static void mbcomp_run(crown_mbcomp_t *m, edsp_lr_t *frame, edsp_lr_t *bands)
+{
+	edsp_xover4_split(&m->xover, frame, bands, N);
+
+	for (int b = 0; b < EDSP_BANDS; b++) {
+		crown_comp_band_t *st = &m->band[b];
+		edsp_lr_t *x = bands + (size_t)b * N;
+		double acc = 0.0;
+		for (size_t i = 0; i < N; i++)
+			acc += x[i][0] * x[i][0] + x[i][1] * x[i][1];
+
+		/* Stereo link: average of the L and R mean-square powers preserves L/R balance. */
+		double p_inst = acc / (double)(N * EDSP_CH);
+		double co = (p_inst > st->power) ? st->att_co : st->rel_co;
+		st->power += (p_inst - st->power) * co;
+		if (st->power < 1e-18)
+			st->power = 0.0;
+
+		double gain = 1.0;
+		if (st->power > st->thresh_pow) {
+			double lvl_db = 10.0 * log10(st->power);
+			gain = pow(10.0, st->slope * (st->thresh_db - lvl_db));
+		}
+
+		/* Linear ramp from the previous frame's gain over the first N/2 samples, then flat. */
+		edsp_gain_ramp(x, x, N, N / 2, st->prev_gain, gain);
+		st->prev_gain = gain;
+	}
+
+	edsp_bands_sum(frame, bands, N);
+}
+
 /* ---------- Stage parameterization ---------- */
 
 static void design_voleq(crown_dsp_t *d, double L)
@@ -72,12 +171,12 @@ static void design_voleq(crown_dsp_t *d, double L)
 	double u  = (Lc < 60.0) ? ((60.0 - Lc) / 50.0) : 0.0;
 
 	/* Gentle equal-loudness bass/treble lift at quiet volumes; flat above L = 60. */
-	double g_ls = 6.5 * u;
-	double g_hs = 2.5 * u;
+	double g_ls = 6.0 * u;
+	double g_hs = 2.0 * u;
 
-	/* Sliding 4th-order sub-sonic HPF: 20 Hz at low volume -> 65 Hz at max volume. */
-	double fc_hp = 20.0 + 20.0 * edsp_smoothstep((Lc - 50.0) / 20.0)
-	                    + 25.0 * edsp_smoothstep((Lc - 75.0) / 25.0);
+	/* Single 4th-order LR4 protective sub-sonic HPF: 35 Hz at low volume -> 60 Hz at max volume. */
+	double fc_hp = 35.0 + 10.0 * edsp_smoothstep((Lc - 50.0) / 20.0)
+	                    + 15.0 * edsp_smoothstep((Lc - 75.0) / 25.0);
 
 	edsp_biquad_rbj(&d->voleq[0], EDSP_RBJ_LS, fs,   100.0, g_ls, 0.55);
 	edsp_biquad_rbj(&d->voleq[1], EDSP_RBJ_HS, fs, 10000.0, g_hs, M_SQRT1_2);
@@ -88,13 +187,13 @@ static void design_voleq(crown_dsp_t *d, double L)
 static void init_driver_eq(crown_dsp_t *d)
 {
 	/*
-	 * Conservative initial stereo 2" dual-driver baseline at 48 kHz, ready for
-	 * refinement once on-unit acoustic sweeps are measured:
-	 *   - 4th-order LR4 protective sub-sonic HPF @ 55 Hz (limits excursion below tuning)
-	 *   - gentle enclosure warmth @ 95 Hz (+2.5 dB)
+	 * 4-section parametric enclosure EQ for dual 2" stereo drivers + passive
+	 * radiator at 48 kHz (VolEQ owns the single protective LR4 HPF so there is
+	 * no stacked 48 dB/oct rolloff):
 	 *   - lower-mid baffle-step compensation @ 320 Hz (-2.0 dB)
+	 *   - gentle enclosure warmth @ 95 Hz (+2.0 dB)
 	 *   - upper-mid presence clarity @ 3.2 kHz (+1.5 dB)
-	 *   - gentle top-end dispersion shelf @ 11 kHz (+2.0 dB)
+	 *   - gentle top-end dispersion shelf @ 11 kHz (+1.5 dB)
 	 */
 	static const struct {
 		int    type;
@@ -102,12 +201,10 @@ static void init_driver_eq(crown_dsp_t *d)
 		double gain_db;
 		double q;
 	} secs[CROWN_DSP_DRIVER_SECS] = {
-		{ EDSP_RBJ_HP,    55.0,  0.0, M_SQRT1_2 },
-		{ EDSP_RBJ_HP,    55.0,  0.0, M_SQRT1_2 },
 		{ EDSP_RBJ_PK,   320.0, -2.0, 1.10      },
-		{ EDSP_RBJ_PK,    95.0, +2.5, 1.00      },
+		{ EDSP_RBJ_PK,    95.0, +2.0, 1.00      },
 		{ EDSP_RBJ_PK,  3200.0, +1.5, 1.20      },
-		{ EDSP_RBJ_HS, 11000.0, +2.0, M_SQRT1_2 },
+		{ EDSP_RBJ_HS, 11000.0, +1.5, M_SQRT1_2 },
 	};
 	for (size_t i = 0; i < CROWN_DSP_DRIVER_SECS; i++) {
 		edsp_biquad_rbj(&d->driver[i], secs[i].type, d->sample_rate,
@@ -118,6 +215,7 @@ static void init_driver_eq(crown_dsp_t *d)
 static void reset_dsp_filters(crown_dsp_t *d)
 {
 	edsp_cascade_reset(d->usereq, EDSP_USEREQ_SECS);
+	mbcomp_reset(&d->mbcomp);
 	edsp_cascade_reset(d->voleq, CROWN_DSP_VOLEQ_SECS);
 	edsp_cascade_reset(d->driver, CROWN_DSP_DRIVER_SECS);
 	edsp_mbl_reset(&d->lim_xover, d->band_lim);
@@ -164,6 +262,7 @@ static void process_frame(void *ctx, const float (*in)[EDSP_CH], float (*out)[ED
 		edsp_clamp_lr(out, d->frame_lr, N);
 	} else {
 		edsp_cascade_run(d->usereq, EDSP_USEREQ_SECS, d->frame_lr, N);
+		mbcomp_run(&d->mbcomp, d->frame_lr, d->band_lr);
 		if (edsp_voleq_glide(&d->ctl))
 			design_voleq(d, d->ctl.voleq_cur);
 		edsp_cascade_run(d->voleq, CROWN_DSP_VOLEQ_SECS, d->frame_lr, N);
@@ -186,19 +285,20 @@ void crown_dsp_init(crown_dsp_t *d, double sample_rate)
 	d->vol_ramp_co = 1.0 - exp(-1000.0 / (5.0 * d->sample_rate));
 	edsp_ctl_init(&d->ctl, d->sample_rate, N, voleq_bp);
 	edsp_io_lr_init(&d->io, N);
+	mbcomp_init(&d->mbcomp, d->sample_rate);
 	init_driver_eq(d);
 
-	/* Holds 24/32/8/8 ms and 24 ms in 8 ms frames. */
+	/* Holds 24/32/8/8 ms in 8 ms frames; slow releases prevent bass pumping. */
 	static const double lim_fc[3]   = { 80.0, 220.0, 4000.0 };
 	static const int    lim_hold[4] = { 3, 4, 1, 1 };
-	static const double lim_rel[4]  = { 8.0, 6.0, 2.0, 1.0 };
+	static const double lim_rel[4]  = { 160.0, 140.0, 60.0, 30.0 };
 
 	edsp_xover4_init(&d->lim_xover, lim_fc, d->sample_rate);
 	for (int b = 0; b < EDSP_BANDS; b++)
 		edsp_limiter_init(&d->band_lim[b], EDSP_REL_APPROACH, band_lim_db[b],
 		                  CROWN_DSP_LA, lim_hold[b], lim_rel[b], d->sample_rate);
 	edsp_limiter_init(&d->full_lim, EDSP_REL_APPROACH, FBL_DEFAULT_DB,
-	                  CROWN_DSP_LA, 3, 4.0, d->sample_rate);
+	                  CROWN_DSP_LA, 3, 40.0, d->sample_rate);
 
 	echo_dsp_state_t def;
 	echo_dsp_state_defaults(&def);
@@ -224,9 +324,10 @@ void crown_dsp_apply_state(crown_dsp_t *d, const echo_dsp_state_t *st, int therm
 
 	if (chg & (EDSP_CHG_VOL | EDSP_CHG_MUTE)) {
 		const bool muted = (d->ctl.flags & ECHO_DSP_FLAG_MUTE) != 0;
-		d->vol_target = (muted || d->ctl.vol <= 0.0f)
-			? 0.0
-			: edsp_gain_from_db(crown_volume_db(d->ctl.vol));
+		const bool hp    = (d->ctl.flags & ECHO_DSP_FLAG_HEADPHONE) != 0;
+		double db = hp ? crown_headphone_volume_db(d->ctl.vol)
+		               : crown_volume_db(d->ctl.vol);
+		d->vol_target = (muted || d->ctl.vol <= 0.0f) ? 0.0 : edsp_gain_from_db(db);
 	}
 	if (chg & EDSP_CHG_VOLEQ)
 		design_voleq(d, d->ctl.voleq_cur);

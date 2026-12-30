@@ -27,12 +27,19 @@ static void test_volume_curve(void)
 		prev_pct = pct;
 	}
 
-	/* Verify C1 slope continuity at the 1/30 power-law join. */
+	/* Verify C1 slope continuity at the 1/30 power-law join (speaker + headphone curves). */
 	const double x1 = 1.0 / 30.0;
 	const double h  = 1e-4;
 	double d_left  = (crown_volume_db((float)x1) - crown_volume_db((float)(x1 - h))) / h;
 	double d_right = (crown_volume_db((float)(x1 + h)) - crown_volume_db((float)x1)) / h;
 	assert(fabs(d_left - d_right) < 0.5);
+
+	assert(isinf(crown_headphone_volume_db(0.0f)) && crown_headphone_volume_db(0.0f) < 0.0);
+	assert(fabs(crown_headphone_volume_db(1.0f)) < 1e-6);
+	assert(crown_headphone_volume_db(15.0f / 30.0f) < crown_volume_db(15.0f / 30.0f) - 8.0);
+	double h_left  = (crown_headphone_volume_db((float)x1) - crown_headphone_volume_db((float)(x1 - h))) / h;
+	double h_right = (crown_headphone_volume_db((float)(x1 + h)) - crown_headphone_volume_db((float)x1)) / h;
+	assert(fabs(h_left - h_right) < 0.5);
 
 	/* VolEQ smooth C1 staircase hits exact decades at breakpoints. */
 	assert(fabs(crown_voleq_eff_level(2.0f / 30.0f)  -  10.0) < 1e-6);
@@ -52,21 +59,17 @@ static void test_eq_stability_and_response(void)
 	double mr = max_pole_radius(d.driver, CROWN_DSP_DRIVER_SECS);
 	assert(mr < 0.996);
 
-	/* DriverEQ baseline: 55 Hz 4th-order HPF rolls off sub-sonic energy, midband balanced. */
-	double g25  = cascade_mag_db(d.driver, CROWN_DSP_DRIVER_SECS,    25.0, 48000.0);
-	double g55  = cascade_mag_db(d.driver, CROWN_DSP_DRIVER_SECS,    55.0, 48000.0);
+	/* DriverEQ baseline: parametric enclosure shaping without duplicate HPF. */
 	double g95  = cascade_mag_db(d.driver, CROWN_DSP_DRIVER_SECS,    95.0, 48000.0);
 	double g320 = cascade_mag_db(d.driver, CROWN_DSP_DRIVER_SECS,   320.0, 48000.0);
 	double g1k  = cascade_mag_db(d.driver, CROWN_DSP_DRIVER_SECS,  1000.0, 48000.0);
 	double g15k = cascade_mag_db(d.driver, CROWN_DSP_DRIVER_SECS, 15000.0, 48000.0);
-	assert(g25 < -12.0);
-	assert(g55 < -4.0 && g55 > -7.5);
-	assert(g95 > 0.5 && g95 < 4.0);
+	assert(g95 > 0.5 && g95 < 3.5);
 	assert(g320 < -1.0 && g320 > -3.5);
 	assert(fabs(g1k) < 1.0);
-	assert(g15k > 1.0 && g15k < 3.5);
+	assert(g15k > 0.5 && g15k < 3.0);
 
-	/* VolEQ: low volume boosts bass/treble; high volume slides HPF up to 65 Hz. */
+	/* VolEQ: low volume boosts bass/treble; high volume owns single LR4 HPF @ 60 Hz. */
 	echo_dsp_state_t st;
 	echo_dsp_state_defaults(&st);
 	st.volume = 1.0f / 30.0f;
@@ -74,16 +77,22 @@ static void test_eq_stability_and_response(void)
 	crown_dsp_reset(&d);
 	double v10_bass = cascade_mag_db(d.voleq, CROWN_DSP_VOLEQ_SECS,    60.0, 48000.0);
 	double v10_air  = cascade_mag_db(d.voleq, CROWN_DSP_VOLEQ_SECS, 15000.0, 48000.0);
-	assert(v10_bass > 4.0);
-	assert(v10_air  > 1.5);
+	assert(v10_bass > 3.5);
+	assert(v10_air  > 1.2);
 
 	st.volume = 1.0f;
 	crown_dsp_apply_state(&d, &st, 0);
 	crown_dsp_reset(&d);
 	double v100_30 = cascade_mag_db(d.voleq, CROWN_DSP_VOLEQ_SECS,   30.0, 48000.0);
+	double v100_60 = cascade_mag_db(d.voleq, CROWN_DSP_VOLEQ_SECS,   60.0, 48000.0);
 	double v100_1k = cascade_mag_db(d.voleq, CROWN_DSP_VOLEQ_SECS, 1000.0, 48000.0);
-	assert(v100_30 < -12.0);
+	assert(v100_30 < -18.0);
+	assert(fabs(v100_60 - (-6.0)) < 0.5);
 	assert(fabs(v100_1k) < 0.2);
+
+	/* Combined VolEQ + DriverEQ @ L=100 must NOT suffer 48 dB/oct bass collapse @ 60 Hz. */
+	double comb_60 = v100_60 + cascade_mag_db(d.driver, CROWN_DSP_DRIVER_SECS, 60.0, 48000.0);
+	assert(comb_60 > -7.5 && comb_60 < -4.0);
 
 	/* UserEQ + SpeechCut check. */
 	st.bass_db = 6.0f; st.mid_db = -3.0f; st.treble_db = 4.0f;
@@ -96,8 +105,8 @@ static void test_eq_stability_and_response(void)
 	assert(fabs(u_600 - (-3.0)) < 1.5);
 	assert(fabs(u_10k - (+4.0)) < 0.6);
 
-	printf("[PASS] eq_stability_and_response (max_pole=%.6f, g25=%.1f g95=%.1f g320=%.1f g15k=%.1f dB, sizeof(crown_dsp_t)=%zu B)\n",
-	       mr, g25, g95, g320, g15k, sizeof(crown_dsp_t));
+	printf("[PASS] eq_stability_and_response (max_pole=%.6f, comb60=%.1f g95=%.1f g320=%.1f g15k=%.1f dB, sizeof(crown_dsp_t)=%zu B)\n",
+	       mr, comb_60, g95, g320, g15k, sizeof(crown_dsp_t));
 }
 
 static void test_lr4_crossover_unity_flatness(void)
@@ -106,9 +115,10 @@ static void test_lr4_crossover_unity_flatness(void)
 	crown_dsp_init(&d, 48000.0);
 
 	static const double lim_fc[3] = { 80.0, 220.0, 4000.0 };
+	double err_mbc = xover_unity_err_db(&d.mbcomp.xover, lim_fc, 48000.0, 1e-6);
 	double err_lim = xover_unity_err_db(&d.lim_xover, lim_fc, 48000.0, 1e-6);
 
-	printf("[PASS] lr4_crossover_unity_flatness (lim_err=%.2e dB)\n", err_lim);
+	printf("[PASS] lr4_crossover_unity_flatness (mbc_err=%.2e dB, lim_err=%.2e dB)\n", err_mbc, err_lim);
 }
 
 static void test_neon_scalar_parity(void)
@@ -129,10 +139,12 @@ static void test_neon_scalar_parity(void)
 	crown_dsp_reset(&d);
 
 	edsp_biquad2_t ref_usereq[EDSP_USEREQ_SECS];
+	edsp_xover4_t  ref_mbc_xover;
 	edsp_biquad2_t ref_voleq[CROWN_DSP_VOLEQ_SECS];
 	edsp_biquad2_t ref_driver[CROWN_DSP_DRIVER_SECS];
 	edsp_xover4_t  ref_lim_xover;
 	memcpy(ref_usereq, d.usereq, sizeof(ref_usereq));
+	ref_mbc_xover = d.mbcomp.xover;
 	memcpy(ref_voleq, d.voleq, sizeof(ref_voleq));
 	memcpy(ref_driver, d.driver, sizeof(ref_driver));
 	ref_lim_xover = d.lim_xover;
@@ -150,6 +162,7 @@ static void test_neon_scalar_parity(void)
 
 	for (size_t s = 0; s < EDSP_USEREQ_SECS; s++)
 		ref_biquad_run(&ref_usereq[s], buf_ref, CROWN_DSP_FRAME);
+	ref_xover_sum(&ref_mbc_xover, buf_ref, CROWN_DSP_FRAME);
 	for (size_t s = 0; s < CROWN_DSP_VOLEQ_SECS; s++)
 		ref_biquad_run(&ref_voleq[s], buf_ref, CROWN_DSP_FRAME);
 	for (size_t s = 0; s < CROWN_DSP_DRIVER_SECS; s++)
@@ -162,6 +175,10 @@ static void test_neon_scalar_parity(void)
 	double max_err = 0.0;
 	for (size_t i = 0; i < EDSP_USEREQ_SECS; i++) {
 		double e = max_biquad_state_diff(&d.usereq[i], &ref_usereq[i]);
+		if (e > max_err) max_err = e;
+	}
+	{
+		double e = max_xover_state_diff(&d.mbcomp.xover, &ref_mbc_xover);
 		if (e > max_err) max_err = e;
 	}
 	for (size_t i = 0; i < CROWN_DSP_VOLEQ_SECS; i++) {
@@ -324,12 +341,12 @@ static void test_limiters_thermal_and_bypass(void)
 	st.volume = 1.0f;
 	st.seq = 2;
 
-	/* 1. Verify exact MBL & FBL thermal absolute caps (0 / -2 / -4 / -8 dB). */
-	static const double want_b0[4]  = { -6.0, -6.0, -6.0, -8.0 };
-	static const double want_b1[4]  = { -4.0, -4.0, -4.0, -8.0 };
-	static const double want_b2[4]  = { -1.5, -2.0, -4.0, -8.0 };
-	static const double want_b3[4]  = { -2.5, -2.5, -4.0, -8.0 };
-	static const double want_fbl[4] = { -0.5, -2.0, -4.0, -8.0 };
+	/* 1. Verify exact MBL & FBL thermal absolute caps (0 / -3 / -6 / -12 dB). */
+	static const double want_b0[4]  = { -8.0, -8.0, -8.0, -12.0 };
+	static const double want_b1[4]  = { -6.0, -6.0, -6.0, -12.0 };
+	static const double want_b2[4]  = { -2.0, -3.0, -6.0, -12.0 };
+	static const double want_b3[4]  = { -3.0, -3.0, -6.0, -12.0 };
+	static const double want_fbl[4] = { -1.0, -3.0, -6.0, -12.0 };
 	for (int tier = 0; tier <= 3; tier++) {
 		crown_dsp_apply_state(&d, &st, tier);
 		assert(fabs(20.0 * log10(d.band_lim[0].ceiling) - want_b0[tier])  < 1e-6);
@@ -363,7 +380,7 @@ static void test_limiters_thermal_and_bypass(void)
 	}
 	double peak_db  = 20.0 * log10(peak);
 	double rms_cool = 10.0 * log10(sum / 24000.0);
-	assert(peak_db <= -0.4);
+	assert(peak_db <= -0.9);
 
 	/* 3. Thermal tier 3 (-8 dB cap) reduces output significantly. */
 	st.seq += 2;
@@ -408,6 +425,15 @@ static void test_limiters_thermal_and_bypass(void)
 	double rms_r = 10.0 * log10(sum_r / 12000.0);
 	assert(fabs(rms_l - (-23.01)) < 0.3);
 	assert(fabs(rms_r - (-29.03)) < 0.3);
+
+	/* 5. Headphone mode bypasses speaker EQ/dynamics AND switches to headphone volume curve. */
+	st.volume = 0.5f;
+	st.flags  = ECHO_DSP_FLAG_HEADPHONE;
+	st.seq   += 2;
+	crown_dsp_apply_state(&d, &st, 0);
+	double expect_hp_gain = pow(10.0, crown_headphone_volume_db(0.5f) / 20.0);
+	assert(fabs(d.vol_target - expect_hp_gain) < 1e-6);
+	assert(d.ctl.bypass_want == 1);
 
 	printf("[PASS] limiters_thermal_and_bypass (1kHz_peak=%.2f dBFS, cool=%.1f -> hot=%.1f dBFS)\n",
 	       peak_db, rms_cool, rms_hot);

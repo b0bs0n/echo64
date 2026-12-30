@@ -201,8 +201,14 @@ static void poll_thermal(plugin_t *p)
 {
 	static const int cpu_trips[6]  = { 88000, 90000, 92000, 94000, 95500, 97000 };
 	static const int cpu_hyst[6]   = {     0,  1900,  1900,  1900,  1400,  1400 };
+#if defined(EDSP_BOARD_CROWN)
+	/* Match crown skin_virtual envelope (48..56 C). */
+	static const int skin_trips[6] = { 48000, 50000, 52000, 54000, 55000, 56000 };
+	static const int skin_hyst[6]  = {     0,  1000,  1000,  1000,   500,   500 };
+#else
 	static const int skin_trips[6] = { 56000, 57000, 57500, 58500, 59000, 60000 };
 	static const int skin_hyst[6]  = {     0,   900,   400,   900,   400,   900 };
+#endif
 	static const int tier_map[6]   = {     0,     0,     1,     2,     3,     3 };
 
 	int best_tier = 0;

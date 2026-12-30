@@ -158,7 +158,7 @@ static void usage(void)
 		"  init | status\n"
 		"  volume <0.0..1.0>\n"
 		"  bass|mid|treble <-6.0..6.0>\n"
-		"  speech|bypass|mute <0|1>\n"
+		"  speech|bypass|mute|headphone <0|1>\n"
 		"  thermal <-1|0|1|2|3>\n"
 		"  ultrasound <0|24000..44000>\n");
 }
@@ -187,11 +187,12 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
-		printf("volume=%.4f bass=%.1f mid=%.1f treble=%.1f speech=%u bypass=%u mute=%u thermal=%d ultrasound=%u seq=%u\n",
+		printf("volume=%.4f bass=%.1f mid=%.1f treble=%.1f speech=%u bypass=%u mute=%u headphone=%u thermal=%d ultrasound=%u seq=%u\n",
 			snap.volume, snap.bass_db, snap.mid_db, snap.treble_db,
 			(snap.flags & ECHO_DSP_FLAG_SPEECH_CUT) ? 1u : 0u,
 			(snap.flags & ECHO_DSP_FLAG_BYPASS) ? 1u : 0u,
 			(snap.flags & ECHO_DSP_FLAG_MUTE) ? 1u : 0u,
+			(snap.flags & ECHO_DSP_FLAG_HEADPHONE) ? 1u : 0u,
 			snap.thermal_mode, snap.ultrasound_hz, snap.seq);
 		munmap(shm, sizeof(*shm));
 		close(fd);
@@ -221,10 +222,12 @@ int main(int argc, char **argv)
 		if (parse_float(argv[2], &fval) < 0) { usage(); return 2; }
 		fval = clampf(fval, -6.0f, 6.0f);
 		op = (cmd[0] == 'b') ? CMD_BASS : (cmd[0] == 'm') ? CMD_MID : CMD_TREBLE;
-	} else if (strcmp(cmd, "speech") == 0 || strcmp(cmd, "bypass") == 0 || strcmp(cmd, "mute") == 0) {
+	} else if (strcmp(cmd, "speech") == 0 || strcmp(cmd, "bypass") == 0 ||
+	           strcmp(cmd, "mute") == 0 || strcmp(cmd, "headphone") == 0) {
 		if (parse_int(argv[2], &ival) < 0 || (ival != 0 && ival != 1)) { usage(); return 2; }
 		flag_bit = (cmd[0] == 's') ? ECHO_DSP_FLAG_SPEECH_CUT :
-		           (cmd[0] == 'b') ? ECHO_DSP_FLAG_BYPASS : ECHO_DSP_FLAG_MUTE;
+		           (cmd[0] == 'b') ? ECHO_DSP_FLAG_BYPASS :
+		           (cmd[0] == 'h') ? ECHO_DSP_FLAG_HEADPHONE : ECHO_DSP_FLAG_MUTE;
 		op = CMD_FLAG;
 	} else if (strcmp(cmd, "thermal") == 0) {
 		if (parse_int(argv[2], &ival) < 0 || ival < -1 || ival > 3) { usage(); return 2; }

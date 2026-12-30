@@ -32,6 +32,7 @@
 #define ECHO_DSP_FLAG_BYPASS     (1u << 0) /* bypass EQ/dynamics/ultrasound, volume+mono only */
 #define ECHO_DSP_FLAG_MUTE       (1u << 1) /* hard mute output */
 #define ECHO_DSP_FLAG_SPEECH_CUT (1u << 2) /* -9 dB low shelf @ 400 Hz while voice plays */
+#define ECHO_DSP_FLAG_HEADPHONE  (1u << 3) /* 3.5 mm jack active: flat bypass + headphone curve */
 
 /* Valid active ultrasound presence tone frequency range (Hz, 96 kHz boards). */
 #define ECHO_DSP_US_MIN_HZ 24000u

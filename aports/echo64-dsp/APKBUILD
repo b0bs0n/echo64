@@ -74,6 +74,8 @@ crown() {
 	pkgdesc="Echo Show 8 1st Gen (crown) 48 kHz stereo NEON playback DSP plugin"
 	depends="$pkgname=$pkgver-r$pkgrel !echo64-dsp-cannoli !echo64-dsp-churro"
 
+	install -Dm755 "$builddir/echo-jackd" \
+		"$subpkgdir/usr/bin/echo-jackd"
 	install -Dm755 "$builddir/libasound_module_pcm_crown_dsp.so" \
 		"$subpkgdir/usr/lib/alsa-lib/libasound_module_pcm_crown_dsp.so"
 	install -Dm644 "$builddir/alsa/crown.conf" \

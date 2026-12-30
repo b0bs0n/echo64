@@ -2458,7 +2458,8 @@ diff --git a/sound/soc/mediatek/mt8163/mt8163-dai-i2s.c b/sound/soc/mediatek/mt8
 +	if (ret)
 +		goto err_mck;
 +
-+	i2s_con = FIELD_PREP(AFE_I2S_M_I2S_OUT_MODE, (u32)rate_val) |
++	i2s_con = BIT(AFE_I2S_M_I2S_HD_EN_SHIFT) |
++		  FIELD_PREP(AFE_I2S_M_I2S_OUT_MODE, (u32)rate_val) |
 +		  FIELD_PREP(AFE_I2S_M_I2S_FMT, 1U) |
 +		  FIELD_PREP(AFE_I2S_M_I2S_WLEN, (u32)I2S_WLEN_32_BIT);
 +

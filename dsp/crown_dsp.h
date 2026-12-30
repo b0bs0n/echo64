@@ -3,18 +3,23 @@
  *
  * Signal order (stereo double precision, N = 384-sample / 8.0 ms frames,
  * independent stereo L/R output to MT8163 AFE -> RT5616):
- *   1. Master Volume (continuous C1 perceptual curve, 5 ms exponential ramp)
+ *   1. Master Volume (continuous C1 perceptual curve; separate speaker and
+ *      headphone curves, 5 ms exponential ramp)
  *   2. UserEQ (4 RBJ shelves, +/-6 dB) + SpeechCut (-9 dB @ 400 Hz low shelf)
- *   3. Continuous VolEQ (4-biquad RBJ: loudness shelves + sliding HPF, 20 ms level glide)
- *   4. 6-Section Parametric DriverEQ (conservative stereo 2" dual-driver baseline:
- *      55 Hz protective 4th-order HPF + gentle baffle-step/presence compensation;
- *      initial baseline ready for on-unit acoustic measurement)
- *   5. 4-Band Stereo-Linked MBLimiter (LR4 80/220/4000 Hz, 96-sample linear LA,
- *      hold 3/4/1/1 frames, approach release) + Thermal caps (0 / -2 / -4 / -8 dB)
- *   6. Stereo-Linked Fullband Limiter DriverFBL_LR (-0.5 dBFS, 96-sample linear LA,
- *      3-frame hold, 4 ms release) + Thermal caps (0 / -2 / -4 / -8 dB)
- *   7. Independent stereo L/R clamp written to S24_LE I2S slots
+ *   3. 4-Band Stereo-Linked MBCompressor (LR4 80/220/4000 Hz, slow RMS detector)
+ *   4. Continuous VolEQ (4-biquad RBJ: loudness shelves + single sliding LR4 HPF
+ *      35..60 Hz, 20 ms level glide)
+ *   5. 4-Section Parametric DriverEQ (baffle-step, warmth, presence, air shelf;
+ *      no duplicate HPF so VolEQ owns sub-sonic rolloff cleanly)
+ *   6. 4-Band Stereo-Linked MBLimiter (LR4 80/220/4000 Hz, 96-sample linear LA,
+ *      hold 3/4/1/1 frames, 160/140/60/30 ms release) + Thermal caps (0/-3/-6/-12 dB)
+ *   7. Stereo-Linked Fullband Limiter DriverFBL_LR (-1.0 dBFS, 96-sample linear LA,
+ *      3-frame hold, 40 ms release) + Thermal caps (0/-3/-6/-12 dB)
+ *   8. Independent stereo L/R clamp written to S24_LE I2S slots
  *      (24-bit signed right-aligned in 32-bit int32_t, [-8388608, 8388607]).
+ *
+ * When ECHO_DSP_FLAG_HEADPHONE is active, speaker EQ/dynamics are bypassed with
+ * a click-free raised-cosine crossfade and the headphone volume curve is used.
  */
 #ifndef CROWN_DSP_H
 #define CROWN_DSP_H
@@ -25,10 +30,25 @@
 #define CROWN_DSP_FRAME       384 /* 8.0 ms processing frame @ 48 kHz */
 #define CROWN_DSP_LA          96  /* 2.0 ms look-ahead (MBL and FBL) */
 #define CROWN_DSP_VOLEQ_SECS  4
-#define CROWN_DSP_DRIVER_SECS 6
+#define CROWN_DSP_DRIVER_SECS 4
 
 _Static_assert(CROWN_DSP_FRAME <= EDSP_MAX_FRAME, "frame exceeds EDSP_MAX_FRAME");
 _Static_assert(CROWN_DSP_LA <= EDSP_MAX_LA, "look-ahead exceeds EDSP_MAX_LA");
+
+typedef struct {
+	double thresh_db;
+	double thresh_pow;
+	double slope;
+	double att_co;
+	double rel_co;
+	double power;
+	double prev_gain;
+} crown_comp_band_t;
+
+typedef struct {
+	edsp_xover4_t     xover;
+	crown_comp_band_t band[EDSP_BANDS];
+} crown_mbcomp_t;
 
 typedef struct {
 	double sample_rate;
@@ -41,6 +61,7 @@ typedef struct {
 	edsp_ctl_t ctl;
 
 	edsp_biquad2_t usereq[EDSP_USEREQ_SECS];
+	crown_mbcomp_t mbcomp;
 	edsp_biquad2_t voleq[CROWN_DSP_VOLEQ_SECS];
 	edsp_biquad2_t driver[CROWN_DSP_DRIVER_SECS];
 
@@ -56,8 +77,11 @@ typedef struct {
 	_Alignas(16) edsp_lr_t lim_scratch[CROWN_DSP_FRAME];
 } crown_dsp_t;
 
-/* Continuous perceptual volume curve: x in [0, 1] -> gain in dB (-INFINITY at 0, 0 at 1). */
+/* Continuous speaker perceptual volume curve: x in [0, 1] -> gain in dB (-INFINITY at 0, 0 at 1). */
 double crown_volume_db(float x);
+
+/* Continuous headphone volume curve: x in [0, 1] -> gain in dB (-INFINITY at 0, 0 at 1). */
+double crown_headphone_volume_db(float x);
 
 /* Continuous volume percent: x in [0, 1] -> level in [0, 100]. */
 double crown_volume_pct(float x);

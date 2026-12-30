@@ -11,6 +11,7 @@ source="
 	50-echo64.conf
 	05-crown-wireless.sh
 	06-crown-audio.sh
+	22-crown-jackd.conf
 "
 install="
 	$pkgname-cannoli.post-install
@@ -84,4 +85,6 @@ crown() {
 		"$subpkgdir/etc/echo64/services.d/05-crown-wireless.sh"
 	install -Dm755 "$srcdir/06-crown-audio.sh" \
 		"$subpkgdir/etc/echo64/services.d/06-crown-audio.sh"
+	install -Dm644 "$srcdir/22-crown-jackd.conf" \
+		"$subpkgdir/etc/echo64/services.d/22-crown-jackd.conf"
 }

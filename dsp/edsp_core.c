@@ -490,13 +490,13 @@ unsigned edsp_ctl_apply(edsp_ctl_t *c, const echo_dsp_state_t *st, int thermal_t
 	unsigned chg = 0;
 
 	/* A toggle is deferred to the frame loop so the old path can fade out first. */
-	c->bypass_want = (st->flags & ECHO_DSP_FLAG_BYPASS) != 0;
+	c->bypass_want = (st->flags & (ECHO_DSP_FLAG_BYPASS | ECHO_DSP_FLAG_HEADPHONE)) != 0;
 	if (!p) {
 		c->bypass_active  = c->bypass_want;
 		c->bypass_fade_in = false;
 	}
 
-	if (toggled & ECHO_DSP_FLAG_MUTE)
+	if (toggled & (ECHO_DSP_FLAG_MUTE | ECHO_DSP_FLAG_HEADPHONE))
 		chg |= EDSP_CHG_MUTE;
 	if (!p || vol != c->vol) {
 		chg |= EDSP_CHG_VOL;

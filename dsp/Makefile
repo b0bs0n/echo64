@@ -27,10 +27,13 @@ RELEASE_CC = $(CC) $(BASE_CFLAGS) $(RELEASE_CFLAGS) $(FP_POLICY)
 
 all: release
 
-release: echo-dsp-ctl echo-dsp-play $(PLUGINS)
+release: echo-dsp-ctl echo-dsp-play echo-jackd $(PLUGINS)
 
 echo-dsp-ctl: echo_dsp_ctl.c echo_dsp_ctl.h
 	$(RELEASE_CC) -static -Wl,--gc-sections -Wl,-s echo_dsp_ctl.c -o $@
+
+echo-jackd: echo_jackd.c echo_dsp_ctl.h
+	$(RELEASE_CC) -static -Wl,--gc-sections -Wl,-s echo_jackd.c -o $@
 
 echo-dsp-play: echo_dsp_play.c cannoli_dsp.h churro_dsp.h crown_dsp.h $(CORE_H)
 	$(RELEASE_CC) -Wl,--gc-sections -Wl,-s echo_dsp_play.c -lasound -o $@
@@ -69,5 +72,5 @@ $(BOARDS:%=test_golden_%_scalar): test_golden_%_scalar: test_golden.c board.h %_
 	$(TEST_CC) $(BOARD_DEF_$*) -DEDSP_NO_NEON $*_dsp.c $(CORE) test_golden.c -lm -o $@
 
 clean:
-	rm -rf echo-dsp-ctl echo-dsp-play $(PLUGINS) \
+	rm -rf echo-dsp-ctl echo-dsp-play echo-jackd $(PLUGINS) \
 	       $(TESTS) $(GOLDEN_BINS) $(addsuffix .dSYM,$(TESTS) $(GOLDEN_BINS))
