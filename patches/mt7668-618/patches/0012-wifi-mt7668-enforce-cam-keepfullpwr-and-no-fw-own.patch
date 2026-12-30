@@ -1,0 +1,143 @@
+From: Louis <louis@dnge.de>
+Subject: [PATCH] wifi: mt7668: enforce CAM, KeepFullPwr, and no FW_OWN when EnforcePSMode=0
+
+When EnforcePSMode 0 (Param_PowerModeCAM) is set in wifi.cfg:
+- Default CFG_INIT_POWER_SAVE_PROF and ePowerModeFromUser to CAM.
+- Fix nicConfigPowerSaveProfile() to pass fgEnCmdEvent as fgIsOid so
+  internal non-OID CAM commands do not conflict with pending OID state.
+- Send CMD_ID_POWER_SAVE_MODE(CAM) and CMD_ID_KEEP_FULL_PWR(1) on both AIS
+  join complete (open networks) and EVENT_ID_ADD_PKEY_DONE (after 4-way
+  handshake completes on WPA2/WPA3, when firmware finishes STA PS setup).
+- Ignore EVENT_ID_SLEEPY_INFO and skip idle SDIO FW_OWN handoffs while awake
+  (preserving fgForceFwOwn for suspend), eliminating idle wakeup stalls.
+- Default EnArpFilter to disabled when CFG_GARP_KEEPALIVE is off so firmware
+  does not filter broadcast ARP requests when no IPv4 list was pushed.
+
+Signed-off-by: Louis <louis@dnge.de>
+---
+--- a/include/config.h
++++ b/include/config.h
+@@ -479,7 +479,7 @@
+ #define CFG_ENABLE_FULL_PM                      1
+ #define CFG_ENABLE_WAKEUP_ON_LAN                0
+ 
+-#define CFG_INIT_POWER_SAVE_PROF                    ENUM_PSP_FAST_SWITCH
++#define CFG_INIT_POWER_SAVE_PROF                    ENUM_PSP_CONTINUOUS_ACTIVE
+ 
+ #define CFG_INIT_ENABLE_PATTERN_FILTER_ARP                    0
+ 
+--- a/include/nic/adapter.h
++++ b/include/nic/adapter.h
+@@ -1496,7 +1496,7 @@
+ 	    LINK_INITIALIZE(&((_prBssInfo)->rStaRecOfClientList)); \
+ 	    (_prBssInfo)->fgIsBeaconActivated = FALSE; \
+ 	    (_prBssInfo)->u2HwDefaultFixedRateCode = RATE_CCK_1M_LONG; \
+-	    (_prBssInfo)->ePowerModeFromUser = Param_PowerModeFast_PSP; \
++	    (_prBssInfo)->ePowerModeFromUser = Param_PowerModeCAM; \
+ 	}
+ 
+ /*----------------------------------------------------------------------------*/
+--- a/common/wlan_lib.c
++++ b/common/wlan_lib.c
+@@ -7166,7 +7166,7 @@
+ 	prWifiVar->fgDisOnlineScan = (UINT_32) wlanCfgGetUint32(prAdapter, "DisOnlineScan", 0);
+ 	prWifiVar->fgDisBcnLostDetection = (UINT_32) wlanCfgGetUint32(prAdapter, "DisBcnLostDetection", 0);
+ 	prWifiVar->fgDisRoaming = (UINT_32) wlanCfgGetUint32(prAdapter, "DisRoaming", 0);
+-	prWifiVar->fgEnArpFilter = (UINT_32) wlanCfgGetUint32(prAdapter, "EnArpFilter", FEATURE_ENABLED);
++	prWifiVar->fgEnArpFilter = (UINT_32) wlanCfgGetUint32(prAdapter, "EnArpFilter", FEATURE_DISABLED);
+ #endif
+ 
+ 	/* Driver Flow Control Dequeue Quota. Now is only used by DBDC */
+--- a/nic/nic.c
++++ b/nic/nic.c
+@@ -1748,7 +1748,7 @@
+ 				CMD_ID_POWER_SAVE_MODE,
+ 				TRUE,
+ 				FALSE,
+-				TRUE,
++				fgEnCmdEvent,
+ 				(fgEnCmdEvent ? nicCmdEventSetCommon : NULL),
+ 				(fgEnCmdEvent ? nicOidCmdTimeoutCommon : NULL),
+ 				sizeof(CMD_PS_PROFILE_T),
+--- a/mgmt/ais_fsm.c
++++ b/mgmt/ais_fsm.c
+@@ -2063,6 +2063,13 @@
+ 				/* .. from AIS_BSS_INFO_T */
+ 				aisIndicationOfMediaStateToHost(prAdapter, PARAM_MEDIA_STATE_CONNECTED, FALSE);
+ 
++				if (prAdapter->rWifiVar.ucEnforcePSMode == Param_PowerModeCAM) {
++					nicConfigPowerSaveProfile(prAdapter,
++								  prAdapter->prAisBssInfo->ucBssIndex,
++								  Param_PowerModeCAM, FALSE);
++					wlanKeepFullPwr(prAdapter, TRUE);
++				}
++
+ 				if (prAdapter->rWifiVar.ucTpTestMode == ENUM_TP_TEST_MODE_THROUGHPUT)
+ 					nicEnterTPTestMode(prAdapter, TEST_MODE_THROUGHPUT);
+ 				else if (prAdapter->rWifiVar.ucTpTestMode == ENUM_TP_TEST_MODE_SIGMA_AC_N_PMF)
+--- a/nic/nic_cmd_event.c
++++ b/nic/nic_cmd_event.c
+@@ -3208,6 +3208,11 @@
+ 
+ 	/* DBGLOG(RX, INFO, ("ucSleepyState = %d\n", prEventSleepyNotify->ucSleepyState)); */
+ 
++	if (prAdapter->rWifiVar.ucEnforcePSMode == Param_PowerModeCAM) {
++		prAdapter->fgWiFiInSleepyState = FALSE;
++		return;
++	}
++
+ 	prAdapter->fgWiFiInSleepyState = (BOOLEAN) (prEventSleepyNotify->ucSleepyState);
+ 
+ #if CFG_SUPPORT_MULTITHREAD
+@@ -3615,6 +3620,13 @@
+ 		DBGLOG(RSN, EVENT, "STA " MACSTR " Add Key Done!!\n", MAC2STR(prStaRec->aucMacAddr));
+ 		prStaRec->fgIsTxKeyReady = TRUE;
+ 		qmUpdateStaRec(prAdapter, prStaRec);
++		if (prAdapter->rWifiVar.ucEnforcePSMode == Param_PowerModeCAM &&
++		    prAdapter->prAisBssInfo &&
++		    prAddKeyDone->ucBSSIndex == prAdapter->prAisBssInfo->ucBssIndex) {
++			nicConfigPowerSaveProfile(prAdapter, prAddKeyDone->ucBSSIndex,
++						  Param_PowerModeCAM, FALSE);
++			wlanKeepFullPwr(prAdapter, TRUE);
++		}
+ 	}
+ }
+ 
+--- a/nic/nic_rx.c
++++ b/nic/nic_rx.c
+@@ -2385,12 +2385,16 @@
+ 
+ 			/* DBGLOG(RX, INFO, ("ucSleepyState = %d\n", prEventSleepyNotify->ucSleepyState)); */
+ 
+-			prAdapter->fgWiFiInSleepyState = (BOOLEAN) (prEventSleepyNotify->ucSleepyState);
++			if (prAdapter->rWifiVar.ucEnforcePSMode == Param_PowerModeCAM) {
++				prAdapter->fgWiFiInSleepyState = FALSE;
++			} else {
++				prAdapter->fgWiFiInSleepyState = (BOOLEAN) (prEventSleepyNotify->ucSleepyState);
+ 
+ #if CFG_SUPPORT_MULTITHREAD
+-			if (prEventSleepyNotify->ucSleepyState)
+-				kalSetFwOwnEvent2Hif(prGlueInfo);
++				if (prEventSleepyNotify->ucSleepyState)
++					kalSetFwOwnEvent2Hif(prGlueInfo);
+ #endif
++			}
+ 		}
+ #endif
+ 		break;
+--- a/os/linux/hif/sdio/hal_api.c
++++ b/os/linux/hif/sdio/hal_api.c
+@@ -524,9 +524,11 @@
+ 	if (prAdapter->u4PwrCtrlBlockCnt != 0)
+ 		return;
+ 
+-	if (prAdapter->fgForceFwOwn == FALSE)
+-		if (prAdapter->fgWiFiInSleepyState == FALSE)
++	if (prAdapter->fgForceFwOwn == FALSE) {
++		if (prAdapter->fgWiFiInSleepyState == FALSE ||
++		    prAdapter->rWifiVar.ucEnforcePSMode == Param_PowerModeCAM)
+ 			return;
++	}
+ 
+ 	if (prAdapter->fgIsFwOwn == TRUE)
+ 		return;

@@ -26,7 +26,7 @@ if [ -d /store/fw ]; then
 	# Also apply the unit's factory Wi-Fi MAC from DT idme when present.
 	if [ -f /store/fw/wifi.cfg ]; then
 		rm -f /lib/firmware/wifi.cfg
-		grep -Ev '^(RegP2pIfAtProbe|SetChip0|AmsduInAmpduTx|AmsduInAmpduRx|VhtAmsduInAmpduTx|VhtAmsduInAmpduRx|EnforcePSMode|Enforce2G|Enforce5G|MacOverride|MacAddr) ' \
+		grep -Ev '^(RegP2pIfAtProbe|SetChip0|AmsduInAmpduTx|AmsduInAmpduRx|VhtAmsduInAmpduTx|VhtAmsduInAmpduRx|EnforcePSMode|Enforce2G|Enforce5G|EnArpFilter|MacOverride|MacAddr) ' \
 			/store/fw/wifi.cfg > /lib/firmware/wifi.cfg
 		cat >> /lib/firmware/wifi.cfg <<'EOF'
 RegP2pIfAtProbe 0
@@ -34,6 +34,7 @@ SetChip0 KeepFullPwr 1
 EnforcePSMode 0
 Enforce2G 0
 Enforce5G 0
+EnArpFilter 0
 AmsduInAmpduTx 1
 AmsduInAmpduRx 1
 VhtAmsduInAmpduTx 1
