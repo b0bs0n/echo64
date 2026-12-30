@@ -1244,9 +1244,18 @@ static void fl_das_fallback(int K, int n_beams, const c64 (*D_in)[MAX_MICS],
     }
 }
 
+/* An unfocused target on the small Dot array should preserve speech shared
+ * by all three capsules. A one-hot vector lets the solver cancel that speech
+ * against the other two mics. Keep the existing echo rejection while a
+ * playback reference or its acoustic tail is present. */
+static bool fl_common_target(const FLEngine *e) {
+    return e->board_id == ECHO_MIC_BOARD_CANNOLI && e->aec.silent_blks > FL_AEC_PLIN + 3;
+}
+
 static void fl_build_tar_sv(const FLEngine *e, double rho, int f, c64 d_eff[MAX_MICS]) {
+    bool common = fl_common_target(e);
     for (int m = 0; m < MAX_MICS; m++) {
-        c64 do_ = (m == e->omni_ref_mic) ? c64_make(1.0, 0.0) : c64_make(0.0, 0.0);
+        c64 do_ = (common || m == e->omni_ref_mic) ? c64_make(1.0, 0.0) : c64_make(0.0, 0.0);
         d_eff[m] = c64_add(c64_scale(e->d_focus[f][m], rho), c64_scale(do_, 1.0 - rho));
     }
 }
@@ -1256,6 +1265,8 @@ static void fl_update_weights(FLEngine *e, bool do_scan) {
     const int K = e->wpd_dim, M = MAX_MICS;
     double f_mag = hypot(e->focus_x, e->focus_y);
     double rho = clamp_d(e->wake_hold > f_mag ? e->wake_hold : f_mag, 0.0, 1.0);
+    if (e->board_id == ECHO_MIC_BOARD_CANNOLI && !e->has_doa)
+        rho = 0.0;
     for (int f = 0; f < FL_BINS; f++) {
         c64 d_eff[MAX_MICS];
         fl_build_tar_sv(e, rho, f, d_eff);
@@ -1752,13 +1763,13 @@ int echo_mic_fl_init(uint32_t board_id) {
         g_fl.echo_ema[f] = 1e-12;
         g_fl.tar_gain_sm[f] = 1.0;
     }
+    fl_aec_init(&g_fl.aec, is_churro);
     fl_set_geom_focus(&g_fl, 0.0);
     fl_update_all_weights(&g_fl);
 
     fl_hpf_init(&g_fl.hp_mics, 80.0, MAX_MICS);
     fl_hpf_init(&g_fl.hp_ref, 80.0, 1);
     fl_hpf_init(&g_fl.hp_out, 115.0, 1);
-    fl_aec_init(&g_fl.aec, is_churro);
     fl_leveler_agc_init(&g_fl.out_agc);
     fl_lk_reset_frontend(&g_fl);
     for (uint32_t s = 0; s < ECHO_MIC_WAKE_SLOTS; s++) {
@@ -1911,7 +1922,11 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
 
     /* 2. Multi-channel Kalman + Hammerstein NL-AEC (unfiltered ref avoids HPF bass phase shift) */
     double mics_aec[FL_HOP * MAX_MICS], echo_hat[FL_HOP * MAX_MICS];
+    bool was_common = fl_common_target(e);
     fl_aec_step(&e->aec, mics_hp, ref_in, !aec_adapt, mics_aec, echo_hat);
+    /* Do not wait for a background update. Those can be frozen during speech. */
+    if (was_common != fl_common_target(e))
+        fl_update_tar_weights(e);
 
     /* 3. 4x COLA zero-padded STFT (W=640 in N=1024, H=160) straight into the ring */
     const int keep = FL_WIN - FL_HOP;
@@ -2388,8 +2403,13 @@ static bool fl_step_160(FLEngine *e, const double mics_in[FL_HOP * MAX_MICS],
                         conf = conf0;
                     }
                 }
-                if (conf >= 0.14)
+                if (conf >= 0.14) {
                     fl_apply_doa(e, az);
+                } else if (e->board_id == ECHO_MIC_BOARD_CANNOLI) {
+                    /* A fresh wake with no bearing must not inherit the previous talker. */
+                    e->focus_x = e->focus_y = 0.0;
+                    e->has_doa = false;
+                }
                 e->wake_hold = 1.0;
                 e->freeze_hops = 520;
                 fl_update_tar_weights(e);

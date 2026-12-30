@@ -377,6 +377,30 @@ static void test_lkww_fuzz_and_multislot(void) {
     CHECK(!fl_any_loaded(&g_fl), "models survived unload all");
     echo_mic_fl_deinit();
 
+    /* A synthetic trigger over silence cannot have a new bearing. */
+    CHECK(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0, "init stale DOA test");
+    echo_mic_fl_load_model(0u, 1u, dup_buf(m_hi, len1), (uint32_t)len1);
+    fl_apply_doa(&g_fl, 90.0);
+    memset(mics, 0, sizeof(mics));
+    memset(ref, 0, sizeof(ref));
+    for (int b = 0; b < 4; b++)
+        echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+    CHECK(meta.clean_flags & ECHO_MIC_CLN_FIRED, "missing silent trigger");
+    CHECK(!(meta.clean_flags & ECHO_MIC_CLN_HAS_DOA) && meta.doa_deg == 0.0f,
+          "previous bearing survived an unlocalized wake");
+    CHECK(g_fl.focus_x == 0.0 && g_fl.focus_y == 0.0, "stale focus");
+    CHECK(fl_common_target(&g_fl), "missing common target during silence");
+    ref[0] = 0.1;
+    echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+    CHECK(!fl_common_target(&g_fl), "unexpected common target during playback");
+    ref[0] = 0.0;
+    for (int b = 0; b < 13; b++)
+        echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+    CHECK(!fl_common_target(&g_fl), "premature return during acoustic tail");
+    echo_mic_fl_process(mics, ref, 1, &ctrl, out, &meta);
+    CHECK(fl_common_target(&g_fl), "missing common target after tail");
+    echo_mic_fl_deinit();
+
     const char *path = getenv("ECHO_MIC_MODEL");
     if (path && path[0]) {
         uint8_t *mb = NULL;

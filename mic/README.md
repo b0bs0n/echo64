@@ -49,6 +49,16 @@ Just as `dsp/` provides a single shared playback sink for every Linux audio clie
 
 MT8519 playback (`hw:0,1`, `DL2`) runs through the `dsp/` ALSA `extplug` before reaching the AFE interconnect (`I40`/`I41`). `echo-micd` routes `O30 I40 Switch=1` and `O31 I41 Switch=1` into `UL9` channels 4–5 on the same `APLL2` clock domain as the microphones, delivering a sample-locked, post-EQ, post-limiter acoustic echo reference (`~4.4 ms` speaker-to-mic delay on `churro`).
 
+### Dot 5 capture without a bearing
+
+When a client starts capture from a button there may be no direction
+estimate. On `cannoli`, the unfocused part of the speech target then
+preserves the in-phase signal common to all three capsules. The directional
+part still follows a confident bearing. A new wake without a reliable
+direction clears the previous bearing. During playback and its AEC tail
+the unfocused part retains the single-microphone target for echo rejection.
+The wake scan beams are independent of this speech target.
+
 ### Supported Microphone SKUs
 
 `echo_mic_hw.c` auto-detects the board from `/proc/device-tree/compatible` and the fitted ADC SKU from sysfs/ALSA controls, clearing stale `O26..O29` crossbar routes before programming canonical channel order:

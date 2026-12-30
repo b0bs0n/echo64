@@ -200,6 +200,51 @@ static void test_flushlock_aec_and_model_err(uint32_t board_id, const char *name
 	echo_mic_fl_deinit();
 }
 
+/* With the action button there need not be a wake or a bearing. After
+ * adapting to coherent room noise, preserve low-band speech at the array. */
+static void test_cannoli_undirected_speech(void)
+{
+	double mics[ECHO_MIC_CLEAN_BLOCK * 3], ref[ECHO_MIC_CLEAN_BLOCK] = { 0 };
+	int16_t out_s16[ECHO_MIC_CLEAN_BLOCK];
+	echo_mic_fl_out_t meta;
+	echo_mic_fl_ctrl_t ctrl;
+	uint32_t rng = 0x2468aceu;
+	double in = 0.0, out = 0.0, lp = 0.0, bp = 0.0, room = 0.0;
+
+	assert(echo_mic_fl_init(ECHO_MIC_BOARD_CANNOLI) == 0);
+	memset(&ctrl, 0, sizeof(ctrl));
+	ctrl.mic_gain_db = 20;
+	for (int blk = 0; blk < 400; blk++) {
+		/* 5 s of room and capsule noise, then 200 ms syllables with pauses. The low room
+		 * noise is common to all mics, which is what made the old beam cancel speech. */
+		int talk = blk >= 250 && blk % 20 < 10;
+		for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++) {
+			double v[5];
+			for (int k = 0; k < 5; k++) {
+				rng = rng * 1664525u + 1013904223u;
+				v[k] = (double)(int32_t)rng / 2147483648.0;
+			}
+			lp += 0.30 * (v[3] - lp);       /* below about 900 Hz */
+			bp += 0.08 * (lp - bp);         /* minus rumble below 200 Hz */
+			room += 0.30 * (v[4] - room);
+			double s = talk ? 0.02 * (lp - bp) : 0.0;
+			for (int m = 0; m < 3; m++)
+				mics[i * 3 + m] = s + 3e-4 * room + 2e-5 * v[m];
+			if (talk)
+				in += s * s;
+		}
+		echo_mic_fl_process(mics, ref, 1, &ctrl, out_s16, &meta);
+		assert((meta.clean_flags & ECHO_MIC_CLN_HAS_DOA) == 0);
+		if (blk >= 250)
+			for (uint32_t i = 0; i < ECHO_MIC_CLEAN_BLOCK; i++)
+				out += (out_s16[i] / 32767.0) * (out_s16[i] / 32767.0);
+	}
+	double kept = 10.0 * log10((out + 1e-12) / (in + 1e-12));
+	printf("Undirected speech (cannoli): %.2f dB\n", kept);
+	assert(kept > -3.0 && kept < 3.0);
+	echo_mic_fl_deinit();
+}
+
 int main(void)
 {
 	test_decimator();
@@ -207,6 +252,7 @@ int main(void)
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CHURRO, "churro", 0);
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CANNOLI, "cannoli with reflections", 1);
 	test_flushlock_aec_and_model_err(ECHO_MIC_BOARD_CHURRO, "churro with reflections", 1);
+	test_cannoli_undirected_speech();
 	printf("test_echo_mic_dsp: ALL PASSED\n");
 	return 0;
 }
