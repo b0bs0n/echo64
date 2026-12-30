@@ -71,7 +71,7 @@ For `crown` (and future display boards), `echo64-display` provides a lightweight
 
 - **MT8519 Linux 6.18.56 live hardware re-verification:** `cannoli` and `churro` kernels, DTBs, FITs, and rootfs images are build-verified on Linux 6.18.56 in CI, and were previously live-verified on Linux 6.12; live hardware re-verification on 6.18 is pending.
 - **Out-of-tree `mt76x8_wlan.ko` CI bundling (`crown`):** `mt76x8_wlan.ko` is built out-of-tree via `patches/mt7668-618/build-modules.sh` (or `MT7668_AMZSRC=/path/to/gpl-tree scripts/build-boot-fit.sh crown`) against the open-source GPL wireless driver tree and is **not yet bundled automatically by CI** into `echo64-modules-crown` until wired.
-- **Alternate MT8519 board SKUs (wired, need physical HW test):** `TAS2764`, `TLV320ADC5140`, `TLV320ADC5120`, `LP5036`, `AW21018`.
+- **Alternate MT8519 board SKUs:** [Dot 5 playback field notes](docs/DEV-WORKFLOW.md#playback-checks-on-alternate-dot-5-boards) cover a `TAS2764` unit and a separate unit with an `LP5036` ring. Full validation with the stock client remains open. `TLV320ADC5140`, `TLV320ADC5120`, and `AW21018` still need a hardware test.
 - **Kernel firewall & captive-portal hotspot:** `configs/mt8519-618-base.config` does not yet enable `CONFIG_IP_NF_IPTABLES` / `CONFIG_IP6_NF_IPTABLES` / `CONFIG_NF_CONNTRACK` / `CONFIG_NETFILTER_XT_MATCH_{STATE,RECENT}`, so `techo5-firewall` is omitted; captive-portal hotspot (`hostapd`/`dnsmasq`) is also disabled in upstream `echod` for `cannoli`/`churro`.
 - **Unwired hardware:** Echo Dot 5 **with Clock** 7-segment LED matrix, tap-to-snooze accelerometer.
 

@@ -89,6 +89,52 @@ All 6 candidate I2C nodes plus `/sound` start with `status = "disabled"` in `dts
 
 The ambient light sensor (`tsl2540@39`, `0013-iio-light-add-ams-tsl2540.patch`) verifies its hardware chip ID registers (`ID`, `REVID`, `REVID2`) on probe and exits cleanly with `-ENODEV` on units without it.
 
+#### Playback checks on alternate Dot 5 boards
+
+A running DL2 stream can still leave the speaker silent. Two `cannoli`
+units running echo64 exposed different mixer controls. Identify the
+amplifier separately from the LED ring and the microphone ADC. The Linux
+adapter number can differ from the controller label in the device tree.
+
+| Observed amplifier | Ring on that unit | `Speaker Volume` | Other gain control |
+| --- | --- | --- | --- |
+| MAX98396 at `0x38` | LP5036 | Analogue gain, 0–17 | — |
+| TAS2764 at `0x3e` | IS31FL3246 | Digital level, 0–201 | `Amp Gain Volume`, 0–20 |
+
+These are field observations with a separate playback client. Confirm
+driver names, mixer ranges and routing on each unit. A value copied from
+the Maxim gain control can nearly silence the TI digital path. Stop
+automatic setup on a missing or ambiguous match.
+
+The following checks only read state. Both units used card 0 and `amixer`.
+
+```sh
+for dev in /sys/bus/i2c/devices/*-0038 /sys/bus/i2c/devices/*-003e; do
+    [ -r "$dev/name" ] || continue
+    printf '%s ' "$dev"
+    cat "$dev/name"
+done
+amixer -c 0 cget 'name=Speaker Volume'
+amixer -c 0 cget 'name=O04 I40 Switch'
+amixer -c 0 cget 'name=O05 I41 Switch'
+# Only for the TAS2764
+amixer -c 0 cget 'name=Amp Gain Volume'
+amixer -c 0 cget 'name=ASI1 Sel'
+```
+
+- **Silent TI speaker.** Check the two DL2 routes and the serial input.
+  At `0x3e` the default `I2C offset` selects slot 6. This two-channel
+  link carries slots 0 and 1. Selecting `LeftRightDiv2` in the playback
+  client's idle setup and verifying the readback (3 on this driver)
+  restored audio. See the [TAS2764 input selection and slot mapping](https://www.ti.com/lit/ds/symlink/tas2764.pdf#page=27).
+- **TI speaker still very quiet.** Check the live amplifier status during
+  low-level playback before changing the volume curve. On the tested unit
+  the DSP was unmuted and `INT_LIVE3` read `0x11` under signal. That means
+  brownout prevention and level 0 were active. Digital silence alone missed
+  the symptom. Check the actual supply, power mode and board-specific
+  configuration. Preserve the protection circuitry and avoid copying
+  thresholds across units. See [TI's live status bits](https://www.ti.com/lit/ds/symlink/tas2764.pdf#page=70).
+
 ---
 
 ## 4. Building `apk` Packages, Boot FITs & Flash Images
