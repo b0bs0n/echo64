@@ -146,8 +146,17 @@ static void set_dsp_headphone(bool plugged)
  * Configure via /dev/i2c-2 so playback works even on kernels whose rt5616
  * codec driver leaves reg 0xc1 at its 0x0000 POR default.
  */
+static bool kernel_manages_rt5616_amp(void)
+{
+	return access("/sys/bus/i2c/devices/2-001b/of_node/realtek,amp-control", F_OK) == 0;
+}
+
 static void set_rt5616_amp_gpio1(bool enable)
 {
+	/* Skip direct I2C writes when the codec driver manages GPIO1 via DAPM (patch 0138). */
+	if (kernel_manages_rt5616_amp())
+		return;
+
 	int fd = open("/dev/i2c-2", O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		return;

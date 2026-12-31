@@ -402,7 +402,10 @@ if [ "${WANT_MT8163}" = "1" ]; then
 		cp -a "${WORK_ROOT}/dts/mt8163"/*.dts* "${LINUX_SRC_8163}/arch/arm64/boot/dts/mediatek/"
 		for p in "${WORK_ROOT}/patches/mt8163-618"/[0-9][0-9][0-9][0-9]-*.patch; do
 			[ -f "$p" ] || continue
-			patch -d "${LINUX_SRC_8163}" -p1 --batch --forward < "$p" >/dev/null
+			if ! patch -d "${LINUX_SRC_8163}" -p1 --batch --forward --fuzz=0 < "$p"; then
+				echo "ERROR: patch failed: $(basename "$p")" >&2
+				exit 1
+			fi
 		done
 
 		echo "[boot] === Building MT8163 (crown) Linux ${LINUX_VER} Image.gz + modules + DTBs ==="

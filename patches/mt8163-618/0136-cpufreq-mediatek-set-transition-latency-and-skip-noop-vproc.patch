@@ -8,77 +8,41 @@ called mtk_cpufreq_set_voltage() even when pre_vproc == target_vproc because
 mtk_cpufreq_set_target() compared pre_vproc <= target_vproc.
 
 Populate policy->cpuinfo.transition_latency from the OPP table (falling back
-to CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS), add 20 ms clock-latency-ns to the
-MT8163 CPU OPP table (yielding a 30 ms default sampling_rate / rate limit),
-and skip redundant scale-up regulator writes once pre_vproc is initialized
-and equals target_vproc.
+to CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS), cache the initial regulator
+voltage into info->pre_vproc on first transition, and scale up voltage only
+when pre_vproc < target_vproc so a higher boot voltage is never lowered
+before frequency changes and no-op I2C writes are skipped.
 
 Signed-off-by: Louis <louis@dnge.de>
 ---
---- a/arch/arm64/boot/dts/mediatek/mt8163.dtsi
-+++ b/arch/arm64/boot/dts/mediatek/mt8163.dtsi
-@@ -57,41 +57,49 @@
- 		opp-600000000 {
- 			opp-hz = /bits/ 64 <600000000>;
- 			opp-microvolt = <1150000>;
-+			clock-latency-ns = <20000000>;
- 		};
- 
- 		opp-624000000 {
- 			opp-hz = /bits/ 64 <624000000>;
- 			opp-microvolt = <1150000>;
-+			clock-latency-ns = <20000000>;
- 		};
- 
- 		opp-741000000 {
- 			opp-hz = /bits/ 64 <741000000>;
- 			opp-microvolt = <1150000>;
-+			clock-latency-ns = <20000000>;
- 		};
- 
- 		opp-871000000 {
- 			opp-hz = /bits/ 64 <871000000>;
- 			opp-microvolt = <1150000>;
-+			clock-latency-ns = <20000000>;
- 		};
- 
- 		opp-1050000000 {
- 			opp-hz = /bits/ 64 <1050000000>;
- 			opp-microvolt = <1150000>;
-+			clock-latency-ns = <20000000>;
- 		};
- 
- 		opp-1133000000 {
- 			opp-hz = /bits/ 64 <1133000000>;
- 			opp-microvolt = <1200000>;
-+			clock-latency-ns = <20000000>;
- 		};
- 
- 		opp-1216000000 {
- 			opp-hz = /bits/ 64 <1216000000>;
- 			opp-microvolt = <1250000>;
-+			clock-latency-ns = <20000000>;
- 		};
- 
- 		opp-1300000000 {
- 			opp-hz = /bits/ 64 <1300000000>;
- 			opp-microvolt = <1300000>;
-+			clock-latency-ns = <20000000>;
- 		};
- 	};
- 
 --- a/drivers/cpufreq/mediatek-cpufreq.c
 +++ b/drivers/cpufreq/mediatek-cpufreq.c
-@@ -251,7 +251,7 @@
+@@ -216,10 +216,13 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
+ 
+ 	mutex_lock(&info->reg_lock);
+ 
+-	if (unlikely(info->pre_vproc <= 0))
++	if (unlikely(info->pre_vproc <= 0)) {
+ 		pre_vproc = regulator_get_voltage(info->proc_reg);
+-	else
++		if (pre_vproc > 0)
++			info->pre_vproc = pre_vproc;
++	} else {
+ 		pre_vproc = info->pre_vproc;
++	}
+ 
+ 	if (pre_vproc < 0) {
+ 		dev_err(cpu_dev, "invalid Vproc value: %d\n", pre_vproc);
+@@ -251,7 +254,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
  	 * current voltage, scale up voltage first.
  	 */
  	target_vproc = max(inter_vproc, vproc);
 -	if (pre_vproc <= target_vproc) {
-+	if (pre_vproc < target_vproc || info->pre_vproc <= 0) {
++	if (pre_vproc < target_vproc) {
  		ret = mtk_cpufreq_set_voltage(info, target_vproc);
  		if (ret) {
  			dev_err(cpu_dev,
-@@ -582,6 +582,7 @@
+@@ -582,6 +585,7 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
  {
  	struct mtk_cpu_dvfs_info *info;
  	struct cpufreq_frequency_table *freq_table;
@@ -86,7 +50,7 @@ Signed-off-by: Louis <louis@dnge.de>
  	int ret;
  
  	info = mtk_cpu_dvfs_info_lookup(policy->cpu);
-@@ -604,6 +605,11 @@
+@@ -604,6 +608,11 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
  	policy->driver_data = info;
  	policy->clk = info->cpu_clk;
  

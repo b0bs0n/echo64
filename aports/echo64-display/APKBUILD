@@ -28,7 +28,7 @@ source="
 
 build() {
 	mkdir -p "$builddir"
-	cc -std=c11 -Wall -Wextra -Werror -march=armv8-a -mtune=cortex-a55 -O2 \
+	cc -std=c11 -Wall -Wextra -Werror -pthread -march=armv8-a -mtune=cortex-a55 -O2 \
 		-I/usr/include/libdrm \
 		-o "$builddir/echo64-splash" \
 		"$srcdir/echo64-splash.c" \

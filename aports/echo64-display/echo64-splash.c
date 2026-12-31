@@ -3,9 +3,8 @@
  * echo64-splash.c — Minimal DRM/KMS fallback status screen & ALS backlight helper.
  *
  * Keeps the panel cleanly initialized (90-degree landscape rotation on portrait
- * DSI glass, crisp built-in 8x8 bitmap font, live IP/slot/mute/Wi-Fi readout,
- * smooth ALS-driven backlight) when no primary UI client (such as astra-satellite)
- * owns /dev/dri/card0.
+ * DSI glass, crisp built-in 8x8 bitmap font, live IP/slot/kernel readout,
+ * smooth ALS-driven backlight) when no primary UI client owns /dev/dri/card0.
  *
  * Clean DRM master handoff:
  *   Watches /run/echo64 via inotify + poll(). When /run/echo64/display-hold
@@ -21,6 +20,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -273,6 +273,7 @@ static uint32_t splash_perceptual_to_pwm(double p, uint32_t max_brightness)
 	return (uint32_t)v;
 }
 
+#ifdef ECHO64_SPLASH_UNIT_TEST
 /* Map raw ALS intensity (0..65535) to perceptually-scaled backlight (min 4% .. 100%). */
 static uint32_t splash_als_to_backlight(int als_raw, uint32_t max_brightness)
 {
@@ -289,6 +290,7 @@ static uint32_t splash_als_to_backlight(int als_raw, uint32_t max_brightness)
 	return splash_perceptual_to_pwm(splash_lux_to_perceptual((double)als_raw * 0.5),
 					max_brightness);
 }
+#endif
 
 typedef struct {
 	bool initialized;
@@ -559,7 +561,60 @@ static bool read_als_lux(double *out_lux)
 	return found;
 }
 
-static void update_backlight_from_als(splash_als_filter_t *filter, bool sample_now, double dt_s)
+#ifdef __linux__
+typedef struct {
+	pthread_mutex_t mu;
+	pthread_cond_t cv;
+	bool stop;
+	bool active;
+	bool fast;
+	bool have_sample;
+	double latest_lux;
+	uint32_t seq;
+} splash_als_thread_t;
+
+static void *splash_als_worker(void *arg)
+{
+	splash_als_thread_t *t = (splash_als_thread_t *)arg;
+	for (;;) {
+		pthread_mutex_lock(&t->mu);
+		while (!t->stop && !t->active)
+			pthread_cond_wait(&t->cv, &t->mu);
+		bool stop = t->stop;
+		bool fast = t->fast;
+		pthread_mutex_unlock(&t->mu);
+		if (stop)
+			break;
+
+		double lux = 0.0;
+		bool ok = read_als_lux(&lux);
+
+		pthread_mutex_lock(&t->mu);
+		if (ok) {
+			t->latest_lux = lux;
+			t->have_sample = true;
+			t->seq++;
+		}
+		if (!t->stop && t->active) {
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			long wait_ms = fast ? 300L : 1000L;
+			ts.tv_sec += wait_ms / 1000L;
+			ts.tv_nsec += (wait_ms % 1000L) * 1000000L;
+			if (ts.tv_nsec >= 1000000000L) {
+				ts.tv_sec++;
+				ts.tv_nsec -= 1000000000L;
+			}
+			pthread_cond_timedwait(&t->cv, &t->mu, &ts);
+		}
+		pthread_mutex_unlock(&t->mu);
+	}
+	return NULL;
+}
+#endif
+
+static void update_backlight_from_als(splash_als_filter_t *filter, bool have_new_lux,
+				      double lux, double dt_s)
 {
 	char max_p[128], cur_p[128];
 	snprintf(max_p, sizeof(max_p), "%s/max_brightness", SPLASH_BL_DIR);
@@ -567,11 +622,8 @@ static void update_backlight_from_als(splash_als_filter_t *filter, bool sample_n
 	int max_b = read_int_file(max_p, 0);
 	if (max_b <= 0)
 		return;
-	if (sample_now) {
-		double lux = 0.0;
-		if (read_als_lux(&lux))
-			splash_als_feed_lux(filter, lux, (uint32_t)max_b);
-	}
+	if (have_new_lux)
+		splash_als_feed_lux(filter, lux, (uint32_t)max_b);
 	uint32_t next_b = 0;
 	if (splash_als_glide_tick(filter, (uint32_t)max_b, dt_s, &next_b))
 		write_uint_file(cur_p, next_b);
@@ -821,29 +873,43 @@ int main(int argc, char **argv)
 	splash_info_t prev_info;
 	memset(&prev_info, 0, sizeof(prev_info));
 	bool have_drawn = false;
-	struct timespec last_tick = {0}, last_als = {0}, last_info = {0};
+	struct timespec last_tick = {0}, last_info = {0};
 	clock_gettime(CLOCK_MONOTONIC, &last_tick);
+
+	splash_als_thread_t als_thr;
+	memset(&als_thr, 0, sizeof(als_thr));
+	pthread_mutex_init(&als_thr.mu, NULL);
+	pthread_condattr_t cattr;
+	pthread_condattr_init(&cattr);
+	pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+	pthread_cond_init(&als_thr.cv, &cattr);
+	pthread_condattr_destroy(&cattr);
+	pthread_t als_tid;
+	bool als_tid_ok = (pthread_create(&als_tid, NULL, splash_als_worker, &als_thr) == 0);
+	uint32_t seen_als_seq = 0;
 
 	while (!g_stop) {
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		double dt_s = (double)(now.tv_sec - last_tick.tv_sec) +
 			      (double)(now.tv_nsec - last_tick.tv_nsec) / 1e9;
-		if (dt_s <= 0.0 || dt_s > 1.0)
+		if (dt_s <= 0.0 || dt_s > 0.1)
 			dt_s = 0.033;
 		last_tick = now;
 
-		double since_als = (double)(now.tv_sec - last_als.tv_sec) +
-				   (double)(now.tv_nsec - last_als.tv_nsec) / 1e9;
 		double since_info = (double)(now.tv_sec - last_info.tv_sec) +
 				    (double)(now.tv_nsec - last_info.tv_nsec) / 1e9;
 
-		if (access(SPLASH_HOLD_PATH, F_OK) == 0) {
+		bool held = (access(SPLASH_HOLD_PATH, F_OK) == 0);
+		if (held) {
 			if (drm.fd >= 0) {
 				drm_close_ctx(&drm);
 				have_drawn = false;
 				memset(&als_filter, 0, sizeof(als_filter));
 			}
+			pthread_mutex_lock(&als_thr.mu);
+			als_thr.active = false;
+			pthread_mutex_unlock(&als_thr.mu);
 		} else {
 			if (drm.fd < 0)
 				drm_open_any(&drm, card);
@@ -864,24 +930,45 @@ int main(int argc, char **argv)
 					}
 				}
 				if (have_drawn) {
-					bool sample_als = (!als_filter.initialized || since_als >= 0.25);
-					if (sample_als)
-						last_als = now;
-					update_backlight_from_als(&als_filter, sample_als, dt_s);
+					bool new_lux = false;
+					double lux = 0.0;
+					pthread_mutex_lock(&als_thr.mu);
+					bool wake_als = !als_thr.active;
+					als_thr.active = true;
+					als_thr.fast = als_filter.gliding || !als_filter.initialized;
+					if (als_thr.have_sample && als_thr.seq != seen_als_seq) {
+						seen_als_seq = als_thr.seq;
+						lux = als_thr.latest_lux;
+						new_lux = true;
+					}
+					if (wake_als)
+						pthread_cond_signal(&als_thr.cv);
+					pthread_mutex_unlock(&als_thr.mu);
+					update_backlight_from_als(&als_filter, new_lux, lux, dt_s);
 				}
 			}
 		}
 
-		int wait_ms = (have_drawn && als_filter.gliding) ? 33 : 250;
+		/* When display-hold is present, block indefinitely in poll() -> zero idle wakeups. */
+		int wait_ms = held ? -1 : ((have_drawn && als_filter.gliding) ? 33 : 250);
 		if (ifd >= 0) {
 			struct pollfd pfd = { .fd = ifd, .events = POLLIN };
 			if (poll(&pfd, 1, wait_ms) > 0)
 				drain_inotify(ifd);
 		} else {
-			struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)wait_ms * 1000000L };
+			int sl = wait_ms < 0 ? 500 : wait_ms;
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)sl * 1000000L };
 			nanosleep(&ts, NULL);
 		}
 	}
+	pthread_mutex_lock(&als_thr.mu);
+	als_thr.stop = true;
+	pthread_cond_broadcast(&als_thr.cv);
+	pthread_mutex_unlock(&als_thr.mu);
+	if (als_tid_ok)
+		pthread_join(als_tid, NULL);
+	pthread_cond_destroy(&als_thr.cv);
+	pthread_mutex_destroy(&als_thr.mu);
 	drm_close_ctx(&drm);
 	if (ifd >= 0)
 		close(ifd);

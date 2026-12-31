@@ -464,18 +464,21 @@
 		compatible = "ti,tmp103";
 		reg = <0x71>;
 		#thermal-sensor-cells = <0>;
+		status = "disabled";
 	};
 
 	tmp103_1: tmp103@72 {
 		compatible = "ti,tmp103";
 		reg = <0x72>;
 		#thermal-sensor-cells = <0>;
+		status = "disabled";
 	};
 
 	tmp103_2: tmp103@73 {
 		compatible = "ti,tmp103";
 		reg = <0x73>;
 		#thermal-sensor-cells = <0>;
+		status = "disabled";
 	};
 };
 
@@ -505,6 +508,7 @@
 		polling-delay-passive = <0>;
 		polling-delay = <5000>;
 		thermal-sensors = <&tmp103_0>;
+		status = "disabled";
 
 		trips {
 			board0_crit: board0-crit {
@@ -519,6 +523,7 @@
 		polling-delay-passive = <0>;
 		polling-delay = <5000>;
 		thermal-sensors = <&tmp103_1>;
+		status = "disabled";
 
 		trips {
 			board1_crit: board1-crit {
@@ -533,6 +538,7 @@
 		polling-delay-passive = <0>;
 		polling-delay = <5000>;
 		thermal-sensors = <&tmp103_2>;
+		status = "disabled";
 
 		trips {
 			board2_crit: board2-crit {
@@ -559,6 +565,8 @@
 	assigned-clocks = <&topckgen CLK_TOP_MSDC30_0_SEL>;
 	assigned-clock-parents = <&topckgen CLK_TOP_MSDCPLL_D2>;
 	non-removable;
+	no-sd;
+	no-sdio;
 	status = "okay";
 };
 
